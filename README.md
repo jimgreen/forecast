@@ -58,16 +58,27 @@ week_ahead = pipeline.predict("week_ahead")
 
 ## Web 人机界面
 
-本地 HMI 位于 `web/`，采用与 SCADA 同源的**南极极光冰晶柔雾科幻工作台**风格（支持 14 套预设主题与 `zh-CN` / `en-US` / `ru-RU` 三语实时切换），面向南极考察站高比例新能源电网调度，构建 **8 大主目录**：
+本地 HMI 位于 `web/`，采用与 SCADA 同源的**南极极光冰晶柔雾科幻工作台**风格（支持 14 套预设主题、`zh-CN` / `en-US` / `ru-RU` 三语实时切换、4 分组手风琴导航、左栏内嵌/悬浮/显示/隐藏与全屏自动收起、智能按页裁剪顶栏、11 大屏自动巡检轮播与 `Ctrl+K` 快捷速达），面向南极考察站高比例新能源电网调度，构建 **4 大业务分组 · 10 大主目录 · 11 套专属大屏主页面**：
 
-1. **主页面**（`/system`）：系统总览大屏（源-荷-净负荷曲线、渗透率动态仪表盘、结构环形图、周前/日前/日内能量柱状对比、极地预警与一键调度输入导出）
-2. **预测点定义**（`/points`）：气象多地点、新能源/负荷全网·组合·单机独立预测点台账，针对每个独立预测点单独定义周前、日前短期、日内超短期三尺度模型策略与气象输入绑定
-3. **模型训练**（`/training`）：按独立预测点×三尺度批量预训练多种模型（混合特征岭回归、物理基线岭回归、周期相似日加权、气象分段非线性增强），融合公开 NWP（历史+当前+预测）+ 本地微气象与新能源未知限电无监督上包络去污，支持一键滚动修正
-4. **算法启动**（`/launch/overview` + `/launch`）：按业务域/粒度选择题批量启动预测（支持多模型加权平均集成发布与预约执行）及自动定时调度任务管理
-5. **实时监视**（`/realtime-monitor`）：以独立预测点为单位，四线同图展示「周前预测 / 日前短期 / 日内超短期 / 实时值」，支持 **当时/当日/当月/当年 + 指定时刻/指定日期/指定月份/指定年份** 8 种时间维度及全维误差矩阵对比
-6. **预测评价**（`/evaluation`）：多模型横向曲线对比、RMSE/MAE 棒图、预测-实测散点图、正负残差柱状图、合格率动态仪表盘、自定义/自动权重多模型加权平均发布与一键滚动修正
-7. **参数配置**（`/settings`）：公开 NWP 源与融合偏差窗口、新能源未知限电无监督上包络分位与剔除阈值、极地负荷温度耦合配置及 SQLite 数据仓监测
-8. **运行日志**（`/logs`）：运行状态环形图、各周期执行频次柱图与预测运行/模型训练/滚动修正/弃电事件四维日志审计与 CSV 导出
+- **【指挥总览】**
+  1. **总览大屏**（`/system`）：当日 / 次日气象预测、新能源预测、负荷预测与实时信息全景第一屏（源荷/气象对比曲线、实时/最大/最小/平均/电量统计、全维误差矩阵与气象/新能源/负荷三域合格率仪表盘）
+- **【数据与建模】**
+  2. **数据源定义**（`/data-sources/overview` 三中心合并总大屏 + 3 大配置中心各自专属大屏与配置操作台）：
+     - **多源数值天气预报中心**（`/data-sources/nwp/overview` + `/data-sources/nwp`）：唯一归口配置 Open-Meteo、Visual Crossing、Solcast、Meteoblue 与 NOAA GFS 开关/权重/刷新周期/API Key、一键拉取及 7 线同图精度对比
+     - **本地微气象中心**（`/data-sources/micro/overview` + `/data-sources/micro`）：单站三尺度微气象模型定义、极地传感器质控、三要素观测展示、实测补录及本地修正 vs 公开 NWP 纠偏效果对比
+     - **历史数据中心**（`/data-sources/history/overview` + `/data-sources/history`）：单点未知限电无监督物理上包络去污与模型定义、历史功率负荷展示及去污前后预测结果对比
+  3. **预测点定义**（`/points/overview` + `/points`）：4 级全链数据血缘拓扑（多源公开 NWP → 本地微气象站 → 新能源预测点 → 负荷预测点），支持全网·组合·单机独立预测点五独立与单点三尺度模型定义
+  4. **模型训练**（`/training/overview` + `/training`）：按独立预测点×三尺度批量预训练多种模型，自动继承绑定气象站本地微气象历史并应用历史数据中心单点去污与回溯参数
+  5. **算法启动**（`/launch/overview` + `/launch`）：支持先同步多源 NWP 再批量启动预测（含多模型加权平均集成发布与预约执行）及自动定时调度任务管理
+- **【监视与评估】**
+  6. **实时监视**（`/realtime-monitor/overview` + `/realtime-monitor`）：专注单点「周前 / 日前 / 日内 / 实时」四线同图与 8 种时间维度（当时/当日/当月/当年 + 指定时刻/日期/月份/年份）实时误差追踪
+  7. **统计分析**（`/stats/overview` + `/stats`）：专属大屏同屏展「当日各时刻 + 当月各日 + 当年各月」三周期对比与三周期合格率仪表盘；操作台按日各时刻/按月各日/按年各月精查预测 vs 实时全维指标与 CSV 导出
+  8. **预测评价**（`/evaluation/overview` + `/evaluation`）：多模型横向曲线对比、RMSE/MAE 棒图、预测-实测散点图、正负残差柱状图、合格率动态仪表盘、自定义/自动权重多模型加权平均发布与一键滚动修正
+- **【系统运维】**
+  9. **参数配置**（`/settings`）：全局默认融合策略、限电去污默认参数、本地微气象接入状态与 SQLite 数据仓监控
+  10. **运行日志**（`/logs`）：运行状态环形图、各周期执行频次柱图与预测运行/模型训练/滚动修正/弃电事件四维日志审计与 CSV 导出
+
+前后端采用清晰模块化分层：后端将大屏聚合、多源对比与周期统计服务抽离至 `src/forecast_pipeline/analytics.py`，`scripts/serve_web.py` 专注 HTTP 路由、缓存与调度执行；前端拆分为 6 个职责单一的视图模块（`views-home.js`、`views-datasources.js`、`views-modeling.js`、`views-monitor.js`、`views-stats.js`、`views-eval-admin.js`）。
 
 启动本地服务：
 
@@ -76,7 +87,7 @@ cd D:\codex\forecast
 python scripts\serve_web.py --port 18765
 ```
 
-打开 `http://127.0.0.1:18765/`。服务同时提供 `GET /api/overview`、`GET /api/realtime-monitor`、`GET /api/dispatch-input?horizon=day_ahead&format=json|csv` 及 `POST /api/ensemble/compare` 接口，直接向周前/日前/日内调度系统输出对齐 15 分钟时间轴的标准化预测输入数据。
+打开 `http://127.0.0.1:18765/`。服务同时提供 `GET /api/daily-dashboard`、`GET /api/stats-overview`、`GET /api/period-stats`、`GET /api/overview`、`GET /api/nwp-compare`、`POST /api/nwp-fetch`、`GET /api/micro-weather`、`POST /api/micro-weather/config`、`GET /api/history-center`、`POST /api/history-center/config`、`GET /api/realtime-monitor`、`GET /api/dispatch-input?horizon=day_ahead&format=json|csv` 及 `POST /api/ensemble/compare` 接口（内置 GZIP 压缩与写失效热点缓存）。
 
 ## SQLite 数据库
 

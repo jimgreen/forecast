@@ -109,11 +109,13 @@ def test_invalid_measurement_time_range_is_rejected(api):
 def test_overview_dispatch_input_and_weighted_ensemble_api(api):
     from urllib.request import Request
 
-    # 1. 三级大屏聚合接口
+    # 1. 三级大屏聚合接口（含上游三大数据源全景摘要）
     ov = json.load(urlopen(api + '/api/overview?scope=system&domain=all&point_id=P001'))
     assert ov['scope'] == 'system'
     assert set(ov['modules'].keys()) == {'week_ahead', 'day_ahead', 'intraday'}
     assert len(ov['series']) > 0
+    assert ov['data_sources']['nwp_total'] >= 4
+    assert ov['data_sources']['micro_station_count'] >= 2
 
     # 2. 调度标准输入直出接口（JSON 与 CSV）
     di = json.load(urlopen(api + '/api/dispatch-input?horizon=day_ahead&point_id=P001'))
@@ -208,7 +210,7 @@ def test_linked_weather_observations_inherited_for_power_training(tmp_path, monk
         resolved_w, meta = module.resolve_weather_observation_frame('P004')
         assert not resolved_w.empty
         assert meta['inherited_from'] == 'P009'
-        assert abs(float(resolved_w['temperature_c'].mean()) - (-26.0)) < 1e-6
+        assert abs(float(resolved_w.tail(80)['temperature_c'].mean()) - (-26.0)) < 1e-6
 
         power_frame = module.load_power_training_frame('P004')
         assert len(power_frame) == 80
@@ -220,5 +222,146 @@ def test_linked_weather_observations_inherited_for_power_training(tmp_path, monk
         assert trained['metrics']['data_quality']['local_weather']['inherited_from'] == 'P009'
     finally:
         storage.DEFAULT_DB_PATH = orig_path
+
+
+def test_multi_source_nwp_compare_and_fetch_api(api):
+    """验证多源数值天气预报（4+1 公开 NWP + 多源加权融合 + 本地修正预测 + 实时天气）对比与配置接口。"""
+    cmp_res = json.load(urlopen(api + '/api/nwp-compare?point_id=P008&horizon=day_ahead&metric=wind_speed_mps'))
+    assert cmp_res['effective_weather_point_id'] == 'P008'
+    assert cmp_res['unit'] == 'm/s'
+    assert len(cmp_res['series']) >= 16
+    row0 = cmp_res['series'][0]
+    for key in ('actual', 'local_forecast', 'nwp_fused', 'openmeteo-icon', 'visual-crossing', 'solcast-solar', 'meteoblue-nems'):
+        assert key in row0 and row0[key] is not None
+    rank_ids = {r['id'] for r in cmp_res['rankings']}
+    assert {'openmeteo-icon', 'visual-crossing', 'solcast-solar', 'meteoblue-nems', 'nwp_fused', 'local_forecast'}.issubset(rank_ids)
+
+    sources = json.load(urlopen(api + '/api/nwp-sources'))['sources']
+    by_id = {s['source_id']: s for s in sources}
+    assert by_id['openmeteo-icon']['requires_key'] is False
+    assert by_id['visual-crossing']['requires_key'] is True
+    assert by_id['solcast-solar']['requires_key'] is True
+    assert by_id['meteoblue-nems']['requires_key'] is True
+    assert by_id['openmeteo-icon']['cached_rows'] > 0
+
+
+def test_micro_weather_center_config_data_and_compare_api(api):
+    """验证本地微气象配置中心：模型定义读写、本地观测数据展示及与多源 NWP 的同轴对比。"""
+    from urllib.request import Request
+
+    mw = json.load(urlopen(api + '/api/micro-weather?point_id=P008&horizon=day_ahead&metric=wind_speed_mps'))
+    assert mw['point_id'] == 'P008'
+    assert len(mw['stations']) >= 2
+    assert len(mw['observations']) >= 16
+    assert len(mw['compare_series']) >= 16
+    assert 'local_model' in mw['compare_metrics']
+    assert 'nwp_fused' in mw['compare_metrics']
+
+    req = Request(
+        api + '/api/micro-weather/config',
+        data=json.dumps({
+            'point_id': 'P008',
+            'week_ahead_strategy': 'hybrid_ridge',
+            'day_ahead_strategy': 'nonlinear_boost',
+            'intraday_strategy': 'seasonal_persistence',
+            'bias_window': 192,
+            'fusion_method': 'ewma_blend',
+            'qc_policy': 'strict_spike_filter',
+        }).encode('utf-8'),
+        headers={'Content-Type': 'application/json'},
+        method='POST',
+    )
+    saved = json.load(urlopen(req))
+    assert saved['status'] == 'saved'
+    assert saved['config']['bias_window'] == 192
+
+    mw2 = json.load(urlopen(api + '/api/micro-weather?point_id=P008&horizon=day_ahead&metric=wind_speed_mps'))
+    assert mw2['config']['bias_window'] == 192
+    assert mw2['config']['fusion_method'] == 'ewma_blend'
+
+
+def test_history_data_center_config_data_and_compare_api(api):
+    """验证历史数据配置中心：去污清洗模型定义、历史数据展示及去污前后预测结果对比。"""
+    from urllib.request import Request
+
+    hc = json.load(urlopen(api + '/api/history-center?point_id=P001&horizon=day_ahead&metric=renewable_power_kw'))
+    assert hc['point_id'] == 'P001'
+    assert len(hc['history_rows']) >= 16
+    assert len(hc['compare_series']) >= 16
+    assert 'cleaned_model' in hc['compare_metrics']
+    assert 'raw_model' in hc['compare_metrics']
+
+    req = Request(
+        api + '/api/history-center/config',
+        data=json.dumps({
+            'point_id': 'P001',
+            'curtailment_policy': 'upper_envelope_filter',
+            'envelope_quantile': 0.90,
+            'drop_ratio': 0.55,
+            'lookback_steps': 1344,
+            'missing_fill': 'similar_day',
+            'day_ahead_strategy': 'hybrid_ridge',
+        }).encode('utf-8'),
+        headers={'Content-Type': 'application/json'},
+        method='POST',
+    )
+    saved = json.load(urlopen(req))
+    assert saved['status'] == 'saved'
+    assert saved['config']['lookback_steps'] == 1344
+
+    hc2 = json.load(urlopen(api + '/api/history-center?point_id=P001&horizon=day_ahead&metric=renewable_power_kw'))
+    assert hc2['config']['lookback_steps'] == 1344
+    assert hc2['config']['missing_fill'] == 'similar_day'
+
+
+def test_daily_dashboard_today_and_tomorrow_api(api):
+    """验证主页面当日/次日全景大屏接口：气象+新能源+负荷+实时曲线、极值均值统计、误差矩阵与三域合格率。"""
+    for day in ('today', 'tomorrow'):
+        dd = json.load(urlopen(api + f'/api/daily-dashboard?point_id=P001&day={day}'))
+        assert dd['day'] == day
+        assert len(dd['series']) == 96
+        assert len(dd['stats']) == 7
+        for st in dd['stats']:
+            for field in ('realtime', 'max', 'min', 'avg'):
+                assert st[field] is not None
+            for mkey in ('mae', 'rmse', 'bias', 'nmae', 'r2', 'pass_rate'):
+                assert st['metrics'][mkey] is not None
+        for grp in ('weather', 'renewable', 'load', 'overall'):
+            assert 0 <= dd['pass_rates'][grp] <= 100
+
+
+def test_period_stats_day_month_year_api(api):
+    """验证按日统计各时刻、按月统计各日、按年统计各月预测值与实时值全维对比接口。"""
+    day_res = json.load(urlopen(api + '/api/period-stats?point_id=P001&granularity=day&target=2026-11-27&metric=renewable_power_kw&horizon=day_ahead'))
+    assert day_res['granularity'] == 'day'
+    assert len(day_res['buckets']) == 24
+    assert day_res['summary']['metrics']['pass_rate'] is not None
+
+    mon_res = json.load(urlopen(api + '/api/period-stats?point_id=P001&granularity=month&target=2026-11&metric=load_kw&horizon=day_ahead'))
+    assert mon_res['granularity'] == 'month'
+    assert len(mon_res['buckets']) == 30
+    assert mon_res['buckets'][0]['mae'] is not None
+
+    yr_res = json.load(urlopen(api + '/api/period-stats?point_id=P001&granularity=year&target=2026&metric=wind_speed_mps&horizon=week_ahead'))
+    assert yr_res['granularity'] == 'year'
+    assert len(yr_res['buckets']) == 12
+    assert yr_res['buckets'][0]['pass_rate'] is not None
+
+
+def test_stats_overview_api(api):
+    """验证统计分析专属大屏接口同时返回当日各时刻、当月各日、当年各月三周期对比数据。"""
+    ov = json.load(urlopen(api + '/api/stats-overview?point_id=P001&metric=renewable_power_kw&horizon=day_ahead'))
+    assert ov['point_id'] == 'P001'
+    assert len(ov['day']['buckets']) == 24
+    assert 28 <= len(ov['month']['buckets']) <= 31
+    assert len(ov['year']['buckets']) == 12
+    for key in ('day', 'month', 'year'):
+        assert ov[key]['summary']['metrics']['pass_rate'] is not None
+
+
+
+
+
+
 
 

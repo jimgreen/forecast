@@ -2,6 +2,9 @@
  * 严格遵循：100vh 高度链全透传、80%+ 图表/表格占比、表格单元格垂直居中与内嵌子控件无外框。
  */
 
+/* 通用 hidden 属性强制生效（防止被内联 display:flex 覆盖） */
+[hidden] { display: none !important; }
+
 .workbench-skip {
   position: fixed;
   left: 12px;
@@ -264,6 +267,123 @@ button.ui-prefs-lang-btn.active {
   min-width: 0;
   overflow: hidden;
 }
+
+/* 左栏顶部控制条（内嵌/悬浮 + 隐藏） */
+.sidebar-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 2px 4px 6px;
+  margin-bottom: 4px;
+  border-bottom: 1px solid var(--sidebar-border);
+  flex-shrink: 0;
+}
+.sidebar-mode-tag {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--sidebar-title);
+  letter-spacing: 0.04em;
+}
+.sidebar-toolbar-btns {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.sidebar-mini-btn {
+  height: 21px;
+  padding: 0 7px;
+  border-radius: 5px;
+  border: 1px solid var(--sidebar-border);
+  background: transparent;
+  color: var(--sidebar-text);
+  font-size: 10.5px;
+  cursor: pointer;
+  transition: background var(--ease), color var(--ease), border-color var(--ease);
+}
+.sidebar-mini-btn:hover,
+.sidebar-mini-btn.active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+/* 1. 左栏完全隐藏：主视图 100% 占满全宽（单一 1fr 轨道，避免落入 0 宽轨道） */
+.workbench-shell.sidebar-hidden {
+  grid-template-columns: minmax(0, 1fr) !important;
+}
+.workbench-shell.sidebar-hidden > .workbench-sidebar,
+.workbench-shell.sidebar-hidden > .layout-resizer {
+  display: none !important;
+}
+
+/* 2. 左栏悬浮模式：主视图始终 100% 全宽，左栏玻璃态抽屉悬浮覆盖 */
+.workbench-shell.sidebar-floating {
+  grid-template-columns: minmax(0, 1fr) !important;
+}
+.workbench-shell.sidebar-floating > .layout-resizer {
+  display: none !important;
+}
+.workbench-shell.sidebar-floating > .workbench-sidebar {
+  position: fixed;
+  top: 52px;
+  left: 8px;
+  bottom: 8px;
+  width: 236px;
+  z-index: 90;
+  border-radius: var(--radius-card);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--shadow-dialog);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  transform: translateX(calc(-100% - 16px));
+  opacity: 0;
+  pointer-events: none;
+  transition: transform 220ms cubic-bezier(0.22, 1, 0.36, 1), opacity 180ms ease;
+}
+.workbench-shell.sidebar-floating.sidebar-float-open > .workbench-sidebar {
+  transform: translateX(0);
+  opacity: 1;
+  pointer-events: auto;
+}
+.sidebar-float-backdrop {
+  position: fixed;
+  inset: 46px 0 0 0;
+  z-index: 80;
+  background: rgba(2, 8, 18, 0.34);
+  backdrop-filter: blur(1.5px);
+}
+.sidebar-float-backdrop[hidden] { display: none; }
+
+/* 隐藏或悬浮收起时的左边缘唤醒微光拉手 */
+.sidebar-edge-handle {
+  position: fixed;
+  left: 0;
+  top: 50%;
+  transform: translateY(-50%);
+  z-index: 75;
+  width: 16px;
+  height: 64px;
+  border: 1px solid var(--border-strong);
+  border-left: 0;
+  border-radius: 0 10px 10px 0;
+  background: var(--bg-surface);
+  color: var(--accent);
+  font-size: 13px;
+  font-weight: 700;
+  cursor: pointer;
+  display: grid;
+  place-items: center;
+  opacity: 0.72;
+  box-shadow: 2px 0 14px rgba(0, 0, 0, 0.28);
+  transition: width 160ms ease, opacity 160ms ease, background 160ms ease;
+}
+.sidebar-edge-handle:hover {
+  width: 22px;
+  opacity: 1;
+  background: var(--accent-soft);
+}
+.sidebar-edge-handle[hidden] { display: none; }
 
 .layout-resizer {
   appearance: none;

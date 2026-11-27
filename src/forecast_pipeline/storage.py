@@ -1384,4 +1384,113 @@ def seed_from_demo_csv(db: ForecastDB, csv_path: str | Path, point_id: str = "P0
             except sqlite3.IntegrityError:
                 pass
             db.save_forecast_rows(w_run_id, weather_pid, horizon, w_rows, "weather", "NWP + 本地微气象融合", "seed")
+    seed_multi_source_nwp_forecasts(db, csv_path)
     return total_written
+
+
+def seed_multi_source_nwp_forecasts(db: ForecastDB, csv_path: str | Path) -> int:
+    """幂等补齐 4+1 公开气象信源的独立数值天气预报样本与初始本地微气象实测，确保多源对比开箱即用。"""
+    import csv
+    import math
+
+    csv_path = Path(csv_path)
+    if not csv_path.exists():
+        return 0
+    with db.connection() as conn:
+        existing_day_sources = {
+            row["source_id"]
+            for row in conn.execute("SELECT DISTINCT source_id FROM nwp_forecasts WHERE horizon='day_ahead'").fetchall()
+        }
+        obs_count = conn.execute("SELECT COUNT(*) FROM weather_observations WHERE point_id IN ('P008', 'P009')").fetchone()[0]
+
+    required_sources = {"openmeteo-icon", "visual-crossing", "solcast-solar", "meteoblue-nems", "noaa-gfs"}
+    if required_sources.issubset(existing_day_sources) and obs_count >= 96:
+        return 0
+
+    rows = []
+    with csv_path.open(encoding="utf-8-sig", newline="") as stream:
+        for row in csv.DictReader(stream):
+            timestamp = row.get("") or row.get("timestamp")
+            if not timestamp:
+                continue
+            rows.append({
+                "timestamp": timestamp,
+                "wind_speed_mps": float(row["wind_speed_mps"]),
+                "temperature_c": float(row["temperature_c"]),
+                "solar_radiation_wm2": float(row["solar_radiation_wm2"]),
+            })
+            if len(rows) >= 96:
+                break
+    if not rows:
+        return 0
+
+    issued = utc_now()
+    # 不同 NWP 数值模式在极地风速/温度/太阳辐射上的典型微小物理特征差异
+    source_profiles = (
+        ("openmeteo-icon", 1.03, -0.35, 0.98, 0.25, 0.92),
+        ("visual-crossing", 0.94, 0.55, 0.95, 0.65, 0.86),
+        ("solcast-solar", 0.97, 0.25, 1.02, 0.18, 0.94),
+        ("meteoblue-nems", 1.05, -0.55, 0.97, 0.40, 0.90),
+        ("noaa-gfs", 0.91, 0.85, 0.92, 0.80, 0.82),
+    )
+
+    nwp_batch: list[dict[str, object]] = []
+    obs_batch: list[dict[str, object]] = []
+    point_profiles = (("P008", 1.0, 0.0), ("P009", 1.18, -1.4), ("P001", 1.0, 0.0))
+
+    if not required_sources.issubset(existing_day_sources):
+        horizon_issued = {
+            "day_ahead": "2026-01-01T00:00:01.000000Z",
+            "ultrashort": "2026-01-01T00:00:02.000000Z",
+            "week_ahead": "2026-01-01T00:00:03.000000Z",
+        }
+        for pid, w_scale, t_off in point_profiles:
+            if not any(p["id"] == pid for p in db.list_points()):
+                continue
+            for sid, sw, st, ss, phase, qscore in source_profiles:
+                if sid in existing_day_sources:
+                    continue
+                for idx, base in enumerate(rows):
+                    ts_iso = str(base["timestamp"]).replace(" ", "T")
+                    wave = math.sin((idx + phase * 10.0) / 7.0)
+                    w_val = max(0.0, round(base["wind_speed_mps"] * w_scale * sw + wave * 0.45, 3))
+                    t_val = round(base["temperature_c"] + t_off + st + wave * 0.35, 3)
+                    s_val = max(0.0, round(base["solar_radiation_wm2"] * ss + max(0.0, base["solar_radiation_wm2"]) * 0.03 * wave, 2))
+                    for horizon, limit in (("day_ahead", 96), ("ultrashort", 16), ("week_ahead", 96)):
+                        if idx >= limit:
+                            continue
+                        nwp_batch.append({
+                            "source_id": sid,
+                            "point_id": pid,
+                            "issued_at_utc": horizon_issued[horizon],
+                            "target_time_utc": ts_iso,
+                            "horizon": horizon,
+                            "wind_speed_mps": w_val,
+                            "temperature_c": t_val,
+                            "solar_radiation_wm2": s_val,
+                            "quality_score": qscore,
+                        })
+
+    if obs_count < 96:
+        for pid, w_scale, t_off in (("P008", 1.0, 0.0), ("P009", 1.18, -1.4)):
+            if not any(p["id"] == pid for p in db.list_points()):
+                continue
+            for idx, base in enumerate(rows):
+                ts_iso = str(base["timestamp"]).replace(" ", "T")
+                jitter = math.cos(idx / 5.0) * 0.15
+                obs_batch.append({
+                    "point_id": pid,
+                    "timestamp_utc": ts_iso,
+                    "wind_speed_mps": max(0.0, round(base["wind_speed_mps"] * w_scale + jitter, 3)),
+                    "temperature_c": round(base["temperature_c"] + t_off + jitter * 0.6, 3),
+                    "solar_radiation_wm2": max(0.0, round(base["solar_radiation_wm2"] * (1.0 + jitter * 0.04), 2)),
+                    "source": "polar_aws_station",
+                    "quality_code": "valid",
+                })
+
+    written = 0
+    if nwp_batch:
+        written += db.save_nwp_forecasts(nwp_batch)
+    if obs_batch:
+        db.save_weather_observations(obs_batch)
+    return written
