@@ -342,6 +342,19 @@
 
     const stage = document.getElementById("viewStage");
     stage.innerHTML = `
+      ${U().polarPipeHtml(
+        [
+          { label: `多源公开 NWP (${nwps.filter((n) => n.enabled).length}/${nwps.length})`, path: "/data-sources/nwp/overview", active: true },
+          { label: `本地微气象 MOS (${(mw.stations || []).length}站)`, path: "/data-sources/micro/overview" },
+          { label: `历史功率去污 (${num(hcPure, 0)}%)`, path: "/data-sources/history/overview" },
+          { label: "能-气耦合建模", path: "/points/overview" },
+        ],
+        [
+          { label: "74°56'S 南极数据中枢", tone: "accent", live: true },
+          { label: `修正合格 ${num(mLocal.pass_rate, 1)}%`, tone: "ok" },
+          { label: `去污合格 ${num(mClean.pass_rate, 1)}%`, tone: "ok" },
+        ]
+      )}
       <div class="dash-grid-sys">
         <section class="panel">
           <div class="panel-head">
@@ -473,6 +486,7 @@
     ], { width: 460, height: 125, digits: 0, unit: "条" });
 
     stage.querySelectorAll("[data-go]").forEach((b) => b.addEventListener("click", () => navigate(b.dataset.go)));
+    stage.querySelectorAll("[data-nav]").forEach((b) => b.addEventListener("click", () => navigate(b.dataset.nav)));
     stage.querySelectorAll("[data-go-stop]").forEach((b) => b.addEventListener("click", (e) => { e.stopPropagation(); navigate(b.dataset.goStop); }));
   }
 
@@ -511,6 +525,19 @@
 
     const stage = document.getElementById("viewStage");
     stage.innerHTML = `
+      ${U().polarPipeHtml(
+        [
+          { label: "Open-Meteo · VisualC · Solcast · Meteoblue", active: true, path: "/data-sources/nwp" },
+          { label: "多源加权融合", path: "/data-sources/nwp" },
+          { label: "本地 MOS 纠偏", path: "/data-sources/micro/overview" },
+          { label: "驱动风电/光伏预测", path: "/home" },
+        ],
+        [
+          { label: `极地站点 ${data.effective_weather_point_id}`, tone: "accent", live: true },
+          { label: `融合 MAE ${num(fusedRank.metrics?.mae, 3)} ${unit}`, tone: "ok" },
+          { label: `合格率 ${num(localRank.metrics?.pass_rate, 1)}%`, tone: "ok" },
+        ]
+      )}
       <div class="dash-grid-sys">
         <section class="panel">
           <div class="panel-head">
@@ -614,9 +641,14 @@
     drawNwpChart();
     C().renderGauge(document.getElementById("dsNwpG1"), localRank.metrics?.pass_rate ?? 0, { unit: "%", label: "本地修正", color: p.ok });
     C().renderGauge(document.getElementById("dsNwpG2"), fusedRank.metrics?.pass_rate ?? 0, { unit: "%", label: "多源融合", color: p.c1 });
-    C().renderCompareBars(document.getElementById("dsNwpBars"), rankings.map((r) => ({ label: r.name.split(" (")[0].slice(0, 14), value: Number(r.metrics?.mae || 0), highlight: r.kind !== "nwp" })), { width: 460, height: 135, digits: 3, unit });
+    const shortNwpLbl = (r) => {
+      const m = { "openmeteo-icon": "Open-Meteo", "visual-crossing": "VisualCrossing", "solcast-solar": "Solcast", "meteoblue-nems": "Meteoblue", "noaa-gfs": "NOAA GFS", nwp_fused: "多源 NWP 融合", local_forecast: "本地修正预测" };
+      return m[r.id] || String(r.name || r.id).split(" (")[0].slice(0, 12);
+    };
+    C().renderCompareBars(document.getElementById("dsNwpBars"), rankings.map((r) => ({ label: shortNwpLbl(r), value: Number(r.metrics?.mae || 0), highlight: r.kind !== "nwp" })), { width: 460, height: 135, digits: 3, unit });
 
     stage.querySelectorAll("[data-go]").forEach((b) => b.addEventListener("click", () => navigate(b.dataset.go)));
+    stage.querySelectorAll("[data-nav]").forEach((b) => b.addEventListener("click", () => navigate(b.dataset.nav)));
     stage.querySelectorAll("#dsNwpMetSeg [data-dnm]").forEach((b) => b.addEventListener("click", () => { dsState.nwpMetric = b.dataset.dnm; renderNwpScreen(ctx); }));
     stage.querySelectorAll("#dsNwpLineChips [data-nline]").forEach((b) => b.addEventListener("click", () => {
       const k = b.dataset.nline;
@@ -885,8 +917,21 @@
       { label: "纠偏 RMSE 改善", value: gain != null ? `${gain >= 0 ? "+" : ""}${num(gain, 1)}%` : "—", tone: "ok" },
     ]);
 
+    const wcMic = U().calcWindChill(latest.temperature_c, latest.wind_speed_mps);
     const stage = document.getElementById("viewStage");
     stage.innerHTML = `
+      ${U().polarPipeHtml(
+        [
+          { label: `秦岭站 AWS (${mw.point_id})`, active: true, path: "/data-sources/micro" },
+          { label: "极地防冻质控", path: "/data-sources/micro" },
+          { label: "MOS 滚动纠偏", path: "/data-sources/nwp/overview" },
+          { label: `驱动 ${(mw.downstream_points || []).length} 个能源点`, path: "/points/overview" },
+        ],
+        [
+          { label: `风速 ${num(latest.wind_speed_mps, 1)} m/s · 风寒 ${wcMic != null ? num(wcMic, 1) : "—"}°C`, tone: wcMic != null && wcMic <= -20 ? "warn" : "accent", live: true },
+          { label: `传感质量 ${num(sum.quality_pct, 1)}%`, tone: "ok" },
+        ]
+      )}
       <div class="dash-grid-sys">
         <section class="panel">
           <div class="panel-head">
@@ -986,6 +1031,7 @@
     ], { width: 460, height: 130, digits: 3, unit });
 
     stage.querySelectorAll("[data-go]").forEach((b) => b.addEventListener("click", () => navigate(b.dataset.go)));
+    stage.querySelectorAll("[data-nav]").forEach((b) => b.addEventListener("click", () => navigate(b.dataset.nav)));
     stage.querySelectorAll("#dsMicMetSeg [data-dmm]").forEach((b) => b.addEventListener("click", () => { dsState.microMetric = b.dataset.dmm; renderMicroScreen(ctx); }));
   }
 
@@ -1275,6 +1321,18 @@
 
     const stage = document.getElementById("viewStage");
     stage.innerHTML = `
+      ${U().polarPipeHtml(
+        [
+          { label: `原始实测 ${sum.raw_samples ?? 0} 点`, path: "/data-sources/history" },
+          { label: `未知限电上包络去污 (剔除 ${sum.suspected_curtail_samples ?? 0})`, active: true, path: "/data-sources/history" },
+          { label: `纯净样本 ${sum.cleaned_samples ?? 0} 点`, path: "/training/overview" },
+          { label: "能-气联合建模", path: "/home" },
+        ],
+        [
+          { label: `纯净率 ${num(pureRate, 1)}%`, tone: "ok", live: true },
+          { label: `去污合格 ${num(mClean.pass_rate, 1)}%`, tone: "accent" },
+        ]
+      )}
       <div class="dash-grid-sys">
         <section class="panel">
           <div class="panel-head">
@@ -1316,10 +1374,16 @@
 
         <section class="panel">
           <div class="panel-head">
-            <h2>历史功率与负荷实测曲线（最近 96 点）</h2>
-            <span class="pill">${esc(hc.data_source)}</span>
+            <h2 id="dsHistTrendTitle">历史功率与负荷实测曲线（最近 96 点）</h2>
+            <div class="panel-head-actions" style="flex-wrap:nowrap">
+              <div class="seg-group" id="dsHistSubSeg">
+                <button type="button" class="seg-btn active" data-hsub="trend">功率曲线</button>
+                <button type="button" class="seg-btn" data-hsub="couple">风速-风电耦合</button>
+              </div>
+              <span class="pill">${esc(hc.data_source)}</span>
+            </div>
           </div>
-          <div class="chart-wrap">
+          <div id="dsHistTrendPane" class="chart-wrap">
             <div class="chart-legend">
               <div class="chart-legend-items">
                 <span class="chart-legend-item"><i class="legend-swatch" style="background:var(--chart-c1)"></i>光伏</span>
@@ -1329,6 +1393,9 @@
               <span class="chart-readout" id="dsHistTrendReadout">—</span>
             </div>
             <svg class="chart-svg" id="dsHistTrendChart"></svg>
+          </div>
+          <div id="dsHistCouplePane" class="chart-wrap" hidden>
+            <svg class="chart-svg" id="dsHistCoupleScatter"></svg>
           </div>
         </section>
 
@@ -1370,7 +1437,19 @@
       { label: "原始基线 RMSE", value: Number(mRaw.rmse || 0) },
     ], { width: 460, height: 130, digits: 2, unit: "kW" });
 
+    C().renderCouplingScatter(document.getElementById("dsHistCoupleScatter"), hc.history_rows || [], {
+      width: 680, height: 195, xKey: "wind_speed_mps", xLabel: "极地风速", xUnit: "m/s", xZeroBase: false,
+      yKey: "wind_power_kw", yLabel: "风电实测", yUnit: "kW", color: p.c3,
+    });
+    stage.querySelectorAll("#dsHistSubSeg [data-hsub]").forEach((btn) => btn.addEventListener("click", () => {
+      stage.querySelectorAll("#dsHistSubSeg [data-hsub]").forEach((b) => b.classList.toggle("active", b === btn));
+      const mode = btn.dataset.hsub;
+      document.getElementById("dsHistTrendPane").hidden = mode !== "trend";
+      document.getElementById("dsHistCouplePane").hidden = mode !== "couple";
+      document.getElementById("dsHistTrendTitle").textContent = mode === "couple" ? "极地风速 ↔ 风电实测物理功率散点" : "历史功率与负荷实测曲线（最近 96 点）";
+    }));
     stage.querySelectorAll("[data-go]").forEach((b) => b.addEventListener("click", () => navigate(b.dataset.go)));
+    stage.querySelectorAll("[data-nav]").forEach((b) => b.addEventListener("click", () => navigate(b.dataset.nav)));
     stage.querySelectorAll("#dsHistMetSeg [data-dhm]").forEach((b) => b.addEventListener("click", () => { dsState.histMetric = b.dataset.dhm; renderHistoryScreen(ctx); }));
   }
 

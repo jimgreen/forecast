@@ -85,19 +85,33 @@
   }
 
   /* ==================== 实时监视 · 大屏主页面 ==================== */
+  let monOverlayWeather = false;
+
   async function renderMonitorScreen(ctx) {
     const { state, api, navigate } = ctx;
     const pt = state.points.find((x) => x.id === state.selectedPoint) || state.points[0];
-    const [monToday, monMonth, monYear] = await Promise.all([
+    const [monToday, monMonth, monYear, dashToday] = await Promise.all([
       api.get(`/api/realtime-monitor?point_id=${encodeURIComponent(pt.id)}&window_mode=today`),
       api.get(`/api/realtime-monitor?point_id=${encodeURIComponent(pt.id)}&window_mode=this_month`),
       api.get(`/api/realtime-monitor?point_id=${encodeURIComponent(pt.id)}&window_mode=this_year`),
+      api.get(`/api/daily-dashboard?point_id=${encodeURIComponent(pt.id)}&day=today`).catch(() => ({ series: [], realtime_snapshot: {} })),
     ]);
     const mI = monToday.metrics?.intraday || {};
     const mD = monToday.metrics?.day_ahead || {};
     const mW = monToday.metrics?.week_ahead || {};
-    const rows = monToday.series || [];
+    const dashSeries = dashToday.series || [];
+    const wxByTs = new Map(dashSeries.map((r) => [String(r.timestamp || "").slice(0, 16), r]));
+    const rows = (monToday.series || []).map((r, i) => {
+      const w = wxByTs.get(String(r.timestamp || "").slice(0, 16)) || dashSeries[i] || {};
+      return {
+        ...r,
+        polar_wind: w.wind_speed_actual ?? w.wind_speed_mps ?? null,
+      };
+    });
     const unit = monToday.unit || "";
+    const snap = dashToday.realtime_snapshot || {};
+    const wcMon = U().calcWindChill(snap.temperature_c, snap.wind_speed_mps);
+    const impPct = mW.rmse && mI.rmse ? ((1 - mI.rmse / mW.rmse) * 100) : null;
 
     U().renderKpiStrip([
       { label: "监视主点", value: monToday.point_name, tone: "accent" },
@@ -110,23 +124,31 @@
 
     const stage = document.getElementById("viewStage");
     stage.innerHTML = `
+      ${U().polarPipeHtml(
+        [
+          { label: "周前 7d 基线", path: "/launch/overview" },
+          { label: "日前 24h 校准", path: "/system" },
+          { label: "日内 4h 滚动监视", active: true, path: "/realtime-monitor" },
+          { label: "多周期统计", path: "/stats/overview" },
+        ],
+        [
+          { label: `LIVE 风速 ${num(snap.wind_speed_mps, 1)}m/s · 风寒 ${wcMon != null ? num(wcMon, 1) : "—"}°C`, tone: wcMon != null && wcMon <= -20 ? "warn" : "accent", live: true },
+          { label: impPct != null ? `日内较周前 RMSE ${impPct >= 0 ? "-" : "+"}${num(Math.abs(impPct), 1)}%` : "四线同步监视", tone: "ok" },
+        ]
+      )}
       <div class="dash-grid-sys">
         <section class="panel">
           <div class="panel-head">
             <h2>四线同图实时监视</h2>
             <div class="panel-head-actions" style="flex-wrap:nowrap">
+              <button type="button" class="chip-btn ${monOverlayWeather ? "active" : ""}" id="monScrWxBtn">＋叠加风速耦合</button>
               <button type="button" class="btn" data-go="/stats/overview">日/月/年统计 →</button>
               <button type="button" class="btn btn-primary" data-go="/realtime-monitor">8 维精细监视 →</button>
             </div>
           </div>
           <div class="chart-wrap">
             <div class="chart-legend">
-              <div class="chart-legend-items">
-                <span class="chart-legend-item"><i class="legend-swatch" style="background:var(--ok)"></i>实时值</span>
-                <span class="chart-legend-item"><i class="legend-swatch" style="background:var(--chart-c1)"></i>日内超短期</span>
-                <span class="chart-legend-item"><i class="legend-swatch dashed" style="color:var(--chart-c2)"></i>日前短期</span>
-                <span class="chart-legend-item"><i class="legend-swatch dashed" style="color:var(--chart-c5)"></i>周前预测</span>
-              </div>
+              <div class="chart-legend-items" id="monScrLegend"></div>
               <span class="chart-readout" id="monScrReadout">—</span>
             </div>
             <svg class="chart-svg" id="monScrFourChart"></svg>
@@ -201,12 +223,30 @@
     `;
 
     const p = C().palette();
-    C().renderLineChart(document.getElementById("monScrFourChart"), rows, [
-      { key: "actual", label: "实时值", unit, color: p.ok, width: 2.6, area: true },
-      { key: "intraday", label: "日内", unit, color: p.c1, width: 2.0 },
-      { key: "day_ahead", label: "日前", unit, color: p.c2, width: 1.7, dashed: true },
-      { key: "week_ahead", label: "周前", unit, color: p.c5, width: 1.5, dashed: true },
-    ], { width: 900, height: 245, readoutEl: document.getElementById("monScrReadout") });
+    function drawMonScrChart() {
+      const specs = [
+        { key: "actual", label: "实时值", unit, color: p.ok, width: 2.6, area: true },
+        { key: "intraday", label: "日内", unit, color: p.c1, width: 2.0 },
+        { key: "day_ahead", label: "日前", unit, color: p.c2, width: 1.7, dashed: true },
+        { key: "week_ahead", label: "周前", unit, color: p.c5, width: 1.5, dashed: true },
+      ];
+      if (monOverlayWeather) {
+        specs.push({ key: "polar_wind", label: "极地风速", unit: "m/s", color: p.c4, width: 1.8, dashed: true });
+      }
+      const leg = document.getElementById("monScrLegend");
+      if (leg) {
+        leg.innerHTML = specs.map((s) => `<span class="chart-legend-item"><i class="legend-swatch ${s.dashed ? "dashed" : ""}" style="${s.dashed ? `color:${s.color}` : `background:${s.color}`}"></i>${esc(s.label)}</span>`).join("");
+      }
+      C().renderLineChart(document.getElementById("monScrFourChart"), rows, specs, {
+        width: 900, height: 245, normalize: monOverlayWeather, readoutEl: document.getElementById("monScrReadout"),
+      });
+    }
+    drawMonScrChart();
+    document.getElementById("monScrWxBtn")?.addEventListener("click", (e) => {
+      monOverlayWeather = !monOverlayWeather;
+      e.currentTarget.classList.toggle("active", monOverlayWeather);
+      drawMonScrChart();
+    });
     C().renderGauge(document.getElementById("monScrG1"), mI.pass_rate ?? 0, { unit: "%", label: "日内", color: p.ok });
     C().renderGauge(document.getElementById("monScrG2"), mD.pass_rate ?? 0, { unit: "%", label: "日前", color: p.c1 });
     C().renderGauge(document.getElementById("monScrG3"), mW.pass_rate ?? 0, { unit: "%", label: "周前", color: p.c2 });
@@ -222,6 +262,7 @@
     );
 
     stage.querySelectorAll("[data-go]").forEach((b) => b.addEventListener("click", () => navigate(b.dataset.go)));
+    stage.querySelectorAll("[data-nav]").forEach((b) => b.addEventListener("click", () => navigate(b.dataset.nav)));
     stage.querySelectorAll("[data-watch-id]").forEach((el) => el.addEventListener("click", () => { state.selectedPoint = el.dataset.watchId; navigate("/realtime-monitor"); }));
   }
 

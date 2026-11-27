@@ -295,17 +295,21 @@
       el(svg, "text", { x: pad.l - 6, y: y + 4, fill: p.axis, "font-size": 10, "text-anchor": "end", "font-family": "var(--font-mono)" }, fmtNum(v, 1));
     }
     // y = x 理想对角线
-    el(svg, "line", { x1: xOf(minV), y1: yOf(minV), x2: xOf(maxV), y2: yOf(maxV), stroke: p.warn, "stroke-dasharray": "4 4", "stroke-width": 1.4 });
+    el(svg, "line", { x1: xOf(minV), y1: yOf(minV), x2: xOf(maxV), y2: yOf(maxV), stroke: p.warn, "stroke-dasharray": "4 4", "stroke-width": 1.5 });
     el(svg, "text", { x: pad.l, y: 14, fill: p.axis, "font-size": 10.5 }, options.title || "预测 vs 实测 (y=x)");
 
     points.forEach((pt) => {
       if (!Number.isFinite(pt.actual) || !Number.isFinite(pt.predicted)) return;
-      el(svg, "circle", { cx: xOf(pt.actual), cy: yOf(pt.predicted), r: 3.1, fill: p.c1, "fill-opacity": 0.72 });
+      const cx = xOf(pt.actual);
+      const cy = yOf(pt.predicted);
+      el(svg, "circle", { cx, cy, r: 5.5, fill: p.c1, "fill-opacity": 0.14 });
+      const dot = el(svg, "circle", { cx, cy, r: 3.1, fill: p.c1, "fill-opacity": 0.84, stroke: p.labelBg, "stroke-width": 0.7 });
+      el(dot, "title", {}, `实测 ${fmtNum(pt.actual, 2)} / 预测 ${fmtNum(pt.predicted, 2)}`);
     });
   }
 
   /**
-   * 渲染正负残差柱状图（偏差分布可视化）
+   * 渲染正负残差柱状图（渐变偏差分布可视化）
    */
   function renderResidualBarChart(svg, points, options = {}) {
     if (!svg) return;
@@ -326,7 +330,9 @@
     const step = (width - pad.l - pad.r) / Math.max(points.length, 1);
     const barW = Math.max(2, step * 0.68);
 
-    el(svg, "line", { x1: pad.l, x2: width - pad.r, y1: midY, y2: midY, stroke: p.axis, "stroke-width": 1 });
+    el(svg, "line", { x1: pad.l, x2: width - pad.r, y1: pad.t, y2: pad.t, stroke: p.grid, "stroke-dasharray": "3 4" });
+    el(svg, "line", { x1: pad.l, x2: width - pad.r, y1: height - pad.b, y2: height - pad.b, stroke: p.grid, "stroke-dasharray": "3 4" });
+    el(svg, "line", { x1: pad.l, x2: width - pad.r, y1: midY, y2: midY, stroke: p.axis, "stroke-width": 1.1 });
     el(svg, "text", { x: pad.l - 6, y: pad.t + 6, fill: p.axis, "font-size": 10, "text-anchor": "end", "font-family": "var(--font-mono)" }, `+${fmtNum(maxAbs, 1)}`);
     el(svg, "text", { x: pad.l - 6, y: height - pad.b, fill: p.axis, "font-size": 10, "text-anchor": "end", "font-family": "var(--font-mono)" }, `-${fmtNum(maxAbs, 1)}`);
     el(svg, "text", { x: pad.l, y: 14, fill: p.axis, "font-size": 10.5 }, options.title || "残差分布 (预测 - 实测)");
@@ -335,19 +341,20 @@
       const h = (Math.abs(err) / maxAbs) * (halfH - 4);
       const x = pad.l + idx * step + (step - barW) / 2;
       const y = err >= 0 ? midY - h : midY;
-      el(svg, "rect", { x, y, width: barW, height: Math.max(1, h), fill: err >= 0 ? p.warn : p.c1, rx: 1 });
+      const rect = el(svg, "rect", { x, y, width: barW, height: Math.max(1.2, h), fill: err >= 0 ? p.warn : p.c1, "fill-opacity": 0.86, rx: 1.5, class: "chart-anim-bar" });
+      el(rect, "title", {}, `偏差 ${err >= 0 ? "+" : ""}${fmtNum(err, 3)}`);
     });
   }
 
   /**
-   * 渲染多模型指标横向条形对比图
+   * 渲染多模型指标横向条形对比图（带轨道槽、渐变发光条与高光端帽）
    */
   function renderCompareBars(svg, items, options = {}) {
     if (!svg) return;
     const p = palette();
     const width = options.width || 440;
     const height = options.height || 180;
-    const pad = { l: 120, r: 58, t: 16, b: 14 };
+    const pad = { l: 120, r: 64, t: 14, b: 14 };
     svg.replaceChildren();
     svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
     if (!items || !items.length) {
@@ -357,19 +364,32 @@
     const maxV = Math.max(...items.map((it) => Number(it.value || 0)), 1e-6);
     const rowH = (height - pad.t - pad.b) / items.length;
     const colors = [p.c1, p.c2, p.c3, p.c5, p.accent];
+    const trackW = width - pad.l - pad.r;
+    const defs = el(svg, "defs");
 
     items.forEach((it, idx) => {
       const y = pad.t + idx * rowH + rowH * 0.22;
-      const bh = Math.max(10, rowH * 0.56);
-      const w = ((width - pad.l - pad.r) * Math.max(0, Number(it.value || 0))) / maxV;
-      el(svg, "text", { x: pad.l - 8, y: y + bh * 0.72, fill: it.highlight ? p.accent : p.text, "font-size": 11, "font-weight": it.highlight ? 700 : 500, "text-anchor": "end" }, it.label);
-      el(svg, "rect", { x: pad.l, y, width: Math.max(2, w), height: bh, rx: 3, fill: it.highlight ? p.ok : colors[idx % colors.length], "fill-opacity": it.highlight ? 0.92 : 0.75 });
-      el(svg, "text", { x: pad.l + w + 6, y: y + bh * 0.72, fill: p.text, "font-size": 11, "font-family": "var(--font-mono)" }, `${fmtNum(it.value, options.digits ?? 2)}${options.unit ? " " + options.unit : ""}`);
+      const bh = Math.max(10, Math.min(18, rowH * 0.56));
+      const baseCol = it.highlight ? p.ok : colors[idx % colors.length];
+      const gid = `cb-${idx}-${Math.random().toString(36).slice(2, 6)}`;
+      const lg = el(defs, "linearGradient", { id: gid, x1: "0", y1: "0", x2: "1", y2: "0" });
+      el(lg, "stop", { offset: "0%", "stop-color": baseCol, "stop-opacity": "0.52" });
+      el(lg, "stop", { offset: "100%", "stop-color": baseCol, "stop-opacity": "0.96" });
+
+      const w = (trackW * Math.max(0, Number(it.value || 0))) / maxV;
+      el(svg, "text", { x: pad.l - 8, y: y + bh * 0.74, fill: it.highlight ? p.ok : p.text, "font-size": 11, "font-weight": it.highlight ? 700 : 500, "text-anchor": "end" }, it.label);
+      el(svg, "rect", { x: pad.l, y, width: trackW, height: bh, rx: bh / 2, fill: p.grid, "fill-opacity": 0.45 });
+      const bar = el(svg, "rect", { x: pad.l, y, width: Math.max(4, w), height: bh, rx: bh / 2, fill: `url(#${gid})` });
+      el(bar, "title", {}, `${it.label}: ${fmtNum(it.value, options.digits ?? 2)}${options.unit ? " " + options.unit : ""}`);
+      if (w > 6) {
+        el(svg, "circle", { cx: pad.l + w - bh / 2, cy: y + bh / 2, r: Math.max(2, bh * 0.28), fill: "#ffffff", "fill-opacity": 0.85 });
+      }
+      el(svg, "text", { x: pad.l + trackW + 7, y: y + bh * 0.74, fill: it.highlight ? p.ok : p.text, "font-size": 11, "font-weight": it.highlight ? 700 : 500, "font-family": "var(--font-mono)" }, `${fmtNum(it.value, options.digits ?? 2)}${options.unit ? " " + options.unit : ""}`);
     });
   }
 
   /**
-   * 渲染动态半圆弧形仪表盘（用于新能源渗透率、负荷率、模型合格率、风速监测）
+   * 渲染动态全息半圆弧形仪表盘（双轨雷达刻度 + 发光渐变弧 + 端点头灯）
    */
   function renderGauge(svg, value, options = {}) {
     if (!svg) return;
@@ -384,25 +404,44 @@
 
     const cx = width / 2;
     const cy = height - 18;
-    const r = Math.min(width * 0.40, height - 30);
+    const r = Math.min(width * 0.39, height - 30);
+    const outerR = r + 7;
     const arcLen = Math.PI * r;
     const d = `M ${(cx - r).toFixed(1)} ${cy} A ${r} ${r} 0 0 1 ${(cx + r).toFixed(1)} ${cy}`;
+    const dOuter = `M ${(cx - outerR).toFixed(1)} ${cy} A ${outerR} ${outerR} 0 0 1 ${(cx + outerR).toFixed(1)} ${cy}`;
     const color = options.color || (ratio >= 0.85 ? p.ok : ratio >= 0.5 ? p.c1 : p.warn);
 
-    el(svg, "path", { d, fill: "none", stroke: p.grid, "stroke-width": 10, "stroke-linecap": "round" });
+    const defs = el(svg, "defs");
+    const gid = `gg-${Math.random().toString(36).slice(2, 7)}`;
+    const lg = el(defs, "linearGradient", { id: gid, x1: "0", y1: "0", x2: "1", y2: "0" });
+    el(lg, "stop", { offset: "0%", "stop-color": p.accent, "stop-opacity": "0.82" });
+    el(lg, "stop", { offset: "100%", "stop-color": color, "stop-opacity": "1" });
+
+    // 外圈科幻雷达细刻度弧
+    el(svg, "path", { d: dOuter, fill: "none", stroke: color, "stroke-width": 1.3, "stroke-dasharray": "4 5", opacity: 0.45 });
+    // 内轨底槽
+    el(svg, "path", { d, fill: "none", stroke: p.grid, "stroke-width": 9, "stroke-linecap": "round" });
+    // 发光弧晕
+    const glowNode = el(svg, "path", {
+      d, fill: "none", stroke: color, "stroke-width": 13, "stroke-linecap": "round", opacity: 0.16,
+      "stroke-dasharray": `0 ${arcLen.toFixed(1)}`, class: "chart-anim-gauge",
+    });
     const arcNode = el(svg, "path", {
-      d,
-      fill: "none",
-      stroke: color,
-      "stroke-width": 10,
-      "stroke-linecap": "round",
-      "stroke-dasharray": `0 ${arcLen.toFixed(1)}`,
-      class: "chart-anim-gauge",
+      d, fill: "none", stroke: `url(#${gid})`, "stroke-width": 9, "stroke-linecap": "round",
+      "stroke-dasharray": `0 ${arcLen.toFixed(1)}`, class: "chart-anim-gauge",
     });
     requestAnimationFrame(() => {
-      arcNode.setAttribute("stroke-dasharray", `${(arcLen * ratio).toFixed(1)} ${arcLen.toFixed(1)}`);
+      const dash = `${(arcLen * ratio).toFixed(1)} ${arcLen.toFixed(1)}`;
+      glowNode.setAttribute("stroke-dasharray", dash);
+      arcNode.setAttribute("stroke-dasharray", dash);
     });
-    el(svg, "text", { x: cx, y: cy - 16, fill: p.text, "font-size": 20, "font-weight": 700, "text-anchor": "middle", "font-family": "var(--font-mono)" },
+    // 末端指示光珠
+    const theta = Math.PI * (1 - ratio);
+    const tipX = cx + r * Math.cos(theta);
+    const tipY = cy - r * Math.sin(theta);
+    el(svg, "circle", { cx: tipX.toFixed(1), cy: tipY.toFixed(1), r: 3.3, fill: "#ffffff", stroke: color, "stroke-width": 1.8 });
+
+    el(svg, "text", { x: cx, y: cy - 16, fill: p.text, "font-size": 19.5, "font-weight": 800, "text-anchor": "middle", "font-family": "var(--font-mono)" },
       value == null ? "—" : `${fmtNum(numVal, options.digits ?? 1)}${options.unit || "%"}`);
     if (options.label) {
       el(svg, "text", { x: cx, y: cy + 6, fill: p.axis, "font-size": 10.5, "text-anchor": "middle" }, options.label);
@@ -410,7 +449,7 @@
   }
 
   /**
-   * 渲染环形构成图（用于风/光/荷占比或全网/组合/单机占比）
+   * 渲染环形构成图（带外圈刻度雷达环与分段发光弧）
    */
   function renderDonut(svg, segments, options = {}) {
     if (!svg) return;
@@ -422,39 +461,41 @@
     const total = (segments || []).reduce((s, it) => s + Math.max(0, Number(it.value || 0)), 0);
     const cx = 66;
     const cy = height / 2;
-    const r = Math.min(46, height / 2 - 14);
+    const r = Math.min(44, height / 2 - 14);
     const circ = 2 * Math.PI * r;
     const colors = [p.c1, p.c2, p.c3, p.c5, p.c4];
 
-    el(svg, "circle", { cx, cy, r, fill: "none", stroke: p.grid, "stroke-width": 14 });
+    el(svg, "circle", { cx, cy, r: r + 8, fill: "none", stroke: p.accent, "stroke-width": 1, "stroke-dasharray": "3 5", opacity: 0.4 });
+    el(svg, "circle", { cx, cy, r, fill: "none", stroke: p.grid, "stroke-width": 13 });
     let offset = 0;
     (segments || []).forEach((seg, idx) => {
       const val = Math.max(0, Number(seg.value || 0));
       const len = total > 0 ? (val / total) * circ : 0;
       const color = seg.color || colors[idx % colors.length];
       if (len > 0.5) {
-        el(svg, "circle", {
-          cx, cy, r, fill: "none", stroke: color, "stroke-width": 14,
-          "stroke-dasharray": `${len.toFixed(1)} ${(circ - len).toFixed(1)}`,
+        const arc = el(svg, "circle", {
+          cx, cy, r, fill: "none", stroke: color, "stroke-width": 13,
+          "stroke-dasharray": `${Math.max(0.5, len - 1.2).toFixed(1)} ${(circ - Math.max(0.5, len - 1.2)).toFixed(1)}`,
           "stroke-dashoffset": (-offset).toFixed(1),
           transform: `rotate(-90 ${cx} ${cy})`,
           class: "chart-anim-gauge",
         });
+        el(arc, "title", {}, `${seg.label}: ${fmtNum(val, options.digits ?? 0)}${seg.unit ? " " + seg.unit : ""} (${total > 0 ? ((val / total) * 100).toFixed(1) : 0}%)`);
       }
       offset += len;
       const ly = 24 + idx * 24;
-      el(svg, "rect", { x: 132, y: ly - 8, width: 9, height: 9, rx: 2, fill: color });
-      el(svg, "text", { x: 146, y: ly, fill: p.axis, "font-size": 10.5 }, seg.label);
-      el(svg, "text", { x: width - 6, y: ly, fill: p.text, "font-size": 10.5, "text-anchor": "end", "font-family": "var(--font-mono)" },
+      el(svg, "rect", { x: 130, y: ly - 8, width: 9, height: 9, rx: 3, fill: color });
+      el(svg, "text", { x: 144, y: ly, fill: p.axis, "font-size": 10.5 }, seg.label);
+      el(svg, "text", { x: width - 6, y: ly, fill: p.text, "font-size": 10.5, "font-weight": 600, "text-anchor": "end", "font-family": "var(--font-mono)" },
         `${fmtNum(val, options.digits ?? 0)}${seg.unit ? " " + seg.unit : ""}`);
     });
-    el(svg, "text", { x: cx, y: cy - 2, fill: p.text, "font-size": 13, "font-weight": 700, "text-anchor": "middle", "font-family": "var(--font-mono)" },
+    el(svg, "text", { x: cx, y: cy - 2, fill: p.text, "font-size": 13.5, "font-weight": 800, "text-anchor": "middle", "font-family": "var(--font-mono)" },
       total > 0 ? fmtNum(total, options.digits ?? 0) : "—");
     el(svg, "text", { x: cx, y: cy + 12, fill: p.axis, "font-size": 9.5, "text-anchor": "middle" }, options.centerLabel || "kW");
   }
 
   /**
-   * 渲染分组/堆叠垂直柱状图（用于逐日汇总、多周期对比、多地点气象对比）
+   * 渲染分组/堆叠垂直柱状图（渐变柱体 + 顶端高光帽 + 悬停动态数值浮标）
    */
   function renderColumnChart(svg, categories, seriesList, options = {}) {
     if (!svg) return;
@@ -483,17 +524,27 @@
         }
       }
     }
-    maxV *= 1.1;
+    maxV *= 1.12;
     const plotH = height - pad.t - pad.b;
     const plotW = width - pad.l - pad.r;
     const yOf = (v) => pad.t + plotH * (1 - Math.max(0, v) / maxV);
+
+    const defs = el(svg, "defs");
+    const gradIds = seriesList.map((s, si) => {
+      const col = s.color || colors[si % colors.length];
+      const gid = `col-${si}-${Math.random().toString(36).slice(2, 6)}`;
+      const lg = el(defs, "linearGradient", { id: gid, x1: "0", y1: "0", x2: "0", y2: "1" });
+      el(lg, "stop", { offset: "0%", "stop-color": col, "stop-opacity": "0.96" });
+      el(lg, "stop", { offset: "100%", "stop-color": col, "stop-opacity": "0.42" });
+      return { gid, col };
+    });
 
     if (options.unit) el(svg, "text", { x: pad.l, y: 13, fill: p.axis, "font-size": 10.5 }, options.unit);
     for (let i = 0; i <= 3; i++) {
       const y = pad.t + (plotH * i) / 3;
       const v = maxV * (1 - i / 3);
       el(svg, "line", { x1: pad.l, x2: width - pad.r, y1: y, y2: y, stroke: p.grid, "stroke-dasharray": "3 4" });
-      el(svg, "text", { x: pad.l - 6, y: y + 3.5, fill: p.axis, "font-size": 10, "text-anchor": "end", "font-family": "var(--font-mono)" }, fmtNum(v, 0));
+      el(svg, "text", { x: pad.l - 6, y: y + 3.5, fill: p.axis, "font-size": 10, "text-anchor": "end", "font-family": "var(--font-mono)" }, fmtNum(v, maxV < 10 ? 1 : 0));
     }
 
     const groupW = plotW / categories.length;
@@ -509,23 +560,30 @@
           const yTop = yOf(acc + val);
           const yBot = yOf(acc);
           acc += val;
-          el(svg, "rect", {
-            x: bx, y: yTop, width: bw, height: Math.max(1, yBot - yTop), rx: 2,
-            fill: s.color || colors[si % colors.length], class: "chart-anim-bar",
+          const bar = el(svg, "rect", {
+            x: bx, y: yTop, width: bw, height: Math.max(1, yBot - yTop), rx: 2.5,
+            fill: `url(#${gradIds[si].gid})`, class: "chart-anim-bar",
           });
+          el(bar, "title", {}, `${cat} · ${s.label}: ${fmtNum(val, 2)}${options.unit ? " " + options.unit : ""}`);
         });
       } else {
         const n = seriesList.length;
-        const innerW = groupW * 0.72;
-        const bw = Math.min(20, Math.max(4, innerW / n - 2));
+        const innerW = groupW * 0.74;
+        const bw = Math.min(22, Math.max(4, innerW / n - 2));
         const startX = gx + (groupW - bw * n - (n - 1) * 2) / 2;
         seriesList.forEach((s, si) => {
           const val = Math.max(0, Number(s.values[ci] || 0));
           const yTop = yOf(val);
-          el(svg, "rect", {
-            x: startX + si * (bw + 2), y: yTop, width: bw, height: Math.max(1, height - pad.b - yTop), rx: 2,
-            fill: s.color || colors[si % colors.length], class: "chart-anim-bar",
+          const barH = Math.max(1.5, height - pad.b - yTop);
+          const bx = startX + si * (bw + 2);
+          const bar = el(svg, "rect", {
+            x: bx, y: yTop, width: bw, height: barH, rx: 2.5,
+            fill: `url(#${gradIds[si].gid})`, class: "chart-anim-bar",
           });
+          el(bar, "title", {}, `${cat} · ${s.label}: ${fmtNum(val, 2)}${options.unit ? " " + options.unit : ""}`);
+          if (barH > 4) {
+            el(svg, "rect", { x: bx, y: yTop, width: bw, height: 2, rx: 1, fill: gradIds[si].col });
+          }
         });
       }
     });
@@ -940,7 +998,7 @@
   }
 
   /**
-   * 渲染迷你卡片内嵌走势曲线（Sparkline）
+   * 渲染迷你卡片内嵌走势曲线（带柔和渐隐面积与末点光珠）
    */
   function sparklineSvg(values, colorVar = "var(--chart-c1)") {
     const nums = (values || []).map(Number).filter(Number.isFinite);
@@ -948,8 +1006,14 @@
     const min = Math.min(...nums);
     const max = Math.max(...nums);
     const span = max - min || 1;
-    const pts = nums.map((v, i) => `${((i / (nums.length - 1)) * 120).toFixed(1)},${(25 - ((v - min) / span) * 21).toFixed(1)}`).join(" ");
-    return `<svg class="mini-spark" viewBox="0 0 120 28" preserveAspectRatio="none"><polyline fill="none" stroke="${colorVar}" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" points="${pts}"/></svg>`;
+    const coords = nums.map((v, i) => [
+      Number(((i / (nums.length - 1)) * 116 + 2).toFixed(1)),
+      Number((24 - ((v - min) / span) * 19).toFixed(1)),
+    ]);
+    const pts = coords.map(([x, y]) => `${x},${y}`).join(" ");
+    const areaPts = `${coords[0][0]},27 ${pts} ${coords[coords.length - 1][0]},27`;
+    const last = coords[coords.length - 1];
+    return `<svg class="mini-spark" viewBox="0 0 120 28" preserveAspectRatio="none"><polygon fill="${colorVar}" fill-opacity="0.14" points="${areaPts}"/><polyline fill="none" stroke="${colorVar}" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" points="${pts}"/><circle cx="${last[0]}" cy="${last[1]}" r="2.2" fill="${colorVar}"/></svg>`;
   }
 
   window.ForecastCharts = {

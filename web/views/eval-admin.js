@@ -49,8 +49,23 @@
       { label: "评价总记录", value: String(evals.length) },
     ]);
 
+    const bestSingleRmse = models.length ? Math.min(...models.map((m) => Number(m.metrics?.rmse || Infinity))) : null;
+    const ensGain = bestSingleRmse && Number.isFinite(bestSingleRmse) && em.rmse ? ((1 - em.rmse / bestSingleRmse) * 100) : null;
+
     const stage = document.getElementById("viewStage");
     stage.innerHTML = `
+      ${U().polarPipeHtml(
+        [
+          { label: `${models.length} 候选模型同场竞技`, path: "/training/overview" },
+          { label: "极地误差诊断矩阵", path: "/evaluation" },
+          { label: "1/RMSE 动态定权集成", active: true, path: "/evaluation" },
+          { label: "最优曲线调度发布", path: "/home" },
+        ],
+        [
+          { label: ensGain != null ? `集成较最优单模 RMSE ${ensGain >= 0 ? "-" : "+"}${num(Math.abs(ensGain), 1)}%` : "多模加权集成", tone: "ok", live: true },
+          { label: `R² ${num(em.r2, 3)} · 合格 ${num(em.pass_rate, 1)}%`, tone: "accent" },
+        ]
+      )}
       <div class="dash-grid-sys">
         <section class="panel">
           <div class="panel-head">
@@ -154,6 +169,7 @@
     ], { width: 620, height: 195, digits: 3 });
 
     stage.querySelectorAll("[data-go]").forEach((b) => b.addEventListener("click", () => navigate(b.dataset.go)));
+    stage.querySelectorAll("[data-nav]").forEach((b) => b.addEventListener("click", () => navigate(b.dataset.nav)));
   }
 
   /* ==================== 2. 预测评价 · 多模型定权集成操作台 (/evaluation) ==================== */

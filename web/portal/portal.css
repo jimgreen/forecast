@@ -931,7 +931,7 @@ body.layout-resizing {
 .dash-grid-sys {
   display: grid;
   grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);
-  grid-template-rows: minmax(0, 1.28fr) minmax(0, 0.92fr);
+  grid-template-rows: minmax(0, 1.14fr) minmax(0, 1.02fr);
   gap: 6px;
   flex: 1 1 auto;
   min-height: 0;
@@ -1708,7 +1708,7 @@ button.icon-btn.active {
   transition: filter 260ms ease, transform 260ms ease;
 }
 body:not(.view-home) .cockpit-bg-img {
-  filter: brightness(0.22) blur(7px) saturate(0.85);
+  filter: brightness(0.34) blur(5px) saturate(1.06);
   transform: scale(1.03);
 }
 html[data-color-scheme="light"] .cockpit-backdrop { display: none; }
@@ -1717,8 +1717,10 @@ html[data-color-scheme="light"] .cockpit-backdrop { display: none; }
   position: absolute;
   inset: 0;
   background:
-    radial-gradient(ellipse at 50% 48%, rgba(4, 14, 34, 0.10) 20%, rgba(3, 10, 24, 0.56) 80%, rgba(2, 7, 18, 0.86) 100%),
-    linear-gradient(180deg, rgba(2, 9, 24, 0.72) 0%, rgba(2, 9, 24, 0.10) 18%, rgba(2, 9, 24, 0.08) 82%, rgba(2, 9, 24, 0.78) 100%);
+    radial-gradient(ellipse at 20% 15%, color-mix(in srgb, var(--accent) 14%, transparent) 0%, transparent 48%),
+    radial-gradient(ellipse at 82% 85%, color-mix(in srgb, var(--ok) 11%, transparent) 0%, transparent 46%),
+    radial-gradient(ellipse at 50% 48%, rgba(4, 14, 34, 0.12) 20%, rgba(3, 10, 24, 0.54) 80%, rgba(2, 7, 18, 0.84) 100%),
+    linear-gradient(180deg, rgba(2, 9, 24, 0.68) 0%, rgba(2, 9, 24, 0.10) 18%, rgba(2, 9, 24, 0.08) 82%, rgba(2, 9, 24, 0.74) 100%);
 }
 .cockpit-grid-overlay {
   position: absolute;
@@ -1746,8 +1748,159 @@ html[data-color-scheme="light"] .workbench-topbar { background: var(--bg-surface
 html[data-color-scheme="dark"] .panel,
 html[data-color-scheme="dark"] .kpi-strip,
 html[data-color-scheme="dark"] .context-bar {
-  background: color-mix(in srgb, var(--bg-surface) 88%, transparent);
+  background: color-mix(in srgb, var(--bg-surface) 82%, transparent);
+  border-color: color-mix(in srgb, var(--accent) 24%, var(--border-color));
+  box-shadow: var(--shadow-card), inset 0 1px 0 color-mix(in srgb, var(--accent) 16%, transparent);
+  backdrop-filter: blur(12px);
+}
+html[data-color-scheme="dark"] .panel:hover {
+  border-color: color-mix(in srgb, var(--accent) 44%, var(--border-color));
+}
+html[data-color-scheme="dark"] .panel::after {
+  content: "";
+  position: absolute;
+  right: 6px;
+  bottom: 6px;
+  width: 10px;
+  height: 10px;
+  border-right: 1.5px solid color-mix(in srgb, var(--accent) 45%, transparent);
+  border-bottom: 1.5px solid color-mix(in srgb, var(--accent) 45%, transparent);
+  pointer-events: none;
+}
+.panel-head h2::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 2px;
+  transform: rotate(45deg);
+  background: linear-gradient(135deg, var(--accent), var(--ok));
+  box-shadow: 0 0 8px color-mix(in srgb, var(--accent) 65%, transparent);
+  flex-shrink: 0;
+}
+html[data-color-scheme="light"] .panel {
+  box-shadow: 0 2px 10px rgba(15, 23, 42, 0.05);
+}
+html[data-color-scheme="light"] .panel-head h2::before {
+  box-shadow: none;
+}
+html[data-color-scheme="dark"] .sub-card-box {
+  background: color-mix(in srgb, var(--bg-subtle) 74%, transparent);
+  border-color: color-mix(in srgb, var(--accent) 18%, var(--border-color));
+}
+.drill-card {
+  transition: transform 160ms ease, border-color 160ms ease, box-shadow 160ms ease, background 160ms ease;
+}
+.drill-card:hover {
+  transform: translateY(-2px);
+  box-shadow: var(--shadow-card), 0 0 16px color-mix(in srgb, var(--accent) 22%, transparent);
+}
+
+/* 极地极端环境 × 能源气象耦合全息脉动管线（30px 单行高密度，用于各大屏顶部/中段） */
+.polar-pipe-flow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-height: 32px;
+  padding: 3px 10px;
+  border-radius: var(--radius-card);
+  border: 1px solid color-mix(in srgb, var(--accent) 30%, var(--border-color));
+  background: linear-gradient(
+    90deg,
+    color-mix(in srgb, var(--accent) 11%, var(--bg-surface)) 0%,
+    color-mix(in srgb, var(--bg-surface) 84%, transparent) 50%,
+    color-mix(in srgb, var(--ok) 11%, var(--bg-surface)) 100%
+  );
   backdrop-filter: blur(10px);
+  flex-shrink: 0;
+  overflow-x: auto;
+}
+.polar-pipe-nodes {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+}
+.polar-pipe-node {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: var(--radius-pill);
+  font-size: 11px;
+  font-weight: 600;
+  background: color-mix(in srgb, var(--bg-subtle) 86%, transparent);
+  border: 1px solid color-mix(in srgb, var(--accent) 26%, var(--border-color));
+  color: var(--text-primary);
+  cursor: pointer;
+  transition: border-color 140ms ease, background 140ms ease, transform 140ms ease;
+}
+.polar-pipe-node:hover {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  transform: translateY(-1px);
+}
+.polar-pipe-node.is-active {
+  border-color: var(--ok);
+  background: var(--ok-soft);
+  color: var(--ok);
+}
+.polar-pipe-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+  box-shadow: 0 0 8px var(--accent);
+  animation: pulseDot 2.1s infinite;
+}
+.polar-pipe-node.is-active .polar-pipe-dot {
+  background: var(--ok);
+  box-shadow: 0 0 8px var(--ok);
+}
+.polar-pipe-arrow {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--accent);
+  opacity: 0.78;
+  letter-spacing: -1px;
+}
+.polar-pipe-metrics {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+  margin-left: auto;
+}
+.polar-live-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: var(--radius-pill);
+  font-size: 11px;
+  font-family: var(--font-mono);
+  font-weight: 600;
+  background: color-mix(in srgb, var(--accent) 14%, var(--bg-subtle));
+  border: 1px solid color-mix(in srgb, var(--accent) 34%, transparent);
+  color: var(--accent);
+  white-space: nowrap;
+}
+.polar-live-chip.ok {
+  background: color-mix(in srgb, var(--ok) 14%, var(--bg-subtle));
+  border-color: color-mix(in srgb, var(--ok) 36%, transparent);
+  color: var(--ok);
+}
+.polar-live-chip.warn {
+  background: color-mix(in srgb, var(--warn) 16%, var(--bg-subtle));
+  border-color: color-mix(in srgb, var(--warn) 38%, transparent);
+  color: var(--warn);
+}
+.polar-live-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+  animation: pulseDot 1.8s infinite;
 }
 html[data-color-scheme="dark"] .workbench-sidebar {
   background: color-mix(in srgb, var(--sidebar-bg) 92%, transparent);

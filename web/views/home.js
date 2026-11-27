@@ -42,6 +42,30 @@
     return 13.12 + 0.6215 * tc - 11.37 * Math.pow(vKmh, 0.16) + 0.3965 * tc * Math.pow(vKmh, 0.16);
   }
 
+  function polarRegimeLabel(windMps, solarWm2, wcTemp) {
+    if (Number(windMps || 0) >= 12) return { text: "强风主导 · 风电满发", tone: "ok" };
+    if (Number(solarWm2 || 0) >= 260) return { text: "极昼高辐照 · 光伏主力", tone: "ok" };
+    if (wcTemp != null && wcTemp <= -20) return { text: "极寒强风寒 · 采暖抬升", tone: "warn" };
+    return { text: "极地多源稳态耦合", tone: "accent" };
+  }
+
+  /**
+   * 渲染极地极端环境 × 能源气象耦合单行全息脉冲管线（供全部大屏主页面复用）
+   */
+  function polarPipeHtml(nodes = [], chips = []) {
+    const nodeHtml = nodes
+      .map((n, idx) => {
+        const sep = idx > 0 ? `<span class="polar-pipe-arrow">▸▸</span>` : "";
+        const navAttr = n.path ? ` data-nav="${esc(n.path)}"` : "";
+        return `${sep}<button type="button" class="polar-pipe-node ${n.active ? "is-active" : ""}"${navAttr}><i class="polar-pipe-dot"></i>${esc(n.label)}</button>`;
+      })
+      .join("");
+    const chipHtml = chips
+      .map((c) => `<span class="polar-live-chip ${esc(c.tone || "")}">${c.live ? `<i class="polar-live-dot"></i>` : ""}${esc(c.label)}</span>`)
+      .join("");
+    return `<div class="polar-pipe-flow"><div class="polar-pipe-nodes">${nodeHtml}</div><div class="polar-pipe-metrics">${chipHtml}</div></div>`;
+  }
+
   let sysDayMode = "today";
   let sysPowerView = "all";
   let sysWeatherView = "wind_speed_mps";
@@ -59,6 +83,12 @@
     const wcTemp = calcWindChill(snap.temperature_c, snap.wind_speed_mps);
     const dayLabel = sysDayMode === "tomorrow" ? `次日 ${data.date_str}` : `当日 ${data.date_str}`;
     syncSidebarHealth(snap, pr, wcTemp);
+    const windKeySys = hasVariance(rows, "wind_speed_actual") ? "wind_speed_actual" : "wind_speed_mps";
+    const windPKeySys = windKeySys === "wind_speed_actual" && hasVariance(rows, "wind_actual") ? "wind_actual" : "wind_power_kw";
+    const tempKeySys = hasVariance(rows, "temperature_actual") ? "temperature_actual" : "temperature_c";
+    const rWindSys = calcPearson(rows, windKeySys, windPKeySys);
+    const rTempSys = calcPearson(rows, tempKeySys, "load_kw");
+    const regimeSys = polarRegimeLabel(snap.wind_speed_mps, snap.solar_radiation_wm2, wcTemp);
 
     renderKpiStrip([
       { label: "调度日", value: dayLabel, tone: "accent" },
@@ -71,6 +101,19 @@
 
     const stage = document.getElementById("viewStage");
     stage.innerHTML = `
+      ${polarPipeHtml(
+        [
+          { label: `多源 NWP ${ds.nwp_enabled ?? 5}/${ds.nwp_total ?? 5}`, path: "/data-sources/nwp/overview" },
+          { label: "本地微气象 MOS", path: "/data-sources/micro/overview" },
+          { label: "历史去污建模", path: "/data-sources/history/overview" },
+          { label: "源荷联合预测", active: true, path: "/home" },
+        ],
+        [
+          { label: regimeSys.text, tone: regimeSys.tone, live: true },
+          { label: `风→风电 r=${rWindSys != null ? (rWindSys >= 0 ? "+" : "") + rWindSys.toFixed(2) : "—"}`, tone: "ok" },
+          { label: `温→负荷 r=${rTempSys != null ? (rTempSys >= 0 ? "+" : "") + rTempSys.toFixed(2) : "—"}`, tone: "accent" },
+        ]
+      )}
       <div class="dash-grid-sys">
         <section class="panel">
           <div class="panel-head">
@@ -87,6 +130,7 @@
                 <button type="button" class="seg-btn ${sysPowerView === "all" ? "active" : ""}" data-spv="all">全部</button>
                 <button type="button" class="seg-btn ${sysPowerView === "ren" ? "active" : ""}" data-spv="ren">新能源</button>
                 <button type="button" class="seg-btn ${sysPowerView === "load" ? "active" : ""}" data-spv="load">负荷</button>
+                <button type="button" class="seg-btn ${sysPowerView === "couple" ? "active" : ""}" data-spv="couple">能气耦合</button>
               </div>
               <a class="btn" href="/api/dispatch-input?horizon=day_ahead&point_id=${encodeURIComponent(state.selectedPoint)}&format=csv">导出</a>
               <button type="button" class="btn btn-primary" id="sysQuickRunBtn">▶ 预测</button>
@@ -235,7 +279,16 @@
 
     function drawPowerChart() {
       let specs;
-      if (sysPowerView === "ren") {
+      let normalize = false;
+      if (sysPowerView === "couple") {
+        specs = [
+          { key: windKeySys, label: "极地风速", unit: "m/s", color: p.c1, width: 2.0, dashed: true },
+          { key: windPKeySys, label: "风电出力", unit: "kW", color: p.ok, width: 2.3, area: true },
+          { key: tempKeySys, label: "极地气温", unit: "°C", color: p.c4, width: 1.7, dashed: true },
+          { key: "load_kw", label: "采暖负荷", unit: "kW", color: p.warn, width: 2.0 },
+        ];
+        normalize = true;
+      } else if (sysPowerView === "ren") {
         specs = [
           { key: "renewable_power_kw", label: "新能源预测", unit: "kW", color: p.c1, width: 2.2, area: true },
           { key: "renewable_actual", label: "新能源实时", unit: "kW", color: p.ok, width: 2.5 },
@@ -262,7 +315,8 @@
         .join("");
       C().renderLineChart(document.getElementById("sysMainChart"), rows, specs, {
         width: 920,
-        height: 270,
+        height: 255,
+        normalize,
         readoutEl: document.getElementById("sysMainReadout"),
       });
     }
@@ -836,7 +890,17 @@
     });
   }
 
-  const helpers = { renderKpiStrip, fmtTs, statusPill, calcWindChill, syncSidebarHealth };
+  const helpers = {
+    renderKpiStrip,
+    fmtTs,
+    statusPill,
+    calcWindChill,
+    calcPearson,
+    hasVariance,
+    polarRegimeLabel,
+    polarPipeHtml,
+    syncSidebarHealth,
+  };
   window.ForecastUIHelpers = helpers;
   window.ForecastHomeView = { renderCockpitHome, renderSystemOverview };
   window.ForecastDashboardViews = { renderCockpitHome, renderSystemOverview, ...helpers };

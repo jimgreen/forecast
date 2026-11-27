@@ -98,6 +98,19 @@
 
     const stage = document.getElementById("viewStage");
     stage.innerHTML = `
+      ${U().polarPipeHtml(
+        [
+          { label: `当日 15min (${dayP.target?.slice(5) || "24h"})`, active: true, path: "/stats" },
+          { label: `当月逐日 (${monthP.target || "30d"})`, path: "/stats" },
+          { label: `当年极昼/极夜月度 (${yearP.target || "12m"})`, path: "/stats" },
+          { label: "四线监视对照", path: "/realtime-monitor/overview" },
+        ],
+        [
+          { label: `极地跨周期统计 · ${ov.point_id}`, tone: "accent", live: true },
+          { label: `日/月/年合格 ${num(dm.pass_rate, 0)}%/${num(mm.pass_rate, 0)}%/${num(ym.pass_rate, 0)}%`, tone: "ok" },
+          { label: `年度 R² ${num(ym.r2, 3)}`, tone: "ok" },
+        ]
+      )}
       <div class="dash-grid-sys">
         <section class="panel">
           <div class="panel-head">
@@ -241,6 +254,7 @@
       statsState.horizon = e.target.value;
       renderStatsScreen(ctx);
     });
+    stage.querySelectorAll("[data-nav]").forEach((b) => b.addEventListener("click", () => navigate(b.dataset.nav)));
     stage.querySelectorAll("[data-drill-gran]").forEach((el) => {
       el.addEventListener("click", () => {
         statsState.granularity = el.dataset.drillGran;

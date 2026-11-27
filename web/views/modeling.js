@@ -100,7 +100,8 @@
 
     const posMap = new Map();
     cols.forEach((col) => {
-      add("text", { x: col.x, y: 18, fill: p.axis, "font-size": 10.5, "font-weight": 600, "text-anchor": "middle" }, col.title);
+      add("rect", { x: col.x - col.w / 2, y: 4, width: col.w, height: 19, rx: 9.5, fill: p.labelBg, stroke: col.color, "stroke-opacity": 0.45, "stroke-width": 1 });
+      add("text", { x: col.x, y: 17, fill: col.color, "font-size": 10, "font-weight": 700, "text-anchor": "middle" }, col.title);
       const count = Math.max(col.items.length, 1);
       const gap = (H - 42) / count;
       col.items.forEach((pt, idx) => {
@@ -116,10 +117,9 @@
         const to = posMap.get(wp.id);
         if (!to) return;
         const mx = (from.x + from.w / 2 + to.x - to.w / 2) / 2;
-        add("path", {
-          d: `M ${from.x + from.w / 2} ${from.y} C ${mx} ${from.y}, ${mx} ${to.y}, ${to.x - to.w / 2} ${to.y}`,
-          fill: "none", stroke: p.c5, "stroke-width": 1.2, "stroke-opacity": 0.42, "stroke-dasharray": "4 5", class: "topo-flow-link",
-        });
+        const dPath = `M ${from.x + from.w / 2} ${from.y} C ${mx} ${from.y}, ${mx} ${to.y}, ${to.x - to.w / 2} ${to.y}`;
+        add("path", { d: dPath, fill: "none", stroke: p.c5, "stroke-width": 2.4, "stroke-opacity": 0.14 });
+        add("path", { d: dPath, fill: "none", stroke: p.c5, "stroke-width": 1.35, "stroke-opacity": 0.56, "stroke-dasharray": "5 5", class: "topo-flow-link" });
       });
     });
 
@@ -128,10 +128,10 @@
         const from = posMap.get(pt.weather_point_id);
         const to = posMap.get(pt.id);
         const mx = (from.x + from.w / 2 + to.x - to.w / 2) / 2;
-        add("path", {
-          d: `M ${from.x + from.w / 2} ${from.y} C ${mx} ${from.y}, ${mx} ${to.y}, ${to.x - to.w / 2} ${to.y}`,
-          fill: "none", stroke: p.accent, "stroke-width": 1.4, "stroke-opacity": 0.56, "stroke-dasharray": "5 5", class: "topo-flow-link",
-        });
+        const dPath = `M ${from.x + from.w / 2} ${from.y} C ${mx} ${from.y}, ${mx} ${to.y}, ${to.x - to.w / 2} ${to.y}`;
+        const linkCol = pt.domain === "load" ? p.c2 : p.ok;
+        add("path", { d: dPath, fill: "none", stroke: linkCol, "stroke-width": 3, "stroke-opacity": 0.14 });
+        add("path", { d: dPath, fill: "none", stroke: linkCol, "stroke-width": 1.6, "stroke-opacity": 0.72, "stroke-dasharray": "6 5", class: "topo-flow-link" });
       }
     });
 
@@ -175,6 +175,18 @@
 
     const stage = document.getElementById("viewStage");
     stage.innerHTML = `
+      ${U().polarPipeHtml(
+        [
+          { label: "4 源公开 NWP", path: "/data-sources/nwp/overview" },
+          { label: `极地微气象站 (${pts.filter((p) => p.domain === "weather").length})`, path: "/data-sources/micro/overview" },
+          { label: `风/光/荷独立预测点 (${pts.length})`, active: true, path: "/points" },
+          { label: "三尺度模型绑定", path: "/training/overview" },
+        ],
+        [
+          { label: "74°56'S 秦岭站血缘拓扑", tone: "accent", live: true },
+          { label: `气象耦合联动 ${num(linkedRate, 0)}%`, tone: "ok" },
+        ]
+      )}
       <div class="dash-grid-sys">
         <section class="panel">
           <div class="panel-head">
@@ -259,6 +271,7 @@
     );
 
     stage.querySelectorAll("[data-go]").forEach((b) => b.addEventListener("click", () => navigate(b.dataset.go)));
+    stage.querySelectorAll("[data-nav]").forEach((b) => b.addEventListener("click", () => navigate(b.dataset.nav)));
     stage.querySelectorAll("[data-pick-go]").forEach((tr) => tr.addEventListener("click", () => { state.selectedPoint = tr.dataset.pickGo; navigate("/points"); }));
     stage.querySelectorAll("[data-topo-pt]").forEach((g) => g.addEventListener("click", () => {
       if (g.dataset.topoPt === "__NWP__") { navigate("/data-sources/nwp/overview"); return; }
@@ -470,6 +483,18 @@
 
     const stage = document.getElementById("viewStage");
     stage.innerHTML = `
+      ${U().polarPipeHtml(
+        [
+          { label: "NWP+微气象特征", path: "/data-sources/micro/overview" },
+          { label: "极寒上包络去污", path: "/data-sources/history/overview" },
+          { label: "4 候选策略并训", active: true, path: "/training" },
+          { label: "1/RMSE 加权集成", path: "/evaluation/overview" },
+        ],
+        [
+          { label: `训练成功率 ${num(okRate, 1)}%`, tone: "ok", live: true },
+          { label: `点位覆盖 ${coveredPts}/${state.points.length}`, tone: "accent" },
+        ]
+      )}
       <div class="dash-grid-sys">
         <section class="panel">
           <div class="panel-head">
@@ -559,6 +584,7 @@
     );
 
     stage.querySelectorAll("[data-go]").forEach((b) => b.addEventListener("click", () => navigate(b.dataset.go)));
+    stage.querySelectorAll("[data-nav]").forEach((b) => b.addEventListener("click", () => navigate(b.dataset.nav)));
   }
 
   /* ==================== 2B. 模型训练 · 业务操作台 (/training) ==================== */
@@ -734,6 +760,18 @@
 
     const stage = document.getElementById("viewStage");
     stage.innerHTML = `
+      ${U().polarPipeHtml(
+        [
+          { label: "极地 NWP 同步", path: "/data-sources/nwp/overview" },
+          { label: "气象 MOS 修正", path: "/data-sources/micro/overview" },
+          { label: "源荷并行推理发射", active: true, path: "/launch" },
+          { label: "15min 调度入库", path: "/realtime-monitor/overview" },
+        ],
+        [
+          { label: `任务成功率 ${num(okRate, 1)}%`, tone: "ok", live: true },
+          { label: `自动调度 ${schedules.filter((s) => s.enabled).length}/${schedules.length}`, tone: "accent" },
+        ]
+      )}
       <div class="dash-grid-sys">
         <section class="panel">
           <div class="panel-head">
@@ -836,6 +874,7 @@
     ], { centerLabel: "触发" });
 
     stage.querySelectorAll("[data-go]").forEach((b) => b.addEventListener("click", () => navigate(b.dataset.go)));
+    stage.querySelectorAll("[data-nav]").forEach((b) => b.addEventListener("click", () => navigate(b.dataset.nav)));
     document.getElementById("launchScreenAllBtn").addEventListener("click", async (e) => {
       e.currentTarget.disabled = true;
       try {
