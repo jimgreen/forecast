@@ -1,0 +1,637 @@
+/* 多语言（zh-CN / en-US / ru-RU）与 SCADA 同源 14 套主题偏好引擎 */
+(() => {
+  "use strict";
+
+  const THEME_KEY = "forecast_ui_theme";
+  const LANG_KEY = "forecast_ui_lang";
+
+  const THEMES = [
+    "ocean-slate",
+    "precision-dark",
+    "sci-fi-cyan",
+    "sci-fi-purple",
+    "sci-fi-matrix",
+    "nord-dark",
+    "industrial-amber",
+    "glassmorphism",
+    "minimalist-light",
+    "arctic-frost",
+    "slate-daylight",
+    "warm-paper",
+    "bento-grid",
+    "editorial",
+  ];
+
+  const DARK_THEMES = new Set([
+    "ocean-slate",
+    "precision-dark",
+    "sci-fi-cyan",
+    "sci-fi-purple",
+    "sci-fi-matrix",
+    "nord-dark",
+    "industrial-amber",
+    "glassmorphism",
+  ]);
+
+  const LANGS = ["zh-CN", "en-US", "ru-RU"];
+
+  const I18N_DICT = {
+    "zh-CN": {
+      "app.brand": "FORECAST",
+      "app.subtitle": "南极考察站高比例新能源预测平台",
+      "ui.theme.label": "界面风格",
+      "ui.lang.label": "界面语言",
+      "ui.prefs.btn": "风格",
+      "ui.fullscreen": "全屏切换",
+      "ui.refresh": "刷新",
+      "ui.connected": "Web 已连接",
+      "ui.disconnected": "Web 连接失败",
+      "ui.checking": "连接检查中…",
+      "ui.theme.ocean-slate": "深海工业蓝",
+      "ui.theme.precision-dark": "精密暗黑",
+      "ui.theme.sci-fi-cyan": "科幻 · 电光青",
+      "ui.theme.sci-fi-purple": "科幻 · 赛博紫",
+      "ui.theme.sci-fi-matrix": "科幻 · 矩阵绿",
+      "ui.theme.nord-dark": "北欧极夜",
+      "ui.theme.industrial-amber": "碳黑琥珀",
+      "ui.theme.glassmorphism": "毛玻璃拟态",
+      "ui.theme.minimalist-light": "极简明亮",
+      "ui.theme.arctic-frost": "极地冰蓝",
+      "ui.theme.slate-daylight": "冷灰工程",
+      "ui.theme.warm-paper": "护眼暖纸",
+      "ui.theme.bento-grid": "便当盒网格",
+      "ui.theme.editorial": "编辑杂志",
+
+      "nav.section.system": "主目录",
+      "nav.section.modules": "多尺度调度预测",
+      "nav.system.overview": "主页面",
+      "nav.realtime.monitor": "实时监视",
+      "nav.main.home": "主页面",
+      "nav.main.points": "预测点定义",
+      "nav.main.training": "模型训练",
+      "nav.main.launch": "算法启动",
+      "nav.main.monitor": "实时监视",
+      "nav.main.evaluation": "预测评价",
+      "nav.main.settings": "参数配置",
+      "nav.main.logs": "运行日志",
+      "nav.sub.screen": "大屏主页面",
+      "nav.sub.work": "业务操作台",
+      "nav.badge.home": "总屏",
+      "nav.badge.points": "点位",
+      "nav.badge.training": "多模",
+      "nav.badge.launch": "调度",
+      "nav.badge.monitor": "4线",
+      "nav.badge.evaluation": "加权",
+      "nav.badge.settings": "策略",
+      "nav.badge.logs": "审计",
+      "ui.tour": "大屏巡检轮播",
+      "ctx.screen": "大屏主页",
+      "ctx.work": "操作台",
+      "ctx.allDomains": "全部域",
+      "ctx.h.week_ahead": "周前 7d",
+      "ctx.h.day_ahead": "日前 24h",
+      "ctx.h.ultrashort": "日内 4h",
+      "ctx.h.hour_ahead": "小时前 1h",
+      "mod.week_ahead": "周前预测",
+      "mod.day_ahead": "日前预测",
+      "mod.intraday": "日内预测",
+      "mod.week_ahead.tag": "7天 · 672点",
+      "mod.day_ahead.tag": "24h · 96点",
+      "mod.intraday.tag": "4h / 1h",
+      "sub.overview": "大屏主页",
+      "sub.weather": "气象预测",
+      "sub.renewable": "新能源预测",
+      "sub.load": "负荷预测",
+      "page.overview": "大屏主页面",
+      "page.points": "预测点定义",
+      "page.run": "预测启动",
+      "page.query": "历史查询",
+      "page.eval": "预测评价",
+      "page.config": "参数配置",
+
+      "horizon.week_ahead": "周前 · 7天 (672点)",
+      "horizon.day_ahead": "日前 · 24h (96点)",
+      "horizon.ultrashort": "日内超短期 · 4h (16点)",
+      "horizon.hour_ahead": "日内小时前 · 1h (4点)",
+
+      "scope.all": "全部粒度",
+      "scope.grid": "全网预测",
+      "scope.group": "组合预测",
+      "scope.unit": "单机预测",
+      "domain.weather": "气象地点",
+      "domain.renewable": "新能源",
+      "domain.load": "负荷",
+      "domain.mixed": "综合微网",
+
+      "kpi.points": "启用预测点",
+      "kpi.pv": "光伏预测",
+      "kpi.wind": "风电预测",
+      "kpi.renewable": "新能源总出力",
+      "kpi.load": "负荷预测",
+      "kpi.netLoad": "净负荷",
+      "kpi.penetration": "新能源渗透率",
+      "kpi.windSpeed": "预测风速",
+      "kpi.temp": "预测气温",
+      "kpi.solar": "太阳辐射",
+      "kpi.models": "启用模型",
+      "kpi.schedules": "自动调度",
+      "kpi.pendingEval": "待实测评估",
+      "kpi.curtailment": "弃电状态",
+      "kpi.renewableKwh": "预计新能源电量",
+      "kpi.loadKwh": "预计总用电量",
+      "kpi.peakLoad": "峰值负荷",
+      "kpi.valleyLoad": "谷值负荷",
+      "kpi.mae": "平均 MAE",
+      "kpi.rmse": "平均 RMSE",
+      "kpi.bias": "偏差 BIAS",
+      "kpi.nmae": "归一化 nMAE",
+
+      "action.newPoint": "新增预测点",
+      "action.edit": "编辑",
+      "action.delete": "删除",
+      "action.train": "单独训练",
+      "action.rollingUpdate": "滚动更新",
+      "action.runNow": "立即启动预测",
+      "action.runSelected": "启动所选点预测",
+      "action.runAll": "一键全链预测",
+      "action.query": "查询",
+      "action.exportCsv": "导出 CSV",
+      "action.exportDispatch": "导出调度输入",
+      "action.exportStats": "导出统计",
+      "action.backLatest": "返回最新",
+      "action.viewResult": "查看结果",
+      "action.retry": "重试",
+      "action.evaluate": "立即评价",
+      "action.evaluatePending": "刷新待实测评价",
+      "action.save": "保存配置",
+      "action.addSchedule": "保存定时任务",
+      "action.selectAll": "全选",
+      "action.clearAll": "清空",
+      "action.cancel": "取消",
+      "action.confirm": "确认",
+      "action.confirmDelete": "确认删除",
+      "action.drill": "进入大屏 →",
+
+      "status.success": "成功",
+      "status.failed": "失败",
+      "status.running": "运行中",
+      "status.accepted": "已排队",
+      "status.pending": "待实测",
+      "status.enabled": "启用",
+      "status.disabled": "停用",
+      "status.unknown": "未知",
+      "status.confirmed": "已确认",
+
+      "alert.POLAR_HIGH_WIND": "极地大风预警",
+      "alert.POLAR_LOW_TEMP": "极地低温预警",
+      "alert.HIGH_RENEWABLE_SHARE": "高渗透率运行",
+      "alert.SURPLUS_CURTAIL_RISK": "弃电/盈余风险",
+
+      "modal.confirmDeleteTitle": "确认删除",
+      "modal.confirmDeletePoint": "删除预测点 {id} ({name}) 及其关联预测与评价记录？",
+      "modal.confirmDeleteSchedule": "删除定时任务 {name} ？",
+      "empty.none": "—",
+      "empty.noData": "暂无数据",
+    },
+
+    "en-US": {
+      "app.brand": "FORECAST",
+      "app.subtitle": "Antarctic Station High-Renewable Forecast Platform",
+      "ui.theme.label": "Theme",
+      "ui.lang.label": "Language",
+      "ui.prefs.btn": "UI",
+      "ui.fullscreen": "Fullscreen",
+      "ui.refresh": "Refresh",
+      "ui.connected": "Connected",
+      "ui.disconnected": "Disconnected",
+      "ui.checking": "Checking…",
+      "ui.theme.ocean-slate": "Ocean Slate",
+      "ui.theme.precision-dark": "Precision Dark",
+      "ui.theme.sci-fi-cyan": "Sci-Fi · Cyan",
+      "ui.theme.sci-fi-purple": "Sci-Fi · Purple",
+      "ui.theme.sci-fi-matrix": "Sci-Fi · Matrix",
+      "ui.theme.nord-dark": "Nord Dark",
+      "ui.theme.industrial-amber": "Industrial Amber",
+      "ui.theme.glassmorphism": "Glassmorphism",
+      "ui.theme.minimalist-light": "Minimalist Light",
+      "ui.theme.arctic-frost": "Arctic Frost",
+      "ui.theme.slate-daylight": "Slate Daylight",
+      "ui.theme.warm-paper": "Warm Paper",
+      "ui.theme.bento-grid": "Bento Grid",
+      "ui.theme.editorial": "Editorial",
+
+      "nav.section.system": "Main Menu",
+      "nav.section.modules": "Dispatch Horizons",
+      "nav.system.overview": "Overview",
+      "nav.realtime.monitor": "Live Monitor",
+      "nav.main.home": "Overview",
+      "nav.main.points": "Forecast Points",
+      "nav.main.training": "Model Training",
+      "nav.main.launch": "Algorithm Launch",
+      "nav.main.monitor": "Live Monitor",
+      "nav.main.evaluation": "Evaluation",
+      "nav.main.settings": "Parameters",
+      "nav.main.logs": "Run Logs",
+      "nav.sub.screen": "Overview Screen",
+      "nav.sub.work": "Console",
+      "nav.badge.home": "HUB",
+      "nav.badge.points": "PTS",
+      "nav.badge.training": "ML",
+      "nav.badge.launch": "RUN",
+      "nav.badge.monitor": "4-LN",
+      "nav.badge.evaluation": "ENS",
+      "nav.badge.settings": "CFG",
+      "nav.badge.logs": "LOG",
+      "ui.tour": "Auto Screen Tour",
+      "ctx.screen": "Screen",
+      "ctx.work": "Console",
+      "ctx.allDomains": "All",
+      "ctx.h.week_ahead": "Week 7d",
+      "ctx.h.day_ahead": "Day 24h",
+      "ctx.h.ultrashort": "Intra 4h",
+      "ctx.h.hour_ahead": "Hour 1h",
+      "mod.week_ahead": "Week-Ahead",
+      "mod.day_ahead": "Day-Ahead",
+      "mod.intraday": "Intraday",
+      "mod.week_ahead.tag": "7d · 672 pts",
+      "mod.day_ahead.tag": "24h · 96 pts",
+      "mod.intraday.tag": "4h / 1h",
+      "sub.overview": "Overview Screen",
+      "sub.weather": "Weather",
+      "sub.renewable": "Renewable",
+      "sub.load": "Load",
+      "page.overview": "Dashboard",
+      "page.points": "Points",
+      "page.run": "Launch",
+      "page.query": "History",
+      "page.eval": "Evaluation",
+      "page.config": "Config",
+
+      "horizon.week_ahead": "Week-Ahead · 7d (672)",
+      "horizon.day_ahead": "Day-Ahead · 24h (96)",
+      "horizon.ultrashort": "Intraday 4h (16)",
+      "horizon.hour_ahead": "Intraday 1h (4)",
+
+      "scope.all": "All Scopes",
+      "scope.grid": "Grid",
+      "scope.group": "Group",
+      "scope.unit": "Unit",
+      "domain.weather": "Weather Site",
+      "domain.renewable": "Renewable",
+      "domain.load": "Load",
+      "domain.mixed": "Microgrid",
+
+      "kpi.points": "Active Points",
+      "kpi.pv": "PV Forecast",
+      "kpi.wind": "Wind Forecast",
+      "kpi.renewable": "Renewable Total",
+      "kpi.load": "Load Forecast",
+      "kpi.netLoad": "Net Load",
+      "kpi.penetration": "RES Share",
+      "kpi.windSpeed": "Wind Speed",
+      "kpi.temp": "Temperature",
+      "kpi.solar": "Irradiance",
+      "kpi.models": "Models",
+      "kpi.schedules": "Schedules",
+      "kpi.pendingEval": "Pending Eval",
+      "kpi.curtailment": "Curtailment",
+      "kpi.renewableKwh": "RES Energy",
+      "kpi.loadKwh": "Load Energy",
+      "kpi.peakLoad": "Peak Load",
+      "kpi.valleyLoad": "Valley Load",
+      "kpi.mae": "Avg MAE",
+      "kpi.rmse": "Avg RMSE",
+      "kpi.bias": "BIAS",
+      "kpi.nmae": "nMAE",
+
+      "action.newPoint": "Add Point",
+      "action.edit": "Edit",
+      "action.delete": "Delete",
+      "action.train": "Train",
+      "action.rollingUpdate": "Rolling Update",
+      "action.runNow": "Run Now",
+      "action.runSelected": "Run Selected",
+      "action.runAll": "Run All",
+      "action.query": "Query",
+      "action.exportCsv": "Export CSV",
+      "action.exportDispatch": "Export Dispatch Input",
+      "action.exportStats": "Export Stats",
+      "action.backLatest": "Latest",
+      "action.viewResult": "Inspect",
+      "action.retry": "Retry",
+      "action.evaluate": "Evaluate",
+      "action.evaluatePending": "Refresh Pending",
+      "action.save": "Save",
+      "action.addSchedule": "Save Schedule",
+      "action.selectAll": "All",
+      "action.clearAll": "Clear",
+      "action.cancel": "Cancel",
+      "action.confirm": "Confirm",
+      "action.confirmDelete": "Delete",
+      "action.drill": "Open →",
+
+      "status.success": "Success",
+      "status.failed": "Failed",
+      "status.running": "Running",
+      "status.accepted": "Queued",
+      "status.pending": "Pending",
+      "status.enabled": "Enabled",
+      "status.disabled": "Disabled",
+      "status.unknown": "Unknown",
+      "status.confirmed": "Confirmed",
+
+      "alert.POLAR_HIGH_WIND": "High Wind",
+      "alert.POLAR_LOW_TEMP": "Extreme Cold",
+      "alert.HIGH_RENEWABLE_SHARE": "High RES Share",
+      "alert.SURPLUS_CURTAIL_RISK": "Surplus Risk",
+
+      "modal.confirmDeleteTitle": "Confirm Delete",
+      "modal.confirmDeletePoint": "Delete point {id} ({name}) and related forecast records?",
+      "modal.confirmDeleteSchedule": "Delete schedule {name}?",
+      "empty.none": "—",
+      "empty.noData": "No Data",
+    },
+
+    "ru-RU": {
+      "app.brand": "FORECAST",
+      "app.subtitle": "Прогнозирование ВИЭ антарктической станции",
+      "ui.theme.label": "Стиль",
+      "ui.lang.label": "Язык",
+      "ui.prefs.btn": "Вид",
+      "ui.fullscreen": "Полный экран",
+      "ui.refresh": "Обновить",
+      "ui.connected": "Связь ОК",
+      "ui.disconnected": "Нет связи",
+      "ui.checking": "Проверка…",
+      "ui.theme.ocean-slate": "Глубокий океан",
+      "ui.theme.precision-dark": "Тёмный приборный",
+      "ui.theme.sci-fi-cyan": "Sci-Fi · Циан",
+      "ui.theme.sci-fi-purple": "Sci-Fi · Пурпур",
+      "ui.theme.sci-fi-matrix": "Sci-Fi · Матрица",
+      "ui.theme.nord-dark": "Полярная ночь",
+      "ui.theme.industrial-amber": "Янтарь и карбон",
+      "ui.theme.glassmorphism": "Стекломорфизм",
+      "ui.theme.minimalist-light": "Светлый минимализм",
+      "ui.theme.arctic-frost": "Арктический лёд",
+      "ui.theme.slate-daylight": "Инженерный серый",
+      "ui.theme.warm-paper": "Тёплая бумага",
+      "ui.theme.bento-grid": "Сетка Бенто",
+      "ui.theme.editorial": "Журнальный",
+
+      "nav.section.system": "Главное меню",
+      "nav.section.modules": "Горизонты диспетчеризации",
+      "nav.system.overview": "Главный экран",
+      "nav.realtime.monitor": "Онлайн-монитор",
+      "nav.main.home": "Главный экран",
+      "nav.main.points": "Точки прогноза",
+      "nav.main.training": "Обучение моделей",
+      "nav.main.launch": "Запуск алгоритмов",
+      "nav.main.monitor": "Онлайн-монитор",
+      "nav.main.evaluation": "Оценка точности",
+      "nav.main.settings": "Параметры",
+      "nav.main.logs": "Журнал работы",
+      "nav.sub.screen": "Сводный экран",
+      "nav.sub.work": "Пульт",
+      "nav.badge.home": "ЭКР",
+      "nav.badge.points": "ТЧК",
+      "nav.badge.training": "ОБУЧ",
+      "nav.badge.launch": "ПУСК",
+      "nav.badge.monitor": "4-Л",
+      "nav.badge.evaluation": "АНС",
+      "nav.badge.settings": "КОНФ",
+      "nav.badge.logs": "ЛОГ",
+      "ui.tour": "Автообход экранов",
+      "ctx.screen": "Экран",
+      "ctx.work": "Пульт",
+      "ctx.allDomains": "Все",
+      "ctx.h.week_ahead": "Нед. 7д",
+      "ctx.h.day_ahead": "Сут. 24ч",
+      "ctx.h.ultrashort": "4ч",
+      "ctx.h.hour_ahead": "1ч",
+      "mod.week_ahead": "Недельный",
+      "mod.day_ahead": "Суточный",
+      "mod.intraday": "Внутрисуточный",
+      "mod.week_ahead.tag": "7д · 672 т.",
+      "mod.day_ahead.tag": "24ч · 96 т.",
+      "mod.intraday.tag": "4ч / 1ч",
+      "sub.overview": "Сводный экран",
+      "sub.weather": "Метеопрогноз",
+      "sub.renewable": "Прогноз ВИЭ",
+      "sub.load": "Прогноз нагрузки",
+      "page.overview": "Экран",
+      "page.points": "Точки",
+      "page.run": "Запуск",
+      "page.query": "История",
+      "page.eval": "Оценка",
+      "page.config": "Параметры",
+
+      "horizon.week_ahead": "Недельный · 7д (672)",
+      "horizon.day_ahead": "Суточный · 24ч (96)",
+      "horizon.ultrashort": "Сверхкраткий · 4ч (16)",
+      "horizon.hour_ahead": "Часовой · 1ч (4)",
+
+      "scope.all": "Все уровни",
+      "scope.grid": "Вся сеть",
+      "scope.group": "Группа",
+      "scope.unit": "Агрегат",
+      "domain.weather": "Метеоточка",
+      "domain.renewable": "ВИЭ",
+      "domain.load": "Нагрузка",
+      "domain.mixed": "Микросеть",
+
+      "kpi.points": "Точки",
+      "kpi.pv": "СЭС",
+      "kpi.wind": "ВЭС",
+      "kpi.renewable": "Всего ВИЭ",
+      "kpi.load": "Нагрузка",
+      "kpi.netLoad": "Чистая нагр.",
+      "kpi.penetration": "Доля ВИЭ",
+      "kpi.windSpeed": "Ветер",
+      "kpi.temp": "Темп.",
+      "kpi.solar": "Радиация",
+      "kpi.models": "Модели",
+      "kpi.schedules": "Расписание",
+      "kpi.pendingEval": "Ожид. оценки",
+      "kpi.curtailment": "Ограничение",
+      "kpi.renewableKwh": "Энергия ВИЭ",
+      "kpi.loadKwh": "Потребление",
+      "kpi.peakLoad": "Пик нагр.",
+      "kpi.valleyLoad": "Минимум",
+      "kpi.mae": "Ср. MAE",
+      "kpi.rmse": "Ср. RMSE",
+      "kpi.bias": "Смещение",
+      "kpi.nmae": "nMAE",
+
+      "action.newPoint": "Добавить точку",
+      "action.edit": "Изм.",
+      "action.delete": "Удалить",
+      "action.train": "Обучить",
+      "action.rollingUpdate": "Дообучить",
+      "action.runNow": "Запустить",
+      "action.runSelected": "Запуск выбранных",
+      "action.runAll": "Полный цикл",
+      "action.query": "Запрос",
+      "action.exportCsv": "Экспорт CSV",
+      "action.exportDispatch": "Вход диспетч.",
+      "action.exportStats": "Статистика",
+      "action.backLatest": "Последний",
+      "action.viewResult": "Открыть",
+      "action.retry": "Повтор",
+      "action.evaluate": "Оценить",
+      "action.evaluatePending": "Обновить оценки",
+      "action.save": "Сохранить",
+      "action.addSchedule": "Сохранить график",
+      "action.selectAll": "Все",
+      "action.clearAll": "Сброс",
+      "action.cancel": "Отмена",
+      "action.confirm": "Подтвердить",
+      "action.confirmDelete": "Удалить",
+      "action.drill": "Открыть →",
+
+      "status.success": "Успешно",
+      "status.failed": "Ошибка",
+      "status.running": "Выполн.",
+      "status.accepted": "В очереди",
+      "status.pending": "Ожидание",
+      "status.enabled": "Вкл.",
+      "status.disabled": "Откл.",
+      "status.unknown": "Неизвестно",
+      "status.confirmed": "Подтверждено",
+
+      "alert.POLAR_HIGH_WIND": "Сильный ветер",
+      "alert.POLAR_LOW_TEMP": "Сильный мороз",
+      "alert.HIGH_RENEWABLE_SHARE": "Высокая доля ВИЭ",
+      "alert.SURPLUS_CURTAIL_RISK": "Риск избытка",
+
+      "modal.confirmDeleteTitle": "Подтверждение удаления",
+      "modal.confirmDeletePoint": "Удалить точку {id} ({name}) и связанные прогнозы?",
+      "modal.confirmDeleteSchedule": "Удалить расписание {name}?",
+      "empty.none": "—",
+      "empty.noData": "Нет данных",
+    },
+  };
+
+  let currentLang = "zh-CN";
+  let currentTheme = "ocean-slate";
+
+  try {
+    const savedLang = localStorage.getItem(LANG_KEY);
+    if (savedLang && LANGS.includes(savedLang)) currentLang = savedLang;
+    const savedTheme = localStorage.getItem(THEME_KEY);
+    if (savedTheme && THEMES.includes(savedTheme)) currentTheme = savedTheme;
+  } catch (_) {}
+
+  function t(key, params) {
+    const dict = I18N_DICT[currentLang] || I18N_DICT["zh-CN"];
+    let text = dict[key] ?? I18N_DICT["zh-CN"][key] ?? key;
+    if (params && typeof params === "object") {
+      for (const [k, v] of Object.entries(params)) {
+        text = text.replaceAll(`{${k}}`, String(v ?? ""));
+      }
+    }
+    return text;
+  }
+
+  function applyTheme(theme) {
+    if (!THEMES.includes(theme)) theme = "ocean-slate";
+    currentTheme = theme;
+    const root = document.documentElement;
+    root.setAttribute("data-theme", theme);
+    root.setAttribute("data-color-scheme", DARK_THEMES.has(theme) ? "dark" : "light");
+    try { localStorage.setItem(THEME_KEY, theme); } catch (_) {}
+    const sel = document.getElementById("uiThemeSelect");
+    if (sel && sel.value !== theme) sel.value = theme;
+    window.dispatchEvent(new CustomEvent("forecast:themechange", { detail: { theme } }));
+  }
+
+  function applyLang(lang) {
+    if (!LANGS.includes(lang)) lang = "zh-CN";
+    currentLang = lang;
+    document.documentElement.lang = lang;
+    try { localStorage.setItem(LANG_KEY, lang); } catch (_) {}
+    document.querySelectorAll("[data-i18n]").forEach((el) => {
+      el.textContent = t(el.dataset.i18n);
+    });
+    document.querySelectorAll("[data-i18n-title]").forEach((el) => {
+      el.title = t(el.dataset.i18nTitle);
+    });
+    const themeSelect = document.getElementById("uiThemeSelect");
+    if (themeSelect) {
+      for (const opt of themeSelect.options) {
+        opt.textContent = t(`ui.theme.${opt.value}`);
+      }
+    }
+    document.querySelectorAll(".ui-prefs-lang-btn").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.lang === lang);
+    });
+    const prefsBtn = document.getElementById("uiPrefsLabel");
+    if (prefsBtn) {
+      prefsBtn.textContent = lang === "zh-CN" ? "中" : lang === "en-US" ? "EN" : "RU";
+    }
+    window.dispatchEvent(new CustomEvent("forecast:langchange", { detail: { lang } }));
+  }
+
+  function mountControls() {
+    applyTheme(currentTheme);
+    const toggle = document.getElementById("uiPrefsToggle");
+    const popover = document.getElementById("uiPrefsPopover");
+    const themeSelect = document.getElementById("uiThemeSelect");
+    const fsBtn = document.getElementById("uiFullscreenToggle");
+
+    if (themeSelect) {
+      themeSelect.innerHTML = THEMES.map((id) => `<option value="${id}">${t(`ui.theme.${id}`)}</option>`).join("");
+      themeSelect.value = currentTheme;
+      themeSelect.addEventListener("change", () => applyTheme(themeSelect.value));
+    }
+
+    document.querySelectorAll(".ui-prefs-lang-btn").forEach((btn) => {
+      btn.addEventListener("click", () => applyLang(btn.dataset.lang));
+    });
+
+    if (toggle && popover) {
+      toggle.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const open = popover.hidden;
+        popover.hidden = !open;
+        toggle.setAttribute("aria-expanded", String(open));
+        if (open) {
+          const rect = toggle.getBoundingClientRect();
+          popover.style.top = `${rect.bottom + 6}px`;
+          popover.style.right = `${Math.max(8, window.innerWidth - rect.right)}px`;
+        }
+      });
+      document.addEventListener("click", (e) => {
+        if (!popover.hidden && !popover.contains(e.target) && !toggle.contains(e.target)) {
+          popover.hidden = true;
+          toggle.setAttribute("aria-expanded", "false");
+        }
+      });
+    }
+
+    if (fsBtn) {
+      fsBtn.addEventListener("click", () => {
+        if (!document.fullscreenElement) document.documentElement.requestFullscreen?.().catch(() => {});
+        else document.exitFullscreen?.().catch(() => {});
+      });
+    }
+
+    applyLang(currentLang);
+  }
+
+  window.ForecastI18n = {
+    t,
+    getLang: () => currentLang,
+    getTheme: () => currentTheme,
+    setLang: applyLang,
+    setTheme: applyTheme,
+    THEMES,
+    LANGS,
+    I18N_DICT,
+  };
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", mountControls);
+  } else {
+    mountControls();
+  }
+})();

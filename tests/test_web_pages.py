@@ -1,58 +1,83 @@
 from __future__ import annotations
 
-from html.parser import HTMLParser
+import importlib.util
+import threading
 from pathlib import Path
+from urllib.request import urlopen
+
+from forecast_pipeline import storage
 
 
 WEB = Path(__file__).parents[1] / "web"
 
 
-class PageParser(HTMLParser):
-    def __init__(self) -> None:
-        super().__init__()
-        self.body_page = ""
-        self.views: list[str] = []
-        self.nav_targets: list[str] = []
-
-    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        values = dict(attrs)
-        if tag == "body":
-            self.body_page = values.get("data-page", "")
-        if tag == "section":
-            classes = set((values.get("class") or "").split())
-            if "view" in classes:
-                self.views.append(values.get("data-page", ""))
-        if tag == "a" and "nav-item" in set((values.get("class") or "").split()):
-            href = values.get("href", "")
-            if href.startswith("/web/") and href.endswith(".html"):
-                self.nav_targets.append(href.removeprefix("/web/"))
-
-
-def parse(path: Path) -> PageParser:
-    parser = PageParser()
-    parser.feed(path.read_text(encoding="utf-8-sig"))
-    return parser
+def test_unified_workbench_shell_and_assets_exist() -> None:
+    index_html = (WEB / "index.html").read_text(encoding="utf-8")
+    required_assets = [
+        "ui-theme.css",
+        "workbench.css",
+        "ui-i18n.js",
+        "layout-resizer.js",
+        "routes.js",
+        "charts.js",
+        "analysis.js",
+        "query.js",
+        "views-dashboard.js",
+        "views-screens.js",
+        "views-monitor.js",
+        "views-pages.js",
+        "app.js",
+    ]
+    for asset in required_assets:
+        assert (WEB / asset).is_file(), f"missing asset: {asset}"
+        assert f"/web/{asset}" in index_html, f"index.html missing reference: {asset}"
 
 
-def test_every_web_page_has_one_matching_view() -> None:
-    pages = sorted(WEB.glob("*.html"))
-    assert len(pages) == 21
-    for path in pages:
-        parser = parse(path)
-        assert parser.body_page, path.name
-        assert parser.views == [parser.body_page], path.name
+def test_theme_presets_and_i18n_languages_complete() -> None:
+    theme_css = (WEB / "ui-theme.css").read_text(encoding="utf-8")
+    i18n_js = (WEB / "ui-i18n.js").read_text(encoding="utf-8")
+    for theme in ("ocean-slate", "precision-dark", "sci-fi-cyan", "minimalist-light", "arctic-frost", "slate-daylight"):
+        assert f'[data-theme="{theme}"]' in theme_css
+    for lang in ("zh-CN", "en-US", "ru-RU"):
+        assert f'"{lang}"' in i18n_js
 
 
-def test_navigation_targets_are_complete_and_local() -> None:
-    pages = {path.name for path in WEB.glob("*.html")}
-    parser = parse(WEB / "index.html")
-    assert set(parser.nav_targets) == pages
-    assert len(parser.nav_targets) == len(set(parser.nav_targets))
-    for path in WEB.glob("*.html"):
-        assert set(parse(path).nav_targets) == pages
-
-
-def test_index_is_dashboard_only() -> None:
-    parser = parse(WEB / "index.html")
-    assert parser.body_page == "dashboard"
-    assert parser.views == ["dashboard"]
+def test_all_main_routes_served_by_backend(tmp_path, monkeypatch=None) -> None:
+    orig_path = storage.DEFAULT_DB_PATH
+    storage.DEFAULT_DB_PATH = tmp_path / "web_routes.db"
+    try:
+        spec = importlib.util.spec_from_file_location("routes_check_web", Path(__file__).parents[1] / "scripts/serve_web.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        server = module.ThreadingHTTPServer(("127.0.0.1", 0), module.Handler)
+        worker = threading.Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        base = f"http://127.0.0.1:{server.server_port}"
+        try:
+            main_paths = [
+                "/",
+                "/system",
+                "/points/overview",
+                "/points",
+                "/training/overview",
+                "/training",
+                "/launch/overview",
+                "/launch",
+                "/realtime-monitor/overview",
+                "/realtime-monitor",
+                "/evaluation/overview",
+                "/evaluation",
+                "/settings",
+                "/logs",
+            ]
+            for route_path in main_paths:
+                with urlopen(base + route_path) as resp:
+                    assert resp.status == 200
+                    body = resp.read().decode("utf-8")
+                    assert "workbench-shell" in body
+        finally:
+            server.shutdown()
+            server.server_close()
+            worker.join()
+    finally:
+        storage.DEFAULT_DB_PATH = orig_path

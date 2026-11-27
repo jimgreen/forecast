@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Iterable, Iterator, Mapping, Sequence
 
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 UTC_FORMAT = "%Y-%m-%dT%H:%M:%S.%fZ"
 DEFAULT_DB_PATH = Path(os.environ.get("FORECAST_DB_PATH", r"D:\codex\sqldb\realtime\forecast\forecast.db"))
 
@@ -42,10 +42,15 @@ CREATE TABLE IF NOT EXISTS forecast_points (
     point_id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
     point_type TEXT NOT NULL DEFAULT 'custom',
+    scope_level TEXT NOT NULL DEFAULT 'grid',
+    domain TEXT NOT NULL DEFAULT 'mixed',
+    parent_point_id TEXT,
+    weather_point_id TEXT,
     latitude REAL,
     longitude REAL,
     pv_capacity_kw REAL NOT NULL DEFAULT 0,
     wind_capacity_kw REAL NOT NULL DEFAULT 0,
+    load_capacity_kw REAL NOT NULL DEFAULT 0,
     objects_json TEXT NOT NULL DEFAULT '["pv", "wind", "load"]',
     enabled INTEGER NOT NULL DEFAULT 1 CHECK(enabled IN (0, 1)),
     model_name TEXT NOT NULL DEFAULT 'Ridge 15分钟基线',
@@ -57,8 +62,8 @@ CREATE TABLE IF NOT EXISTS forecast_objects (
     object_id TEXT PRIMARY KEY,
     point_id TEXT NOT NULL,
     object_name TEXT NOT NULL,
-    object_type TEXT NOT NULL CHECK(object_type IN ('grid', 'plant', 'unit', 'point')),
-    technology TEXT NOT NULL DEFAULT 'mixed' CHECK(technology IN ('wind', 'pv', 'mixed', 'load', 'unknown')),
+    object_type TEXT NOT NULL CHECK(object_type IN ('grid', 'group', 'plant', 'unit', 'point')),
+    technology TEXT NOT NULL DEFAULT 'mixed' CHECK(technology IN ('wind', 'pv', 'mixed', 'load', 'weather', 'unknown')),
     parent_object_id TEXT,
     capacity_kw REAL NOT NULL DEFAULT 0,
     enabled INTEGER NOT NULL DEFAULT 1 CHECK(enabled IN (0, 1)),
@@ -259,6 +264,7 @@ CREATE TABLE IF NOT EXISTS forecast_evaluations (
     evaluation_id TEXT PRIMARY KEY,
     run_id TEXT NOT NULL,
     point_id TEXT,
+    object_id TEXT,
     forecast_kind TEXT NOT NULL CHECK(forecast_kind IN ('weather', 'energy', 'combined')),
     horizon TEXT NOT NULL CHECK(horizon IN ('hour_ahead', 'ultrashort', 'day_ahead', 'week_ahead')),
     window_start TEXT,
@@ -342,6 +348,9 @@ class ForecastDB:
                 conn.executescript(SCHEMA_SQL)
             if current_version < 6:
                 self._migrate_v6(conn)
+                conn.executescript(SCHEMA_SQL)
+            if current_version < 7:
+                self._migrate_v7(conn)
                 conn.executescript(SCHEMA_SQL)
             conn.execute("CREATE INDEX IF NOT EXISTS idx_runs_object_started ON forecast_runs(object_id, started_at DESC)")
             conn.execute("PRAGMA journal_mode = WAL")
@@ -452,25 +461,93 @@ class ForecastDB:
                     conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_models_object_horizon ON model_registry(object_id, horizon, updated_at DESC)")
 
+    @staticmethod
+    def _migrate_v7(conn: sqlite3.Connection) -> None:
+        """为独立预测点补充全网/组合/单机粒度、业务域、父点位、负荷容量及评价对象字段。"""
+        additions = {
+            "forecast_points": {
+                "scope_level": "TEXT NOT NULL DEFAULT 'grid'",
+                "domain": "TEXT NOT NULL DEFAULT 'mixed'",
+                "parent_point_id": "TEXT",
+                "weather_point_id": "TEXT",
+                "load_capacity_kw": "REAL NOT NULL DEFAULT 0",
+            },
+            "forecast_evaluations": {
+                "object_id": "TEXT",
+            },
+        }
+        for table, columns in additions.items():
+            existing = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}
+            for name, definition in columns.items():
+                if name not in existing:
+                    conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
+        # 若旧表 forecast_objects 的 CHECK 约束尚未包含 group/weather，无损重建
+        row = conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='forecast_objects'").fetchone()
+        if row and row["sql"] and "'group'" not in row["sql"]:
+            conn.commit()
+            conn.execute("PRAGMA foreign_keys=OFF")
+            try:
+                conn.execute(
+                    """CREATE TABLE forecast_objects__v7 (
+                        object_id TEXT PRIMARY KEY,
+                        point_id TEXT NOT NULL,
+                        object_name TEXT NOT NULL,
+                        object_type TEXT NOT NULL CHECK(object_type IN ('grid', 'group', 'plant', 'unit', 'point')),
+                        technology TEXT NOT NULL DEFAULT 'mixed' CHECK(technology IN ('wind', 'pv', 'mixed', 'load', 'weather', 'unknown')),
+                        parent_object_id TEXT,
+                        capacity_kw REAL NOT NULL DEFAULT 0,
+                        enabled INTEGER NOT NULL DEFAULT 1 CHECK(enabled IN (0, 1)),
+                        metadata_json TEXT NOT NULL DEFAULT '{}',
+                        created_at TEXT NOT NULL,
+                        updated_at TEXT NOT NULL,
+                        FOREIGN KEY(point_id) REFERENCES forecast_points(point_id),
+                        FOREIGN KEY(parent_object_id) REFERENCES forecast_objects(object_id)
+                    )"""
+                )
+                conn.execute(
+                    """INSERT INTO forecast_objects__v7
+                       (object_id,point_id,object_name,object_type,technology,parent_object_id,capacity_kw,enabled,metadata_json,created_at,updated_at)
+                       SELECT object_id,point_id,object_name,object_type,technology,parent_object_id,capacity_kw,enabled,metadata_json,created_at,updated_at
+                       FROM forecast_objects"""
+                )
+                conn.execute("DROP TABLE forecast_objects")
+                conn.execute("ALTER TABLE forecast_objects__v7 RENAME TO forecast_objects")
+            finally:
+                conn.execute("PRAGMA foreign_keys=ON")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_eval_point_object ON forecast_evaluations(point_id, object_id, evaluated_at DESC)")
+
     def seed_defaults(self) -> None:
         now = utc_now()
+        # 南极考察站高比例新能源微电网：多地点气象点 + 全网/组合/单机独立新能源与负荷预测点
         points = [
-            ("P001", "南岛综合能源站", "风光储站", -36.85, 174.76, 120, 80, 1, "Ridge 15分钟基线", "本地采集 + Open-Meteo"),
-            ("P002", "北侧风机群", "风电场", -36.72, 174.85, 0, 420, 1, "hefty NWP + PV model", "本地采集 + NOAA NWP"),
-            ("P003", "园区负荷汇总", "负荷点", -36.88, 174.72, 0, 0, 1, "OpenSTEF probabilistic", "本地采集 + Open-Meteo"),
+            # (id, name, type, scope_level, domain, parent_point_id, weather_point_id, lat, lon, pv, wind, load_cap, enabled, model, source)
+            ("P001", "秦岭站全网综合微网", "全网风光储", "grid", "mixed", None, "P008", -74.9369, 163.7145, 120, 80, 260, 1, "Ridge 15分钟基线", "气象预测输入 (P008)"),
+            ("P002", "恩克斯堡北坡风机群", "风电组合", "group", "renewable", "P001", "P009", -74.9312, 163.7220, 0, 420, 0, 1, "hefty NWP + PV model", "气象预测输入 (P009)"),
+            ("P003", "秦岭站全网总负荷", "全网负荷", "grid", "load", None, "P008", -74.9385, 163.7110, 0, 0, 260, 1, "OpenSTEF probabilistic", "气象预测输入 (P008)"),
+            ("P004", "北坡 1# 风机 WT-001", "风电单机", "unit", "renewable", "P002", "P009", -74.9308, 163.7235, 0, 140, 0, 1, "Ridge 15分钟基线", "气象预测输入 (P009)"),
+            ("P005", "站区光伏阵列 PV-001", "光伏单机", "unit", "renewable", "P001", "P008", -74.9365, 163.7152, 120, 0, 0, 1, "Quartz Solar", "气象预测输入 (P008)"),
+            ("P006", "科研与生活区负荷组", "负荷组合", "group", "load", "P003", "P008", -74.9382, 163.7120, 0, 0, 150, 1, "loadforecasting", "气象预测输入 (P008)"),
+            ("P007", "供暖与制淡主机负荷", "负荷单机", "unit", "load", "P006", "P008", -74.9389, 163.7104, 0, 0, 65, 1, "Ridge 15分钟基线", "气象预测输入 (P008)"),
+            ("P008", "秦岭主站自动气象站", "气象地点", "grid", "weather", None, None, -74.9365, 163.7150, 0, 0, 0, 1, "NWP + 本地微气象融合", "本地采集 + Open-Meteo"),
+            ("P009", "恩克斯堡北坡测风塔", "气象地点", "unit", "weather", None, None, -74.9310, 163.7225, 0, 0, 0, 1, "NWP + 本地微气象融合", "本地采集 + NOAA NWP"),
         ]
         with self.connection() as conn:
             for row in points:
+                pid, name, ptype, scope_level, domain, parent_pid, weather_pid, lat, lon, pv, wind, load_cap, enabled, model_name, weather_src = row
+                objs = self._objects_for_point(ptype, pv, wind, domain)
                 conn.execute(
                     """INSERT INTO forecast_points
-                    (point_id,name,point_type,latitude,longitude,pv_capacity_kw,wind_capacity_kw,objects_json,enabled,model_name,weather_source,created_at,updated_at)
-                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    (point_id,name,point_type,scope_level,domain,parent_point_id,weather_point_id,latitude,longitude,pv_capacity_kw,wind_capacity_kw,load_capacity_kw,objects_json,enabled,model_name,weather_source,created_at,updated_at)
+                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                     ON CONFLICT(point_id) DO NOTHING""",
-                    (*row[:7], json.dumps(self._objects_for_point(row[2], row[5], row[6]), ensure_ascii=False), *row[7:], now, now),
+                    (pid, name, ptype, scope_level, domain, parent_pid, weather_pid, lat, lon, pv, wind, load_cap, json.dumps(objs, ensure_ascii=False), enabled, model_name, weather_src, now, now),
                 )
             nwp = [
-                ("openmeteo-icon", "Open-Meteo ICON", "Open-Meteo", "ICON", "https://api.open-meteo.com/v1/forecast", 15, ["wind_speed_10m", "temperature_2m", "shortwave_radiation"]),
-                ("noaa-gfs", "NOAA GFS", "NOAA", "GFS", None, 60, ["wind_speed_10m", "temperature_2m", "shortwave_radiation"]),
+                ("openmeteo-icon", "Open-Meteo", "open-meteo.com", "ICON / IFS (15min · 历史+预测)", "https://api.open-meteo.com/v1/forecast", 15, ["wind_speed_10m", "temperature_2m", "shortwave_radiation"]),
+                ("visual-crossing", "Visual Crossing", "visualcrossing.com", "Timeline (历史+预测统一)", "https://weather.visualcrossing.com/VisualCrossingWebServices/rest/services/timeline", 60, ["windspeed", "temp", "solarradiation"]),
+                ("solcast-solar", "Solcast", "solcast.com", "GHI / 气象 (15min · 历史+预测)", "https://api.solcast.com.au/data/forecast/radiation_and_weather", 30, ["wind_speed_10m", "air_temp", "ghi"]),
+                ("meteoblue-nems", "Meteoblue", "meteoblue.com", "NEMS 多模式 (15min · 历史+预测)", "https://my.meteoblue.com/packages/basic-15min_solar-15min", 15, ["windspeed", "temperature", "ghi_instant"]),
+                ("noaa-gfs", "NOAA GFS", "NOAA", "GFS (备用)", None, 60, ["wind_speed_10m", "temperature_2m", "shortwave_radiation"]),
             ]
             for source_id, name, provider, model, endpoint, refresh, variables in nwp:
                 conn.execute(
@@ -480,11 +557,17 @@ class ForecastDB:
                     (source_id, name, provider, model, endpoint, refresh, json.dumps(variables, ensure_ascii=False), now),
                 )
             objects = [
-                ("OBJ-GRID", "P001", "全网风光汇总", "grid", "mixed", None, 200.0),
-                ("OBJ-WIND-P002", "P002", "北侧风机群", "plant", "wind", "OBJ-GRID", 420.0),
-                ("OBJ-WIND-P002-U01", "P002", "北侧风机 WT-001", "unit", "wind", "OBJ-WIND-P002", 420.0),
-                ("OBJ-PV-P001-U01", "P001", "南岛光伏 PV-001", "unit", "pv", "OBJ-GRID", 120.0),
-                ("OBJ-LOAD-P003", "P003", "园区负荷汇总", "grid", "load", None, 0.0),
+                ("OBJ-GRID", "P001", "秦岭站全网新能源汇总", "grid", "mixed", None, 200.0),
+                ("OBJ-WIND-P002", "P002", "恩克斯堡北坡风机群", "group", "wind", "OBJ-GRID", 420.0),
+                ("OBJ-WIND-P002-U01", "P002", "北坡风机 WT-001 (兼容对象)", "unit", "wind", "OBJ-WIND-P002", 420.0),
+                ("OBJ-PV-P001-U01", "P001", "站区光伏 PV-001 (兼容对象)", "unit", "pv", "OBJ-GRID", 120.0),
+                ("OBJ-LOAD-P003", "P003", "秦岭站全网总负荷", "grid", "load", None, 260.0),
+                ("OBJ-UNIT-P004", "P004", "北坡 1# 风机 WT-001", "unit", "wind", "OBJ-WIND-P002", 140.0),
+                ("OBJ-UNIT-P005", "P005", "站区光伏阵列 PV-001", "unit", "pv", "OBJ-GRID", 120.0),
+                ("OBJ-GROUP-P006", "P006", "科研与生活区负荷组", "group", "load", "OBJ-LOAD-P003", 150.0),
+                ("OBJ-UNIT-P007", "P007", "供暖与制淡主机负荷", "unit", "load", "OBJ-GROUP-P006", 65.0),
+                ("OBJ-WEATHER-P008", "P008", "秦岭主站自动气象站", "grid", "weather", None, 0.0),
+                ("OBJ-WEATHER-P009", "P009", "恩克斯堡北坡测风塔", "unit", "weather", None, 0.0),
             ]
             for object_id, point_id, name, object_type, technology, parent_id, capacity in objects:
                 conn.execute(
@@ -496,67 +579,166 @@ class ForecastDB:
                     capacity_kw=excluded.capacity_kw,updated_at=excluded.updated_at""",
                     (object_id, point_id, name, object_type, technology, parent_id, capacity, now, now),
                 )
-            conn.execute(
-                """INSERT INTO forecast_schedules
-                (schedule_id,name,point_ids_json,forecast_kind,horizon,enabled,cadence_minutes,next_run_at,updated_at)
-                VALUES(?,?,?,?,?,1,?,?,?)
-                ON CONFLICT(schedule_id) DO NOTHING""",
-                ("SCH-DEFAULT-DAY-AHEAD", "默认日前预测", json.dumps(["P001", "P002", "P003"]), "combined", "day_ahead", 1440, now, now),
-            )
-            for point_id in ("P001", "P002", "P003"):
+            default_schedules = [
+                ("SCH-DEFAULT-WEEK-AHEAD", "默认周前调度预测", json.dumps(["P008", "P009", "P001", "P002", "P003"]), json.dumps(["OBJ-WEATHER-P008", "OBJ-WEATHER-P009", "OBJ-GRID", "OBJ-WIND-P002", "OBJ-LOAD-P003"]), "combined", "week_ahead", 10080),
+                ("SCH-DEFAULT-DAY-AHEAD", "默认日前调度预测", json.dumps(["P008", "P009", "P001", "P002", "P003"]), json.dumps(["OBJ-WEATHER-P008", "OBJ-WEATHER-P009", "OBJ-GRID", "OBJ-WIND-P002", "OBJ-LOAD-P003"]), "combined", "day_ahead", 1440),
+                ("SCH-DEFAULT-ULTRASHORT", "默认日内超短期预测", json.dumps(["P008", "P009", "P001", "P002", "P003"]), json.dumps(["OBJ-WEATHER-P008", "OBJ-WEATHER-P009", "OBJ-GRID", "OBJ-WIND-P002", "OBJ-LOAD-P003"]), "combined", "ultrashort", 15),
+            ]
+            for sch_id, sch_name, p_json, o_json, f_kind, h_name, cadence in default_schedules:
+                conn.execute(
+                    """INSERT INTO forecast_schedules
+                    (schedule_id,name,point_ids_json,object_ids_json,forecast_kind,horizon,enabled,cadence_minutes,next_run_at,updated_at)
+                    VALUES(?,?,?,?,?,?,1,?,?,?)
+                    ON CONFLICT(schedule_id) DO NOTHING""",
+                    (sch_id, sch_name, p_json, o_json, f_kind, h_name, cadence, now, now),
+                )
+            for point_id in ("P001", "P002", "P003", "P004", "P005", "P006", "P007", "P008", "P009"):
                 for horizon, schedule_time in (("hour_ahead", "每小时"), ("ultrashort", "每15分钟"), ("day_ahead", "06:00"), ("week_ahead", "06:30")):
                     conn.execute(
                         """INSERT INTO forecast_tasks(task_id,point_id,forecast_kind,horizon,enabled,schedule_time,timezone,updated_at)
                         VALUES(?,?,?,?,1,?,?,?) ON CONFLICT(task_id) DO NOTHING""",
-                        (f"TASK-{point_id}-{horizon}", point_id, "combined", horizon, schedule_time, "Pacific/Auckland", now),
+                        (f"TASK-{point_id}-{horizon}", point_id, "weather" if point_id in ("P008", "P009") else "combined", horizon, schedule_time, "Antarctica/McMurdo", now),
                     )
 
     def upsert_point(self, point: Mapping[str, object]) -> None:
         now = utc_now()
+        pid = str(point["id"])
+        ptype = str(point.get("type", "custom"))
+        scope_level = str(point.get("scope_level") or self._infer_scope_level(ptype))
+        if scope_level not in {"grid", "group", "unit"}:
+            scope_level = "grid"
+        pv_val = float(point.get("pv", 0) or 0)
+        wind_val = float(point.get("wind", 0) or 0)
+        load_val = float(point.get("load_capacity_kw", point.get("load_cap", 0)) or 0)
+        domain = str(point.get("domain") or self._infer_domain(ptype, pv_val, wind_val, point.get("objects")))
+        if domain not in {"weather", "renewable", "load", "mixed"}:
+            domain = "mixed"
+        parent_pid = str(point["parent_point_id"]).strip() if point.get("parent_point_id") else None
+        weather_pid = str(point["weather_point_id"]).strip() if point.get("weather_point_id") else None
+        if domain == "weather":
+            weather_pid = None
+        objects = point.get("objects")
+        if not objects:
+            objects = self._objects_for_point(ptype, pv_val, wind_val, domain)
+        enabled_int = int(bool(point.get("enabled", True)))
         with self.connection() as conn:
             conn.execute(
-                """INSERT INTO forecast_points(point_id,name,point_type,latitude,longitude,pv_capacity_kw,wind_capacity_kw,objects_json,enabled,model_name,weather_source,created_at,updated_at)
-                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
+                """INSERT INTO forecast_points
+                (point_id,name,point_type,scope_level,domain,parent_point_id,weather_point_id,latitude,longitude,pv_capacity_kw,wind_capacity_kw,load_capacity_kw,objects_json,enabled,model_name,weather_source,created_at,updated_at)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 ON CONFLICT(point_id) DO UPDATE SET name=excluded.name, point_type=excluded.point_type,
+                scope_level=excluded.scope_level, domain=excluded.domain, parent_point_id=excluded.parent_point_id,
+                weather_point_id=excluded.weather_point_id,
                 latitude=excluded.latitude, longitude=excluded.longitude, pv_capacity_kw=excluded.pv_capacity_kw,
-                objects_json=excluded.objects_json,
-                wind_capacity_kw=excluded.wind_capacity_kw, enabled=excluded.enabled, model_name=excluded.model_name,
+                wind_capacity_kw=excluded.wind_capacity_kw, load_capacity_kw=excluded.load_capacity_kw,
+                objects_json=excluded.objects_json, enabled=excluded.enabled, model_name=excluded.model_name,
                 weather_source=excluded.weather_source, updated_at=excluded.updated_at""",
                 (
-                    point["id"], point["name"], point.get("type", "custom"), point.get("lat"), point.get("lon"),
-                    point.get("pv", 0), point.get("wind", 0), json.dumps(point.get("objects", self._objects_for_point(point.get("type", "custom"), point.get("pv", 0), point.get("wind", 0))), ensure_ascii=False), int(bool(point.get("enabled", True))),
+                    pid, point["name"], ptype, scope_level, domain, parent_pid, weather_pid,
+                    point.get("lat"), point.get("lon"), pv_val, wind_val, load_val,
+                    json.dumps(objects, ensure_ascii=False), enabled_int,
                     point.get("model", "Ridge 15分钟基线"), point.get("source", "本地采集 + Open-Meteo"), now, now,
                 ),
             )
+            # 确保每个独立预测点都同步拥有独立对象记录，便于单独训练/预测/存储/评价
+            existing_obj = conn.execute("SELECT object_id FROM forecast_objects WHERE point_id=? LIMIT 1", (pid,)).fetchone()
+            tech = "weather" if domain == "weather" else "load" if domain == "load" else ("pv" if pv_val > 0 and wind_val <= 0 else "wind" if wind_val > 0 and pv_val <= 0 else "mixed")
+            cap = load_val if domain == "load" else (pv_val + wind_val)
+            obj_id = existing_obj["object_id"] if existing_obj else f"OBJ-{pid}"
+            conn.execute(
+                """INSERT INTO forecast_objects
+                (object_id,point_id,object_name,object_type,technology,parent_object_id,capacity_kw,enabled,metadata_json,created_at,updated_at)
+                VALUES(?,?,?,?,?,NULL,?,?,'{}',?,?)
+                ON CONFLICT(object_id) DO UPDATE SET object_name=excluded.object_name, object_type=excluded.object_type,
+                technology=excluded.technology, capacity_kw=excluded.capacity_kw, enabled=excluded.enabled, updated_at=excluded.updated_at""",
+                (obj_id, pid, point["name"], scope_level, tech, cap, enabled_int, now, now),
+            )
 
-    def list_points(self) -> list[dict[str, object]]:
+    def list_points(self, domain: str | None = None, scope_level: str | None = None) -> list[dict[str, object]]:
+        clauses: list[str] = []
+        params: list[object] = []
+        if domain and domain != "all":
+            if domain == "weather":
+                clauses.append("(p.domain='weather' OR p.domain='mixed')")
+            elif domain == "renewable":
+                clauses.append("(p.domain='renewable' OR p.domain='mixed' OR p.pv_capacity_kw>0 OR p.wind_capacity_kw>0)")
+            elif domain == "load":
+                clauses.append("(p.domain='load' OR p.domain='mixed' OR p.objects_json LIKE '%\"load\"%')")
+            else:
+                clauses.append("p.domain=?"); params.append(domain)
+        if scope_level and scope_level != "all":
+            clauses.append("p.scope_level=?"); params.append(scope_level)
+        where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
         with self.connection() as conn:
             rows = conn.execute(
-                """SELECT p.*,
+                f"""SELECT p.*,
                     (SELECT MAX(started_at) FROM forecast_runs r WHERE r.point_id=p.point_id) AS last_run_at,
+                    (SELECT COUNT(*) FROM forecast_runs r WHERE r.point_id=p.point_id) AS run_count,
+                    (SELECT COUNT(*) FROM model_registry m WHERE m.point_id=p.point_id AND m.status='active') AS active_model_count,
+                    (SELECT e.mae FROM forecast_evaluations e WHERE e.point_id=p.point_id AND e.status='success' ORDER BY e.evaluated_at DESC LIMIT 1) AS latest_mae,
                     (SELECT AVG(CASE WHEN quality_code='valid' THEN 1.0 ELSE 0.0 END)
                        FROM weather_observations w WHERE w.point_id=p.point_id) AS weather_quality,
                     (SELECT AVG(CASE WHEN quality_code='valid' THEN 1.0 ELSE 0.0 END)
                        FROM energy_measurements e WHERE e.point_id=p.point_id) AS energy_quality
-                   FROM forecast_points p ORDER BY p.point_id"""
+                   FROM forecast_points p{where} ORDER BY p.point_id""",
+                params,
             ).fetchall()
         result = []
         for row in rows:
             quality_values = [value for value in (row["weather_quality"], row["energy_quality"]) if value is not None]
             quality = f"{sum(quality_values) / len(quality_values) * 100:.1f}%" if quality_values else "待检查"
+            row_keys = row.keys()
+            scope = row["scope_level"] if "scope_level" in row_keys and row["scope_level"] else self._infer_scope_level(row["point_type"])
+            dom = row["domain"] if "domain" in row_keys and row["domain"] else self._infer_domain(row["point_type"], row["pv_capacity_kw"], row["wind_capacity_kw"], json.loads(row["objects_json"] or "[]"))
             result.append(
                 {
                     "id": row["point_id"], "name": row["name"], "type": row["point_type"],
+                    "scope_level": scope, "domain": dom,
+                    "parent_point_id": row["parent_point_id"] if "parent_point_id" in row_keys else None,
+                    "weather_point_id": row["weather_point_id"] if "weather_point_id" in row_keys else None,
                     "lat": row["latitude"], "lon": row["longitude"], "pv": row["pv_capacity_kw"],
-                    "wind": row["wind_capacity_kw"], "objects": json.loads(row["objects_json"] or "[]"),
+                    "wind": row["wind_capacity_kw"],
+                    "load_capacity_kw": row["load_capacity_kw"] if "load_capacity_kw" in row_keys else 0.0,
+                    "objects": json.loads(row["objects_json"] or "[]"),
                     "enabled": bool(row["enabled"]), "model": row["model_name"], "source": row["weather_source"],
                     "quality": quality, "lastRun": row["last_run_at"] or "未运行",
+                    "run_count": int(row["run_count"] or 0),
+                    "active_model_count": int(row["active_model_count"] or 0),
+                    "latest_mae": row["latest_mae"],
                 }
             )
         return result
 
     @staticmethod
-    def _objects_for_point(point_type: object, pv: object, wind: object) -> list[str]:
+    def _infer_scope_level(point_type: object) -> str:
+        text = str(point_type or "").lower()
+        if any(k in text for k in ("单机", "unit", "风机 ", "逆变器", "主机")):
+            return "unit"
+        if any(k in text for k in ("组合", "group", "场", "群", "plant", "组")):
+            return "group"
+        return "grid"
+
+    @staticmethod
+    def _infer_domain(point_type: object, pv: object, wind: object, objects: object = None) -> str:
+        text = str(point_type or "").lower()
+        if "气象" in text or text == "weather":
+            return "weather"
+        if "综合" in text or "微网" in text or "储" in text:
+            return "mixed"
+        if "负荷" in text or text in {"load", "load_point"}:
+            return "load"
+        if float(pv or 0) > 0 or float(wind or 0) > 0:
+            return "renewable"
+        if isinstance(objects, list) and objects == ["load"]:
+            return "load"
+        return "mixed"
+
+    @staticmethod
+    def _objects_for_point(point_type: object, pv: object, wind: object, domain: str | None = None) -> list[str]:
+        if domain == "weather":
+            return ["weather"]
+        if domain == "load":
+            return ["load"]
         point_type = str(point_type or "").lower()
         if "负荷" in point_type or point_type in {"load", "load_point"}:
             return ["load"]
@@ -565,7 +747,7 @@ class ForecastDB:
             objects.append("pv")
         if float(wind or 0) > 0:
             objects.append("wind")
-        if "综合" in point_type or "储" in point_type:
+        if "综合" in point_type or "储" in point_type or "微网" in point_type:
             objects.append("load")
         return objects or ["load"]
 
@@ -628,6 +810,50 @@ class ForecastDB:
         with self.connection() as conn:
             conn.execute("UPDATE forecast_runs SET status=?, finished_at=?, rows_written=?, error_message=? WHERE run_id=?", (status, utc_now(), rows_written, error_message, run_id))
 
+    def delete_point(self, point_id: str) -> bool:
+        """删除指定预测点及其关联子表记录。"""
+        with self.connection() as conn:
+            exists = conn.execute("SELECT 1 FROM forecast_points WHERE point_id=?", (point_id,)).fetchone()
+            if not exists:
+                return False
+            conn.execute("UPDATE forecast_objects SET parent_object_id=NULL WHERE parent_object_id IN (SELECT object_id FROM forecast_objects WHERE point_id=?)", (point_id,))
+            for table in (
+                "forecast_evaluations",
+                "weather_forecasts",
+                "energy_forecasts",
+                "nwp_forecasts",
+                "weather_observations",
+                "energy_measurements",
+                "curtailment_events",
+                "model_updates",
+                "training_runs",
+                "model_registry",
+                "forecast_tasks",
+                "forecast_runs",
+                "forecast_objects",
+            ):
+                conn.execute(f"DELETE FROM {table} WHERE point_id=?", (point_id,))
+            conn.execute("DELETE FROM forecast_points WHERE point_id=?", (point_id,))
+        return True
+
+    def delete_object(self, object_id: str) -> bool:
+        """删除指定预测对象，并解除父子引用关系。"""
+        with self.connection() as conn:
+            exists = conn.execute("SELECT 1 FROM forecast_objects WHERE object_id=?", (object_id,)).fetchone()
+            if not exists:
+                return False
+            conn.execute("UPDATE forecast_objects SET parent_object_id=NULL WHERE parent_object_id=?", (object_id,))
+            for table in ("model_updates", "training_runs", "model_registry"):
+                conn.execute(f"UPDATE {table} SET object_id=NULL WHERE object_id=?", (object_id,))
+            conn.execute("DELETE FROM forecast_objects WHERE object_id=?", (object_id,))
+        return True
+
+    def delete_schedule(self, schedule_id: str) -> bool:
+        """删除指定自动定时调度任务。"""
+        with self.connection() as conn:
+            cursor = conn.execute("DELETE FROM forecast_schedules WHERE schedule_id=?", (schedule_id,))
+            return cursor.rowcount > 0
+
     def list_runs(
         self,
         limit: int = 50,
@@ -635,6 +861,8 @@ class ForecastDB:
         point_id: str | None = None,
         horizon: str | None = None,
         object_id: str | None = None,
+        horizons: Sequence[str] | None = None,
+        kind: str | None = None,
     ) -> list[dict[str, object]]:
         with self.connection() as conn:
             clauses = []
@@ -643,10 +871,15 @@ class ForecastDB:
                 clauses.append("status=?"); params.append(status)
             if point_id:
                 clauses.append("point_id=?"); params.append(point_id)
-            if horizon:
+            if horizons:
+                placeholders = ",".join("?" for _ in horizons)
+                clauses.append(f"horizon IN ({placeholders})"); params.extend(horizons)
+            elif horizon:
                 clauses.append("horizon=?"); params.append(horizon)
             if object_id:
                 clauses.append("object_id=?"); params.append(object_id)
+            if kind:
+                clauses.append("(forecast_kind=? OR forecast_kind='combined')"); params.append(kind)
             where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
             rows = conn.execute(f"SELECT * FROM forecast_runs{where} ORDER BY started_at DESC LIMIT ?", (*params, min(max(int(limit), 1), 200))).fetchall()
         return [dict(r) for r in rows]
@@ -669,15 +902,28 @@ class ForecastDB:
                  model.get("trained_at", now), now),
             )
 
-    def list_models(self, point_id: str | None = None, horizon: str | None = None, object_id: str | None = None, limit: int = 100) -> list[dict[str, object]]:
+    def list_models(
+        self,
+        point_id: str | None = None,
+        horizon: str | None = None,
+        object_id: str | None = None,
+        limit: int = 100,
+        horizons: Sequence[str] | None = None,
+        target_kind: str | None = None,
+    ) -> list[dict[str, object]]:
         limit = min(max(int(limit), 1), 500)
         clauses, params = [], []
         if point_id:
             clauses.append("point_id=?"); params.append(point_id)
-        if horizon:
+        if horizons:
+            placeholders = ",".join("?" for _ in horizons)
+            clauses.append(f"horizon IN ({placeholders})"); params.extend(horizons)
+        elif horizon:
             clauses.append("horizon=?"); params.append(horizon)
         if object_id:
             clauses.append("object_id=?"); params.append(object_id)
+        if target_kind:
+            clauses.append("(target_kind=? OR target_kind='combined')"); params.append(target_kind)
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         with self.connection() as conn:
             rows = conn.execute(f"SELECT * FROM model_registry {where} ORDER BY updated_at DESC LIMIT ?", (*params, limit)).fetchall()
@@ -844,12 +1090,21 @@ class ForecastDB:
     def save_evaluation(self, evaluation: Mapping[str, object]) -> None:
         with self.connection() as conn:
             conn.execute(
-                """INSERT OR REPLACE INTO forecast_evaluations(evaluation_id,run_id,point_id,forecast_kind,horizon,window_start,window_end,sample_count,status,mae,rmse,bias,nmae,coverage,metrics_json,evaluated_at)
-                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                (evaluation["evaluation_id"], evaluation["run_id"], evaluation.get("point_id"), evaluation["forecast_kind"], evaluation["horizon"], evaluation.get("window_start"), evaluation.get("window_end"), evaluation.get("sample_count", 0), evaluation.get("status", "pending"), evaluation.get("mae"), evaluation.get("rmse"), evaluation.get("bias"), evaluation.get("nmae"), evaluation.get("coverage"), json.dumps(evaluation.get("metrics", {}), ensure_ascii=False), evaluation.get("evaluated_at", utc_now())),
+                """INSERT OR REPLACE INTO forecast_evaluations(evaluation_id,run_id,point_id,object_id,forecast_kind,horizon,window_start,window_end,sample_count,status,mae,rmse,bias,nmae,coverage,metrics_json,evaluated_at)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (evaluation["evaluation_id"], evaluation["run_id"], evaluation.get("point_id"), evaluation.get("object_id"), evaluation["forecast_kind"], evaluation["horizon"], evaluation.get("window_start"), evaluation.get("window_end"), evaluation.get("sample_count", 0), evaluation.get("status", "pending"), evaluation.get("mae"), evaluation.get("rmse"), evaluation.get("bias"), evaluation.get("nmae"), evaluation.get("coverage"), json.dumps(evaluation.get("metrics", {}), ensure_ascii=False), evaluation.get("evaluated_at", utc_now())),
             )
 
-    def list_evaluations(self, run_id: str | None = None, point_id: str | None = None, limit: int = 100) -> list[dict[str, object]]:
+    def list_evaluations(
+        self,
+        run_id: str | None = None,
+        point_id: str | None = None,
+        limit: int = 100,
+        horizon: str | None = None,
+        horizons: Sequence[str] | None = None,
+        kind: str | None = None,
+        object_id: str | None = None,
+    ) -> list[dict[str, object]]:
         with self.connection() as conn:
             clauses = []
             params: list[object] = []
@@ -857,6 +1112,15 @@ class ForecastDB:
                 clauses.append("run_id=?"); params.append(run_id)
             if point_id:
                 clauses.append("point_id=?"); params.append(point_id)
+            if object_id:
+                clauses.append("object_id=?"); params.append(object_id)
+            if horizons:
+                placeholders = ",".join("?" for _ in horizons)
+                clauses.append(f"horizon IN ({placeholders})"); params.extend(horizons)
+            elif horizon:
+                clauses.append("horizon=?"); params.append(horizon)
+            if kind:
+                clauses.append("(forecast_kind=? OR forecast_kind='combined')"); params.append(kind)
             where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
             rows = conn.execute(
                 f"""SELECT * FROM (
@@ -1063,7 +1327,11 @@ class ForecastDB:
 
 
 def seed_from_demo_csv(db: ForecastDB, csv_path: str | Path, point_id: str = "P001") -> int:
-    """Load the bundled demo forecast into SQLite once, idempotently."""
+    """Load the bundled demo forecast into SQLite once, idempotently.
+
+    同步为周前（672点）、日前（96点）、日内超短期（16点）与日内小时前（4点）
+    写入开箱即用的基础调度预测输入，确保三级大屏首次打开即有连续数据。
+    """
     import csv
 
     csv_path = Path(csv_path)
@@ -1078,9 +1346,42 @@ def seed_from_demo_csv(db: ForecastDB, csv_path: str | Path, point_id: str = "P0
             if not timestamp:
                 continue
             rows.append({"timestamp": timestamp, **{key: float(row[key]) for key in ("pv_power_kw", "wind_power_kw", "load_kw", "wind_speed_mps", "temperature_c", "solar_radiation_wm2")}})
-    run_id = "SEED-WEEK-AHEAD"
-    try:
-        db.create_run(run_id, point_id, "combined", "week_ahead", "seed")
-    except sqlite3.IntegrityError:
-        pass
-    return db.save_forecast_rows(run_id, point_id, "week_ahead", rows, "combined", "Ridge 15分钟基线", "seed")
+    seed_specs = (
+        ("SEED-WEEK-AHEAD", "week_ahead", 672),
+        ("SEED-DAY-AHEAD", "day_ahead", 96),
+        ("SEED-ULTRASHORT", "ultrashort", 16),
+        ("SEED-HOUR-AHEAD", "hour_ahead", 4),
+    )
+    total_written = 0
+    for run_id, horizon, count in seed_specs:
+        sliced = rows[:count]
+        if not sliced:
+            continue
+        try:
+            db.create_run(run_id, point_id, "combined", horizon, "seed")
+        except sqlite3.IntegrityError:
+            pass
+        written = db.save_forecast_rows(run_id, point_id, horizon, sliced, "combined", "Ridge 15分钟基线", "seed")
+        if run_id == "SEED-WEEK-AHEAD":
+            total_written = written
+    # 同步为独立气象地点预测点（P008 / P009）写入初始气象预测，支撑“气象预测结果 -> 新能源/负荷预测输入”闭环
+    for weather_pid, wind_scale, temp_offset in (("P008", 1.0, 0.0), ("P009", 1.18, -1.4)):
+        if not any(p["id"] == weather_pid for p in db.list_points()):
+            continue
+        for suffix, horizon, count in (("WEEK", "week_ahead", 672), ("DAY", "day_ahead", 96), ("US", "ultrashort", 16), ("HR", "hour_ahead", 4)):
+            w_run_id = f"SEED-W-{weather_pid}-{suffix}"
+            w_rows = [
+                {
+                    "timestamp": item["timestamp"],
+                    "wind_speed_mps": round(float(item["wind_speed_mps"]) * wind_scale, 3),
+                    "temperature_c": round(float(item["temperature_c"]) + temp_offset, 3),
+                    "solar_radiation_wm2": float(item["solar_radiation_wm2"]),
+                }
+                for item in rows[:count]
+            ]
+            try:
+                db.create_run(w_run_id, weather_pid, "weather", horizon, "seed", object_id=f"OBJ-WEATHER-{weather_pid}")
+            except sqlite3.IntegrityError:
+                pass
+            db.save_forecast_rows(w_run_id, weather_pid, horizon, w_rows, "weather", "NWP + 本地微气象融合", "seed")
+    return total_written

@@ -26,6 +26,15 @@ def _scalar(value: object, default: float = 0.0) -> float:
     return value if np.isfinite(value) else default
 
 
+def _polar_weather_features(wind_speed: float, temperature_c: float) -> tuple[float, float, float]:
+    """计算南极极地场景下的物理耦合特征：采暖温差、风寒热损与风速三次方。"""
+    w = max(0.0, float(wind_speed))
+    heating_degree = max(0.0, 18.0 - float(temperature_c))
+    wind_chill_load = max(0.0, 10.0 - float(temperature_c)) * sqrt(w)
+    wind_power_cube = (min(w, 25.0) ** 3) / 1000.0
+    return heating_degree, wind_chill_load, wind_power_cube
+
+
 def _feature_row(
     timestamp: pd.Timestamp,
     history: pd.DataFrame,
@@ -45,10 +54,17 @@ def _feature_row(
         target_values = history[target].to_numpy(dtype=float, na_value=np.nan)
     hour = timestamp.hour + timestamp.minute / 60.0
     quarter = timestamp.hour * 4 + timestamp.minute // 15
+    wind_val = _scalar(row.get("wind_speed_mps"))
+    temp_val = _scalar(row.get("temperature_c"))
+    solar_val = max(0.0, _scalar(row.get("solar_radiation_wm2")))
+    heating_degree, wind_chill_load, wind_power_cube = _polar_weather_features(wind_val, temp_val)
     values = [
-        _scalar(row.get("wind_speed_mps")),
-        _scalar(row.get("temperature_c")),
-        max(0.0, _scalar(row.get("solar_radiation_wm2"))),
+        wind_val,
+        temp_val,
+        solar_val,
+        heating_degree,
+        wind_chill_load,
+        wind_power_cube,
         np.sin(2 * np.pi * hour / 24),
         np.cos(2 * np.pi * hour / 24),
         np.sin(2 * np.pi * quarter / 96),
@@ -72,7 +88,13 @@ def _base_features(index: pd.DatetimeIndex, weather: np.ndarray) -> np.ndarray:
     day = np.asarray(index.dayofweek)
     weather = np.where(np.isfinite(weather), weather, 0.0).copy()
     weather[:, 2] = np.maximum(weather[:, 2], 0.0)
-    return np.column_stack((weather, np.sin(2*np.pi*hour/24), np.cos(2*np.pi*hour/24),
+    w_pos = np.maximum(weather[:, 0], 0.0)
+    temp = weather[:, 1]
+    heating_degree = np.maximum(0.0, 18.0 - temp)
+    wind_chill_load = np.maximum(0.0, 10.0 - temp) * np.sqrt(w_pos)
+    wind_power_cube = (np.minimum(w_pos, 25.0) ** 3) / 1000.0
+    return np.column_stack((weather, heating_degree, wind_chill_load, wind_power_cube,
+                            np.sin(2*np.pi*hour/24), np.cos(2*np.pi*hour/24),
                             np.sin(2*np.pi*quarter/96), np.cos(2*np.pi*quarter/96),
                             np.sin(2*np.pi*day/7), np.cos(2*np.pi*day/7)))
 
@@ -194,8 +216,10 @@ class Ridge15MinForecaster:
             state[position, :3] = base[step, :3]
             for target_index, target in enumerate(self.targets):
                 values = state[:, offsets[target]]
-                row = [*np.where(np.isfinite(state[position, :3]), state[position, :3], 0), *base[step, 3:]]
-                row[2] = max(0.0, row[2])
+                w_now = np.where(np.isfinite(state[position, :3]), state[position, :3], 0.0)
+                w_now[2] = max(0.0, w_now[2])
+                polar = _polar_weather_features(w_now[0], w_now[1])
+                row = [*w_now, *polar, *base[step, 6:]]
                 row.extend(_scalar(values[position-lag]) if position >= lag else 0.0 for lag in (1, 2, 4, 96, 672))
                 for window in windows[target]:
                     row.extend(window.moments())

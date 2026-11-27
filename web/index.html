@@ -1,91 +1,106 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="zh-CN" translate="no" class="notranslate" data-theme="ocean-slate" data-color-scheme="dark">
 <head>
   <meta charset="utf-8">
+  <meta name="google" content="notranslate">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>新能源预测调度中心</title>
-  <meta name="description" content="天气、新能源出力与负荷预测一体化人机界面">
-  <link rel="stylesheet" href="/web/styles.css">
-  <script defer src="/web/app.js"></script>
+  <title>南极考察站高比例新能源预测平台 · FORECAST</title>
+  <meta name="description" content="面向南极考察站周前、日前、日内调度的气象、新能源与负荷预测一体化平台">
+  <link rel="stylesheet" href="/web/ui-theme.css">
+  <link rel="stylesheet" href="/web/workbench.css">
+  <script defer src="/web/ui-i18n.js"></script>
+  <script defer src="/web/layout-resizer.js"></script>
+  <script defer src="/web/routes.js"></script>
+  <script defer src="/web/charts.js"></script>
   <script defer src="/web/analysis.js"></script>
   <script defer src="/web/query.js"></script>
+  <script defer src="/web/views-dashboard.js"></script>
+  <script defer src="/web/views-screens.js"></script>
+  <script defer src="/web/views-monitor.js"></script>
+  <script defer src="/web/views-pages.js"></script>
+  <script defer src="/web/app.js"></script>
 </head>
-<body data-page="dashboard">
-  <div class="app-shell">
-    <aside class="sidebar" aria-label="功能导航">
-      <div class="brand">
-        <div class="brand-mark">▥</div>
-        <div><strong>预测调度中心</strong><span>FORECAST OPS</span></div>
+<body class="workbench">
+  <a class="workbench-skip" href="#workbenchContent">跳到页面内容</a>
+
+  <header class="workbench-topbar">
+    <div class="topbar-left">
+      <a class="workbench-brand" href="/system" data-route="/system">
+        <span class="brand-icon" aria-hidden="true">F</span>
+        <strong><span data-i18n="app.brand" style="border:0;margin:0;padding:0;color:inherit;font-size:inherit;font-weight:inherit">FORECAST</span><span data-i18n="app.subtitle">南极考察站高比例新能源预测平台</span></strong>
+      </a>
+      <nav class="breadcrumb" id="breadcrumb" aria-label="面包屑导航"></nav>
+    </div>
+
+    <div class="header-tools">
+      <span id="polarBadge" class="polar-badge" title="南极秦岭站 · 罗斯海恩克斯堡岛">74°56'S · 163°42'E</span>
+      <span id="liveClock" class="live-clock">--:--:--</span>
+      <span id="connStatus" class="conn-status" role="status" data-i18n="ui.checking">连接检查中…</span>
+      <button type="button" class="icon-btn" id="cmdPaletteBtn" title="快捷速达 (Ctrl+K)" aria-label="快捷速达">
+        <svg class="ui-nav-icon" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+      </button>
+      <button type="button" class="icon-btn" id="screenTourBtn" data-i18n-title="ui.tour" title="大屏巡检轮播" aria-label="大屏巡检轮播">
+        <svg class="ui-nav-icon" viewBox="0 0 24 24"><polygon points="5 3 19 12 5 21 5 3"/></svg>
+      </button>
+      <button type="button" class="icon-btn" id="globalRefreshBtn" data-i18n-title="ui.refresh" title="刷新" aria-label="刷新">
+        <svg class="ui-nav-icon" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
+      </button>
+      <div class="ui-prefs-wrap">
+        <button type="button" class="ui-prefs-toggle" id="uiPrefsToggle" aria-expanded="false" aria-controls="uiPrefsPopover">
+          <span class="ui-prefs-dot" aria-hidden="true"></span>
+          <span id="uiPrefsLabel">中</span>
+        </button>
+        <button type="button" class="ui-fullscreen-toggle" id="uiFullscreenToggle" data-i18n-title="ui.fullscreen" title="全屏切换" aria-label="全屏切换">
+          <svg class="ui-nav-icon" viewBox="0 0 24 24"><path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3"/></svg>
+        </button>
       </div>
-      <div class="site-select"><span class="status-dot"></span><span>南岛综合能源站</span><span class="chevron">⌄</span></div>
-      <nav class="nav-tree" id="navTree">
-        <div class="nav-caption">运行中心</div>
-        <a class="nav-item active" data-view="dashboard" href="/web/index.html"><span class="nav-icon">⌂</span>主画面</a>
-        <a class="nav-item" data-view="run-status" href="/web/run-status.html"><span class="nav-icon">◷</span>运行状态</a>
+    </div>
+  </header>
 
-        <div class="nav-caption">预测点管理</div>
-        <a class="nav-item" data-view="points" href="/web/points.html"><span class="nav-icon">⌁</span>预测点列表</a>
-        <a class="nav-item" data-view="point-config" href="/web/point-config.html"><span class="nav-icon">⚙</span>点参数配置</a>
-
-        <div class="nav-caption">数据查询</div>
-        <a class="nav-item" data-view="weather-dashboard" href="/web/weather-dashboard.html"><span class="nav-icon">✦</span>气象预测总览</a>
-        <a class="nav-item" data-view="weather-input" href="/web/weather-input.html"><span class="nav-icon">☁</span>天气输入曲线</a>
-        <a class="nav-item" data-view="weather-results" href="/web/weather-results.html"><span class="nav-icon">⌁</span>气象预测结果</a>
-        <a class="nav-item" data-view="weather-evaluation" href="/web/weather-evaluation.html"><span class="nav-icon">▥</span>气象误差评估</a>
-        <a class="nav-item" data-view="energy-input" href="/web/energy-input.html"><span class="nav-icon">◒</span>能源输入曲线</a>
-        <a class="nav-item" data-view="results" href="/web/results.html"><span class="nav-icon">↗</span>预测结果</a>
-
-        <div class="nav-caption">气象预测</div>
-        <a class="nav-item" data-view="meteo-observations" href="/web/meteo-observations.html"><span class="nav-icon">⌖</span>本地观测管理</a>
-        <a class="nav-item" data-view="nwp-config" href="/web/nwp-config.html"><span class="nav-icon">◫</span>NWP资料配置</a>
-        <a class="nav-item" data-view="weather-run" href="/web/weather-run.html"><span class="nav-icon">▶</span>气象预测运行</a>
-
-        <div class="nav-caption">预测任务</div>
-        <a class="nav-item" data-view="task-config" href="/web/task-config.html"><span class="nav-icon">▤</span>任务配置</a>
-        <a class="nav-item" data-view="manual-run" href="/web/manual-run.html"><span class="nav-icon">▶</span>人工启动</a>
-         <a class="nav-item" data-view="auto-schedule" href="/web/auto-schedule.html"><span class="nav-icon">⟳</span>自动定时预测</a>
-         <a class="nav-item" data-view="model-training" href="/web/model-training.html"><span class="nav-icon">⌘</span>模型离线训练</a>
-         <a class="nav-item" data-view="model-update" href="/web/model-update.html"><span class="nav-icon">↻</span>模型滚动更新</a>
-        <a class="nav-item" data-view="history" href="/web/history.html"><span class="nav-icon">◴</span>历史运行</a>
-         <a class="nav-item" data-view="evaluation" href="/web/evaluation.html"><span class="nav-icon">▥</span>结果后评估</a>
-
-        <div class="nav-caption">系统设置</div>
-        <a class="nav-item" data-view="system-settings" href="/web/system-settings.html"><span class="nav-icon">◌</span>数据源与模型</a>
-      </nav>
-      <div class="sidebar-footer">
-        <div class="user-chip"><div class="avatar">WB</div><div><b>值班工程师</b><span>运行权限 · 已登录</span></div><span class="more">⋯</span></div>
-        <div class="version">Forecast HMI · v0.1.0</div>
+  <div class="ui-prefs-popover" id="uiPrefsPopover" hidden>
+    <div class="ui-prefs-row">
+      <span class="ui-prefs-lbl" data-i18n="ui.lang.label">界面语言</span>
+      <div class="ui-prefs-lang-seg">
+        <button type="button" class="ui-prefs-lang-btn active" data-lang="zh-CN">中文</button>
+        <button type="button" class="ui-prefs-lang-btn" data-lang="en-US">EN</button>
+        <button type="button" class="ui-prefs-lang-btn" data-lang="ru-RU">RU</button>
       </div>
+    </div>
+    <div class="ui-prefs-row">
+      <label class="ui-prefs-lbl" for="uiThemeSelect" data-i18n="ui.theme.label">界面风格</label>
+      <select id="uiThemeSelect" class="ui-theme-select"></select>
+    </div>
+  </div>
+
+  <div class="workbench-shell" id="workbenchShell">
+    <aside class="workbench-sidebar" aria-label="功能目录">
+      <nav class="sidebar-nav" id="sidebarNav" aria-label="主导航"></nav>
     </aside>
 
-    <main class="main-area">
-      <header class="topbar">
-        <div class="breadcrumb"><span id="breadcrumbRoot">运行中心</span><b>/</b><strong id="breadcrumbLeaf">主画面</strong></div>
-        <div class="top-actions"><span class="last-sync">数据同步 <b id="lastSync">刚刚</b></span><button class="icon-button" id="refreshBtn" title="刷新">↻</button><button class="icon-button" title="通知">♢<i class="notification-dot"></i></button><div class="top-avatar">WB</div></div>
-      </header>
+    <button type="button" class="layout-resizer" id="sidebarResizer" role="separator" aria-orientation="vertical" aria-expanded="true" title="拖动调整侧栏宽度 · 点击折叠 · 双击复位">‹</button>
 
-      <div class="content" id="content">
-        <section class="view active" data-page="dashboard">
-          <div class="page-heading"><div><p class="eyebrow">实时运行概览 · 15 MIN DISPATCH</p><h1>预测运行总览</h1><p class="muted">统一查看天气、风光出力和负荷预测状态，快速启动下一轮预测任务。</p></div><div class="heading-actions"><span class="live-badge"><span></span>系统运行正常</span><button class="primary-button" data-action="manual-run">＋ 新建预测任务</button></div></div>
-          <div class="kpi-grid">
-            <article class="kpi-card accent-cyan"><div class="kpi-top"><span>下一时刻光伏预测</span><span class="trend up">↗ 4.8%</span></div><strong id="kpiPv">—</strong><span class="kpi-unit">kW · 15分钟后</span><div class="sparkline cyan" id="sparkPv"></div></article>
-            <article class="kpi-card accent-amber"><div class="kpi-top"><span>下一时刻风电预测</span><span class="trend flat">→ 0.6%</span></div><strong id="kpiWind">—</strong><span class="kpi-unit">kW · 15分钟后</span><div class="sparkline amber" id="sparkWind"></div></article>
-            <article class="kpi-card accent-violet"><div class="kpi-top"><span>下一时刻负荷预测</span><span class="trend down">↘ 1.9%</span></div><strong id="kpiLoad">—</strong><span class="kpi-unit">kW · 15分钟后</span><div class="sparkline violet" id="sparkLoad"></div></article>
-            <article class="kpi-card accent-green"><div class="kpi-top"><span>新能源覆盖率</span><span class="trend up">↗ 2.1%</span></div><strong id="kpiCoverage">—</strong><span class="kpi-unit">预计 · 当前预测窗口</span><div class="coverage-bar"><i id="coverageBar"></i></div></article>
-          </div>
-          <div class="dashboard-grid">
-            <article class="panel forecast-panel"><div class="panel-header"><div><h2>预测任务控制</h2><p>选择全网、场站或单机对象，配置周期和启动时刻</p></div><span class="run-state" id="runState"><i></i>待机</span></div><div class="launch-form compact"><label>预测对象<select id="dashPointSelect"></select></label><label>预测周期<select id="dashHorizon"><option value="hour_ahead">小时前 · 1小时</option><option value="day_ahead" selected>日前 · 24小时</option><option value="week_ahead">周前 · 7天</option></select></label><label>启动时刻<div class="time-input"><select id="dashStartMode"><option value="now">立即启动</option><option value="scheduled">指定时刻</option></select><input type="datetime-local" id="dashStartTime" disabled></div></label><button class="primary-button launch" id="dashRunBtn">▶ 启动预测</button></div><div class="progress-row"><span id="dashRunHint">上次运行：—</span><span id="dashRunTime">—</span></div></article>
-            <article class="panel quick-panel"><div class="panel-header"><div><h2>预测点健康度</h2><p>最近一次数据质量检查</p></div><button class="text-button" data-view-link="points">查看全部 →</button></div><div id="healthList" class="health-list"></div></article>
-          </div>
-          <div class="chart-grid"><article class="panel chart-panel"><div class="panel-header"><div><h2>天气预报输入</h2><p>融合公开 NWP 与本地气象采集 · 未来 24 小时</p></div><button class="text-button" data-view-link="weather-input">详细查询 →</button></div><div class="legend-row"><span><i class="legend-line cyan"></i>风速 (m/s)</span><span><i class="legend-line violet"></i>温度 (°C)</span><span><i class="legend-line amber"></i>太阳辐射 (W/m²)</span></div><svg class="line-chart" id="weatherChart" viewBox="0 0 860 250" role="img" aria-label="天气输入曲线"></svg></article><article class="panel chart-panel"><div class="panel-header"><div><h2>出力与负荷</h2><p>日前预测 · 15 分钟间隔</p></div><button class="text-button" data-view-link="results">查看结果 →</button></div><div class="legend-row"><span><i class="legend-line cyan"></i>光伏</span><span><i class="legend-line amber"></i>风电</span><span><i class="legend-line violet"></i>负荷</span></div><svg class="line-chart" id="powerChart" viewBox="0 0 860 250" role="img" aria-label="出力和负荷预测曲线"></svg></article></div>
-          <article class="panel run-log"><div class="panel-header"><div><h2>最近运行记录</h2><p>人工启动与定时任务的执行情况</p></div><button class="text-button" data-view-link="history">全部记录 →</button></div><div class="table-wrap"><table><thead><tr><th>任务编号</th><th>预测点</th><th>周期</th><th>启动时间</th><th>耗时</th><th>状态</th></tr></thead><tbody id="runTable"></tbody></table></div></article>
-        </section>
+    <main class="workbench-content" id="workbenchContent" tabindex="-1">
+      <div class="context-bar" id="contextBar">
+        <div class="context-tabs" id="contextTabs"></div>
+        <div class="context-controls" id="contextControls"></div>
       </div>
+      <div class="kpi-strip" id="kpiStrip"></div>
+      <div class="view-stage" id="viewStage"></div>
     </main>
   </div>
+
+  <!-- 通用新增/编辑与高危确认模态框 -->
+  <div class="modal-backdrop" id="modalBackdrop" hidden>
+    <div class="modal-box" id="modalBox" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
+      <div class="modal-head">
+        <h3 id="modalTitle">操作</h3>
+        <button type="button" class="icon-btn" id="modalCloseBtn" aria-label="关闭">×</button>
+      </div>
+      <div class="modal-body" id="modalBody"></div>
+      <div class="modal-foot" id="modalFoot"></div>
+    </div>
+  </div>
+
   <div class="toast-region" id="toastRegion" aria-live="polite"></div>
-  <div class="modal-backdrop" id="modalBackdrop" hidden><div class="modal"><button class="modal-close" id="modalClose">×</button><h2 id="modalTitle">新增预测点</h2><p>填写基本信息后保存到本地配置。</p><form id="modalForm" class="config-form"><label>预测点名称<input id="modalName" required placeholder="如：东侧光伏站"></label><div class="two-col"><label>纬度<input id="modalLat" type="number" step="0.0001" value="-36.85"></label><label>经度<input id="modalLon" type="number" step="0.0001" value="174.76"></label></div><div class="two-col"><label>光伏容量 (kW)<input id="modalPv" type="number" min="0" value="100"></label><label>风电容量 (kW)<input id="modalWind" type="number" min="0" value="0"></label></div><div class="form-actions"><button type="button" class="secondary-button" id="modalCancel">取消</button><button type="submit" class="primary-button">保存</button></div></form></div></div>
 </body>
 </html>
-
-\r\n

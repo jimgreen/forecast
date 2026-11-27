@@ -1,275 +1,604 @@
-const state = {
-  points: [
-    {id:'P001',name:'南岛综合能源站',type:'风光储站',lat:-36.85,lon:174.76,pv:120,wind:80,objects:['pv','wind','load'],model:'Ridge 15分钟基线',source:'本地采集 + Open-Meteo',enabled:true,lastRun:'今天 06:00',quality:'99.8%'},
-    {id:'P002',name:'北侧风机群',type:'风电场',lat:-36.72,lon:174.85,pv:0,wind:420,objects:['wind'],model:'hefty NWP + PV model',source:'本地采集 + NOAA NWP',enabled:true,lastRun:'今天 06:05',quality:'98.7%'},
-    {id:'P003',name:'园区负荷汇总',type:'负荷点',lat:-36.88,lon:174.72,pv:0,wind:0,objects:['load'],model:'OpenSTEF probabilistic',source:'本地采集 + Open-Meteo',enabled:true,lastRun:'今天 05:45',quality:'100%'}
-  ],
-  objects: [
-    {object_id:'OBJ-GRID',point_id:'P001',object_name:'全网风光汇总',object_type:'grid',technology:'mixed',enabled:true},
-    {object_id:'OBJ-WIND-P002',point_id:'P002',object_name:'北侧风机群',object_type:'plant',technology:'wind',enabled:true},
-    {object_id:'OBJ-WIND-P002-U01',point_id:'P002',object_name:'北侧风机 WT-001',object_type:'unit',technology:'wind',enabled:true},
-    {object_id:'OBJ-PV-P001-U01',point_id:'P001',object_name:'南岛光伏 PV-001',object_type:'unit',technology:'pv',enabled:true}
-  ],
-  runs: [
-    {id:'FC-20261117-0601',point:'南岛综合能源站',horizon:'日前 · 24小时',time:'今天 06:01',duration:'18.4 s',status:'成功'},
-    {id:'FC-20261117-0545',point:'园区负荷汇总',horizon:'周前 · 7天',time:'今天 05:45',duration:'32.1 s',status:'成功'},
-    {id:'FC-20261116-1800',point:'北侧风机群',horizon:'超短期 · 4小时',time:'昨天 18:00',duration:'—',status:'运行中'}
-  ],
-  runRecords: [], selectedPoint:'P001', currentRows:[], currentQueryKind:'results'
-};
+/* 主应用控制器：8 大顶层主目录、顶部单行上下文选择题栏、模态编辑与高危确认弹窗、健康心跳与实时时钟 */
+(() => {
+  "use strict";
 
-const horizonNames = {hour_ahead:'小时前 · 1小时', ultrashort:'超短期 · 4小时', day_ahead:'日前 · 24小时', week_ahead:'周前 · 7天'};
-const metricNames = {pv_power_kw:'光伏出力', wind_power_kw:'风电出力', load_kw:'负荷', wind_speed_mps:'风速', temperature_c:'温度', solar_radiation_wm2:'太阳辐射'};
-const pageNames = {dashboard:['运行中心','主画面'],'run-status':['运行中心','运行状态'],points:['预测点管理','预测点列表'],'point-config':['预测点管理','点参数配置'],'weather-dashboard':['数据查询','气象预测总览'],'weather-input':['数据查询','天气输入曲线'],'weather-results':['数据查询','气象预测结果'],'weather-evaluation':['数据查询','气象误差评估'],'energy-input':['数据查询','能源输入曲线'],results:['数据查询','预测结果'],'meteo-observations':['气象预测','本地观测管理'],'nwp-config':['气象预测','NWP资料配置'],'weather-run':['气象预测','气象预测运行'],'task-config':['预测任务','任务配置'],'manual-run':['预测任务','人工启动'],'auto-schedule':['预测任务','自动定时预测'],'model-training':['模型管理','模型离线训练'],'model-update':['模型管理','模型滚动更新'],history:['预测任务','历史运行'],evaluation:['结果管理','预测结果后评估'],'system-settings':['系统设置','数据源与模型']};
-const pageUrls = {dashboard:'index.html','run-status':'run-status.html',points:'points.html','point-config':'point-config.html','weather-dashboard':'weather-dashboard.html','weather-input':'weather-input.html','weather-results':'weather-results.html','weather-evaluation':'weather-evaluation.html','energy-input':'energy-input.html',results:'results.html','meteo-observations':'meteo-observations.html','nwp-config':'nwp-config.html','weather-run':'weather-run.html','task-config':'task-config.html','manual-run':'manual-run.html','auto-schedule':'auto-schedule.html','model-training':'model-training.html','model-update':'model-update.html',history:'history.html',evaluation:'evaluation.html','system-settings':'system-settings.html'};
-function currentPage(){return document.body?.dataset.page||$('.view.active')?.dataset.page||'dashboard'}
-function on(selector,event,handler,root=document){const node=$(selector,root);if(node)node.addEventListener(event,handler);return node}
+  const R = () => window.ForecastRoutes;
+  const I = () => window.ForecastI18n;
+  const t = (k, p) => (I() ? I().t(k, p) : k);
+  const esc = (v) => String(v ?? "").replace(/[&<>'"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", "'": "&#39;", '"': "&quot;" }[c]));
 
-function $(selector, root=document){return root.querySelector(selector)}
-function $all(selector, root=document){return [...root.querySelectorAll(selector)]}
-function escapeHtml(value){return String(value ?? '').replace(/[&<>'"]/g, c=>({'&':'&amp;','<':'&lt;','>':'&gt;',"'":'&#39;','"':'&quot;'}[c]))}
-function num(value, digits=1){return value==null||!Number.isFinite(Number(value))?'—':Number(value).toLocaleString('zh-CN',{maximumFractionDigits:digits,minimumFractionDigits:digits})}
-function toast(message, error=false){const node=document.createElement('div');node.className=`toast${error?' error':''}`;node.textContent=message;$('#toastRegion').append(node);setTimeout(()=>node.remove(),3600)}
+  const ICONS = {
+    system: '<svg class="ui-nav-icon" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>',
+    points: '<svg class="ui-nav-icon" viewBox="0 0 24 24"><circle cx="12" cy="10" r="3"/><path d="M12 21s7-5.4 7-11a7 7 0 1 0-14 0c0 5.6 7 11 7 11z"/></svg>',
+    training: '<svg class="ui-nav-icon" viewBox="0 0 24 24"><path d="M12 2v4m0 12v4M4.9 4.9l2.8 2.8m8.6 8.6 2.8 2.8M2 12h4m12 0h4M4.9 19.1l2.8-2.8m8.6-8.6 2.8-2.8"/><circle cx="12" cy="12" r="3"/></svg>',
+    launch: '<svg class="ui-nav-icon" viewBox="0 0 24 24"><polygon points="6 4 20 12 6 20 6 4"/></svg>',
+    monitor: '<svg class="ui-nav-icon" viewBox="0 0 24 24"><path d="M2 12h4l3-7 4 14 3-7h6"/></svg>',
+    evaluation: '<svg class="ui-nav-icon" viewBox="0 0 24 24"><path d="M3 20h18M7 16v-5m5 5V6m5 10v-8"/></svg>',
+    settings: '<svg class="ui-nav-icon" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.6a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>',
+    logs: '<svg class="ui-nav-icon" viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h10"/></svg>',
+  };
 
-async function savePoint(point){const data=await postJSON('/api/points',point);localStorage.setItem('forecast-hmi-points',JSON.stringify(state.points));return data.point}
-function savePoints(){localStorage.setItem('forecast-hmi-points',JSON.stringify(state.points));}
-function loadPoints(){try{const saved=JSON.parse(localStorage.getItem('forecast-hmi-points'));if(Array.isArray(saved)&&saved.length)state.points=saved}catch(_){/* use defaults */}}
-async function loadPointsFromDb(){
-  const data=await getJSON('/api/points',null);
-  if(data?.points?.length){state.points=data.points;state.selectedPoint=state.points.some(p=>p.id===state.selectedPoint)?state.selectedPoint:state.points[0].id;fillPointSelects();fillTrainingPointSelects();renderPointGrid();if($('#pointForm'))renderPointConfig(state.selectedPoint);renderHealth();renderManualRun();renderTaskTable()}
-}
-async function loadObjectsFromDb(){
-  const data=await getJSON('/api/objects',null);
-  if(data?.objects?.length){state.objects=data.objects;fillObjectSelects();fillTrainingPointSelects();renderManualRun()}
-}
-async function loadRunsFromDb(){
-  const data=await getJSON('/api/runs?limit=200',null);
-  if(!data?.runs)return;
-  state.runRecords=data.runs;
-  state.runs=data.runs.map(run=>({id:run.run_id,point:pointById(run.point_id)?.name||run.point_id,horizon:horizonNames[run.horizon]||run.horizon,time:run.started_at?fmtTime(run.started_at):'—',duration:'—',status:run.status==='success'?'成功':run.status==='failed'?'失败':'已受理'}));
-  renderRunTable();renderHistory();
-}
-function fillTrainingPointSelects(){
-  const objectHtml=state.objects.filter(o=>o.enabled!==false).map(o=>`<option value="${escapeHtml(o.object_id)}">${escapeHtml(o.object_name)} · ${escapeHtml(o.object_type)} · ${escapeHtml(o.object_id)}</option>`).join('');
-  $all('select.training-object').forEach(s=>{const before=s.value;s.innerHTML=objectHtml;s.value=state.objects.some(o=>o.object_id===before)?before:(state.objects[0]?.object_id||'')});
-  const schedule=$('#scheduleObject');
-  if(schedule){const all=state.objects.filter(o=>o.enabled!==false).map(o=>o.object_id);const selected=schedule.value;schedule.innerHTML=`<option value="${escapeHtml(all.join(','))}">全部默认对象</option>`+objectHtml;schedule.value=selected||all.join(',')}
-}
-async function postJSON(path,payload){const response=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});const data=await response.json();if(!response.ok)throw new Error(data.error||'请求失败');return data}
-async function loadModels(){const data=await getJSON('/api/models?limit=50',{models:[]});const body=$('#modelTable');if(body)body.innerHTML=(data.models||[]).map(m=>{const object=objectById(m.object_id);return `<tr><td>${escapeHtml(m.version)}</td><td>${escapeHtml(object?.object_name||m.object_id||pointById(m.point_id)?.name||m.point_id||'全局')}</td><td>${escapeHtml(m.model_type||m.target_kind)}</td><td>${horizonNames[m.horizon]||m.horizon}</td><td>${m.metrics?.pv_power_kw?.sample_count||'—'}</td><td>${fmtTime(m.updated_at)}</td><td><span class="status-pill ${m.status==='active'?'success':'failed'}">${m.status==='active'?'启用':m.status}</span></td></tr>`}).join('')||'<tr><td colspan="7">暂无模型版本</td></tr>'}
-async function loadModelUpdates(){const data=await getJSON('/api/model-updates?limit=50',{updates:[]});const body=$('#updateTable');if(body)body.innerHTML=(data.updates||[]).map(u=>`<tr><td>${fmtTime(u.created_at)}</td><td>${escapeHtml(u.model_id)}</td><td>${escapeHtml(objectById(u.object_id)?.object_name||u.object_id||pointById(u.point_id)?.name||u.point_id||'全局')}</td><td>${u.window_size||'—'}</td><td>${u.sample_count||0}</td><td><span class="status-pill ${u.status==='success'?'success':'failed'}">${u.status==='success'?'成功':u.status}</span></td></tr>`).join('')||'<tr><td colspan="6">暂无滚动更新记录</td></tr>'}
-async function loadSchedules(){const data=await getJSON('/api/schedules',{schedules:[]});const schedules=data.schedules||[];const defaultSchedule=schedules.find(s=>s.schedule_id==='SCH-DEFAULT-DAY-AHEAD')||schedules[0];if(defaultSchedule){if($('#defaultHorizon'))$('#defaultHorizon').value=defaultSchedule.horizon;if($('#autoSchedule'))$('#autoSchedule').checked=defaultSchedule.enabled}const uiSchedule=schedules.find(s=>s.schedule_id.startsWith('SCH-UI-'))||defaultSchedule;if(uiSchedule){const objectIds=uiSchedule.object_ids?.length?uiSchedule.object_ids:(uiSchedule.point_ids||[]).flatMap(pointId=>state.objects.filter(o=>o.point_id===pointId).map(o=>o.object_id));if($('#scheduleName'))$('#scheduleName').value=uiSchedule.name||'';if($('#scheduleObject'))$('#scheduleObject').value=objectIds.join(',');if($('#scheduleKind'))$('#scheduleKind').value=uiSchedule.forecast_kind;if($('#scheduleHorizon'))$('#scheduleHorizon').value=uiSchedule.horizon;if($('#scheduleCadence'))$('#scheduleCadence').value=uiSchedule.cadence_minutes||1440;if($('#scheduleEnabled'))$('#scheduleEnabled').checked=uiSchedule.enabled;if($('#scheduleNextRun'))$('#scheduleNextRun').value=uiSchedule.next_run_at?new Date(uiSchedule.next_run_at).toISOString().slice(0,16):''}const body=$('#scheduleTable');if(body)body.innerHTML=schedules.map(s=>{const names=(s.object_ids||[]).map(id=>escapeHtml(objectById(id)?.object_name||id));const fallback=(s.point_ids||[]).map(id=>escapeHtml(pointById(id)?.name||id));return `<tr><td>${escapeHtml(s.name)}</td><td>${horizonNames[s.horizon]||s.horizon}</td><td>${(names.length?names:fallback).join('、')}</td><td>${s.cadence_minutes} 分钟</td><td>${s.next_run_at?fmtTime(s.next_run_at):'—'}</td><td>${s.last_run_at?fmtTime(s.last_run_at):'—'}</td><td><span class="status-pill ${s.enabled?'success':'failed'}">${s.enabled?'已启用':'已停用'}</span></td></tr>`}).join('')||'<tr><td colspan="7">暂无定时任务</td></tr>'}
-async function loadEvaluations(){const data=await getJSON('/api/evaluations?limit=50',{evaluations:[]});const rows=data.evaluations||[];const body=$('#evaluationTable');if(body)body.innerHTML=rows.map(e=>`<tr><td>${escapeHtml(e.evaluation_id)}</td><td>${escapeHtml(e.run_id)}</td><td>${escapeHtml(pointById(e.point_id)?.name||e.point_id||'—')}</td><td>${horizonNames[e.horizon]||e.horizon}</td><td>${e.sample_count}</td><td>${e.mae==null?'—':num(e.mae,3)}</td><td>${e.rmse==null?'—':num(e.rmse,3)}</td><td>${e.bias==null?'—':num(e.bias,3)}</td><td><span class="status-pill ${e.status==='success'?'success':e.status==='pending'?'running':'failed'}">${e.status==='success'?'完成':e.status==='pending'?'待实测':'失败'}</span></td></tr>`).join('')||'<tr><td colspan="9">暂无评估记录</td></tr>';const metric=$('#evaluationMetricGrid');if(metric){const latest=rows[0]||{};metric.innerHTML=[['最近样本数',latest.sample_count||0,'对齐实测点'],['MAE',latest.mae==null?'—':num(latest.mae,3),'平均绝对误差'],['RMSE',latest.rmse==null?'—':num(latest.rmse,3),'均方根误差'],['评估状态',latest.status==='success'?'完成':latest.status==='pending'?'待实测':'—','结果后评估']].map(x=>`<div class="weather-metric-card"><span>${x[0]}</span><b>${x[1]}</b><small>${x[2]}</small></div>`).join('')}}
-async function loadSystemSettings(){const data=await getJSON('/api/settings',{settings:{}});const s=data.settings||{};const local=$('[data-setting="localInterface"]'),energy=$('[data-setting="energyModel"]'),load=$('[data-setting="loadModel"]');if(s.weatherSource)$('#weatherSource').value=s.weatherSource;if(s.localInterface&&local)local.value=s.localInterface;if(s.biasWindow)$('#biasWindow').value=s.biasWindow;if(s.energyModel&&energy)energy.value=s.energyModel;if(s.loadModel&&load)load.value=s.loadModel}
-function pointById(id){return state.points.find(p=>p.id===id)||state.points[0]}
-function fillPointSelects(){
-  const html=state.points.map(p=>`<option value="${p.id}">${escapeHtml(p.name)} · ${p.id}</option>`).join('');
-  $all('select').filter(s=>s.classList.contains('query-point')).forEach(s=>{const before=s.value;s.innerHTML=html;s.value=state.points.some(p=>p.id===before)?before:state.selectedPoint});
-  fillObjectSelects();
-}
-function objectById(id){return state.objects.find(o=>o.object_id===id)}
-function fillObjectSelects(){
-  const html=state.objects.filter(o=>o.enabled!==false).map(o=>`<option value="${escapeHtml(o.object_id)}">${escapeHtml(o.object_name)} · ${escapeHtml(o.object_type)} · ${escapeHtml(o.object_id)}</option>`).join('');
-  ['#dashPointSelect','#resultObject'].forEach(selector=>{const select=$(selector);if(select){const before=select.value;select.innerHTML=html;select.value=state.objects.some(o=>o.object_id===before)?before:(state.objects[0]?.object_id||'')}})
-}
-function setView(view){
-  const target=pageNames[view]?view:'dashboard';
-  if(currentPage()!==target){window.location.href=pageUrls[target]||'index.html';return}
-  $all('.view').forEach(el=>el.classList.toggle('active',el.dataset.page===target));
-  $all('.nav-item').forEach(el=>el.classList.toggle('active',el.dataset.view===target));
-  const names=pageNames[target]||pageNames.dashboard;
-  const breadcrumbRoot=$('#breadcrumbRoot');
-  const breadcrumbLeaf=$('#breadcrumbLeaf');
-  if(breadcrumbRoot)breadcrumbRoot.textContent=names[0];
-  if(breadcrumbLeaf)breadcrumbLeaf.textContent=names[1];
-  if(target==='points')renderPointGrid();
-  if(target==='point-config'&&$('#pointForm'))renderPointConfig(state.selectedPoint);
-  if(target==='run-status')renderStatus();
-  if(target==='task-config')renderTaskTable();
-  if(target==='manual-run')renderManualRun();
-  if(target==='history')loadRunsFromDb();
-  if(target==='results'&&$('#resultObject'))queryCurves('results');
-  if(target==='weather-input')queryCurves('weather');
-  if(target==='energy-input')queryCurves('energy');
-  if(target==='auto-schedule'){fillTrainingPointSelects();loadSchedules()}
-  if(target==='model-training'){fillTrainingPointSelects();loadModels()}
-  if(target==='model-update'){fillTrainingPointSelects();loadModelUpdates()}
-  if(target==='evaluation')loadEvaluations();
-  if(target==='system-settings'){renderSources();loadSystemSettings()}
-  if(target==='weather-dashboard')renderWeatherDashboard();
-  if(target==='weather-results')queryWeatherResults();
-  if(target==='weather-evaluation')renderWeatherEvaluation();
-  if(target==='meteo-observations')renderMeteoObservations();
-  if(target==='nwp-config')renderNwpConfig();
-  window.scrollTo({top:0,behavior:'smooth'});
-}
+  const state = {
+    points: [],
+    objects: [],
+    selectedPoint: "P001",
+    activeDomain: "all",
+    activeHorizon: "day_ahead",
+    intradaySubHorizon: "ultrashort",
+    pointScopeFilter: "all",
+    currentRoute: null,
+    pointName(id) {
+      return this.points.find((p) => p.id === id)?.name || id || "—";
+    },
+    pointsForDomain(dom) {
+      if (!dom || dom === "all") return this.points;
+      if (dom === "weather") {
+        const w = this.points.filter((p) => p.domain === "weather" || p.domain === "mixed");
+        return w.length ? w : this.points;
+      }
+      if (dom === "renewable") {
+        const r = this.points.filter((p) => p.domain === "renewable" || p.domain === "mixed" || Number(p.pv) > 0 || Number(p.wind) > 0);
+        return r.length ? r : this.points;
+      }
+      if (dom === "load") {
+        const l = this.points.filter((p) => p.domain === "load" || p.domain === "mixed" || (p.objects || []).includes("load"));
+        return l.length ? l : this.points;
+      }
+      return this.points;
+    },
+  };
 
-function makeDemoRows(count=672){
-  const rows=[];const start=new Date();start.setMinutes(Math.floor(start.getMinutes()/15)*15,0,0);
-  for(let i=0;i<count;i++){
-    const date=new Date(start.getTime()+i*15*60000), hour=date.getHours()+date.getMinutes()/60, day=date.getDay();
-    const daylight=Math.max(0,Math.sin(Math.PI*(hour-6)/12));const cycle=Math.sin(i/28);const evening=Math.max(0,Math.sin(Math.PI*(hour-15)/10));
-    rows.push({timestamp:date.toISOString(),wind_speed_mps:Math.max(0,5.4+1.3*Math.sin(i/47)+.45*Math.cos(i/11)),temperature_c:17+7*Math.sin(2*Math.PI*(hour-8)/24)+1.2*Math.sin(i/140),solar_radiation_wm2:Math.round(780*daylight*(.85+.12*Math.sin(i/80))),pv_power_kw:Math.max(0,92*daylight*(.88+.1*Math.sin(i/66))),wind_power_kw:Math.max(0,25+8*cycle+3*Math.cos(i/19)),load_kw:Math.max(0,66+11*evening+8*Math.sin(2*Math.PI*(hour-7)/24)+3*Math.cos(i/35)),source:'NWP + 本地校正'});
-  }return rows;
-}
-async function getJSON(path, fallback){try{const response=await fetch(path);if(!response.ok)throw new Error('API');return await response.json()}catch(_){return fallback}}
-async function getForecast(horizon='day_ahead',point=state.selectedPoint,objectId=null,kind=null){const query=new URLSearchParams(objectId?{object_id:objectId,horizon}:{point_id:point,horizon});if(kind)query.set('kind',kind);const data=await getJSON('/api/forecast?'+query,{rows:[]});return data.rows||[]}
-async function getWeatherObservations(point=state.selectedPoint){const data=await getJSON(`/api/weather-observations?point_id=${encodeURIComponent(point)}&limit=96`,{observations:[]});return (data.observations||[]).map(row=>({...row,timestamp:row.timestamp_utc,source:row.source||'本地采集'})).reverse()}
-async function getEnergyMeasurements(point=state.selectedPoint){const data=await getJSON(`/api/energy-measurements?point_id=${encodeURIComponent(point)}&limit=96`,{measurements:[]});return (data.measurements||[]).map(row=>({...row,timestamp:row.timestamp_utc,source:row.source||'本地采集'})).reverse()}
+  const api = {
+    async get(url) {
+      const resp = await fetch(url);
+      const data = await resp.json();
+      if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+      return data;
+    },
+    async post(url, body) {
+      const resp = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body || {}),
+      });
+      const data = await resp.json();
+      if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+      return data;
+    },
+  };
 
-function renderLineChart(svg,rows,specs){
-  if(!svg)return;const width=1100,height=360,pad={l:43,r:20,t:18,b:31};svg.innerHTML='';if(!rows.length)return;
-  const ns='http://www.w3.org/2000/svg';const x=i=>pad.l+(width-pad.l-pad.r)*(i/Math.max(1,rows.length-1));
-  const bg=document.createElementNS(ns,'rect');bg.setAttribute('x',0);bg.setAttribute('y',0);bg.setAttribute('width',width);bg.setAttribute('height',height);bg.setAttribute('fill','transparent');svg.append(bg);
-  for(let i=0;i<5;i++){const y=pad.t+(height-pad.t-pad.b)*i/4;const line=document.createElementNS(ns,'line');line.setAttribute('x1',pad.l);line.setAttribute('x2',width-pad.r);line.setAttribute('y1',y);line.setAttribute('y2',y);line.setAttribute('stroke','#1d344b');line.setAttribute('stroke-dasharray','3 5');svg.append(line);const label=document.createElementNS(ns,'text');label.setAttribute('x',7);label.setAttribute('y',y+4);label.setAttribute('fill','#5f7c95');label.setAttribute('font-size','10');label.textContent=i===0?'峰值':i===4?'0':'';svg.append(label)}
-  const xLabels=[0,Math.floor(rows.length/3),Math.floor(rows.length*2/3),rows.length-1];xLabels.forEach(i=>{const label=document.createElementNS(ns,'text');label.setAttribute('x',x(i));label.setAttribute('y',height-8);label.setAttribute('fill','#607d96');label.setAttribute('font-size','10');label.setAttribute('text-anchor',i===0?'start':i===rows.length-1?'end':'middle');label.textContent=new Date(rows[i].timestamp).toLocaleString('zh-CN',{month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit'});svg.append(label)});
-  specs.forEach(spec=>{const values=rows.map(r=>r[spec.key]==null?NaN:Number(r[spec.key]));const finite=values.filter(Number.isFinite);if(!finite.length)return;const min=Math.min(...finite),max=Math.max(...finite),range=max-min||1;const d=values.map((v,i)=>Number.isFinite(v)?`${i&&Number.isFinite(values[i-1])?'L':'M'} ${x(i).toFixed(2)} ${(pad.t+(height-pad.t-pad.b)*(1-(v-min)/range)).toFixed(2)}`:'').join(' ');const path=document.createElementNS(ns,'path');path.setAttribute('d',d);path.setAttribute('fill','none');path.setAttribute('stroke',spec.color);path.setAttribute('stroke-width','2.1');path.setAttribute('stroke-linejoin','round');path.setAttribute('stroke-linecap','round');svg.append(path)});
-}
-function spark(element,rows,key){if(!element)return;const values=rows.map(r=>Number(r[key]||0));const min=Math.min(...values),max=Math.max(...values),range=max-min||1;const pts=values.map((v,i)=>`${(i/(values.length-1||1)*100).toFixed(1)}% ${(100-(v-min)/range*75-12).toFixed(1)}%`).join(',');element.style.clipPath=`polygon(${pts}, 100% 100%, 0 100%)`}
-function metricSpecs(kind,metric){const all={weather:[['wind_speed_mps','风速','var(--cyan)'],['temperature_c','温度','var(--violet)'],['solar_radiation_wm2','太阳辐射','var(--amber)']],energy:[['pv_power_kw','光伏','var(--cyan)'],['wind_power_kw','风电','var(--amber)'],['load_kw','负荷','var(--violet)']],results:[['pv_power_kw','光伏','var(--cyan)'],['wind_power_kw','风电','var(--amber)'],['load_kw','负荷','var(--violet)']]};let list=all[kind]||all.results;if(metric&&metric!=='all')list=list.filter(x=>x[0]===metric);return list.map(x=>({key:x[0],label:x[1],color:x[2]}))}
-function renderLegend(id,specs){const node=$(id);if(node)node.innerHTML=specs.map(s=>`<span><i class="legend-line" style="background:${s.color}"></i>${s.label}</span>`).join('')}
+  function toast(msg, type = "info") {
+    const region = document.getElementById("toastRegion");
+    if (!region) return;
+    const node = document.createElement("div");
+    node.className = `toast ${type}`;
+    node.textContent = msg;
+    region.append(node);
+    setTimeout(() => node.remove(), 3400);
+  }
 
-async function refreshDashboard(){const rows=await getForecast('day_ahead');state.currentRows=rows;const first=rows[0]||{};$('#kpiPv').textContent=num(first.pv_power_kw);$('#kpiWind').textContent=num(first.wind_power_kw);$('#kpiLoad').textContent=num(first.load_kw);const coverage=(Number(first.pv_power_kw||0)+Number(first.wind_power_kw||0))/Math.max(1,Number(first.load_kw||1))*100;$('#kpiCoverage').textContent=`${num(Math.min(100,coverage),1)}%`;$('#coverageBar').style.width=`${Math.min(100,coverage)}%`;spark($('#sparkPv'),rows,'pv_power_kw');spark($('#sparkWind'),rows,'wind_power_kw');spark($('#sparkLoad'),rows,'load_kw');renderLineChart($('#weatherChart'),rows.slice(0,96),metricSpecs('weather'));renderLineChart($('#powerChart'),rows,metricSpecs('results'));renderHealth();renderRunTable();$('#lastSync').textContent='刚刚'}
-function renderHealth(){const el=$('#healthList');if(!el)return;el.innerHTML=state.points.map(p=>`<div class="health-row"><i></i><div><b>${escapeHtml(p.name)}</b><small>${p.type} · 最后采集 ${p.lastRun}</small></div><span class="health-value">${p.quality}</span></div>`).join('')}
-function renderRunTable(){const body=$('#runTable');if(!body)return;body.innerHTML=state.runs.slice(0,4).map(r=>`<tr><td>${r.id}</td><td>${escapeHtml(r.point)}</td><td>${r.horizon}</td><td>${r.time}</td><td>${r.duration}</td><td><span class="status-pill ${r.status==='成功'?'success':r.status==='运行中'?'running':'failed'}">${r.status}</span></td></tr>`).join('')}
-function renderPointGrid(){const el=$('#pointGrid');if(!el)return;el.innerHTML=state.points.map(p=>`<article class="point-card"><div class="point-card-top"><div><h3>${escapeHtml(p.name)}</h3><p>${p.id} · ${p.type}</p></div><span class="point-status">${p.enabled?'运行中':'已停用'}</span></div><div class="point-meta"><div><span>坐标</span><b>${p.lat.toFixed(3)}, ${p.lon.toFixed(3)}</b></div><div><span>容量</span><b>${num(p.pv+p.wind,0)} kW</b></div><div><span>预测对象</span><b>${p.objects.map(o=>({pv:'光伏',wind:'风电',load:'负荷'}[o])).join(' / ')}</b></div><div><span>数据质量</span><b>${p.quality}</b></div></div><div class="point-footer"><span>上次运行 · ${p.lastRun}</span><button data-edit-point="${p.id}">编辑参数 →</button></div></article>`).join('')||'<div class="empty">暂无预测点</div>'}
-function renderPointConfig(id){const p=pointById(id);state.selectedPoint=p.id;$('#formPointId').value=p.id;$('#configTitle').textContent=`编辑 · ${p.name}`;$('#formPointName').value=p.name;$('#formLat').value=p.lat;$('#formLon').value=p.lon;$('#formPv').value=p.pv;$('#formWind').value=p.wind;$('#formPvEnabled').checked=p.objects.includes('pv');$('#formWindEnabled').checked=p.objects.includes('wind');$('#formLoadEnabled').checked=p.objects.includes('load');$('#formModel').value=p.model;$('#formSource').value=p.source;$('#configStatus').textContent=p.enabled?'启用':'已停用';$('#disablePointBtn').textContent=p.enabled?'停用预测点':'启用预测点';$('#configPointList').innerHTML=state.points.map(x=>`<button class="config-point-item ${x.id===p.id?'selected':''}" data-config-point="${x.id}"><b>${escapeHtml(x.name)}</b><small>${x.id} · ${x.type}</small></button>`).join('')}
-async function renderStatus(){const data=await getJSON('/api/status',null);const health=data?.health||{};const latest=data?.latest_run;const curtailment=data?.curtailment||{};const curtailmentText=curtailment.known?`${curtailment.curtailment_samples} 条已记录 · ${num(Number(curtailment.pv_loss_kw||0)+Number(curtailment.wind_loss_kw||0),1)} kWh`:'未知（没有可确认的弃电记录）';const cards=[['◉','预测任务服务',latest?`${latest.status} · ${latest.run_id}`:'暂无运行记录',latest?.status==='failed'?'异常':'正常'],['◌','天气数据接入',`${health.tables?.weather_observations||0} 条观测记录`,health.status==='ok'?'正常':'异常'],['↗','模型服务',`${data?.active_models||0} 个 active 模型`,(data?.active_models||0)>0?'正常':'待训练'],['◫','结果与评估',`${health.tables?.energy_forecasts||0} 条能源预测 · ${data?.pending_evaluations||0} 条待评估`,data?.pending_evaluations?'待实测':'正常'],['⚡','弃电信息',curtailmentText,curtailment.known?'已确认':'未知']];const el=$('#statusGrid');if(el)el.innerHTML=cards.map(x=>`<div class="status-card"><span class="status-icon">${x[0]}</span><h3>${x[1]}</h3><p>${x[2]}</p><span class="ok">● ${x[3]}</span></div>`).join('');const runs=await getJSON('/api/runs?limit=6',{runs:[]});const time=$('#timeline');if(time)time.innerHTML=(runs.runs||[]).map(run=>`<div class="timeline-item"><time>${fmtTime(run.started_at)}</time><span class="line"></span><div><b>${run.status==='success'?'预测完成':run.status==='failed'?'预测失败':'任务已受理'}</b><small>${escapeHtml(objectById(run.object_id)?.object_name||run.object_id||run.point_id||'全局')} · ${horizonNames[run.horizon]||run.horizon} · ${run.trigger_type}</small></div></div>`).join('')||'<div class="empty">暂无运行事件</div>'}
-async function renderTaskTable(){const body=$('#taskTable');if(!body)return;const data=await getJSON('/api/tasks',{tasks:[]});const tasks=data.tasks||[];body.innerHTML=state.points.map(p=>{const rows=tasks.filter(t=>t.point_id===p.id);const has=k=>rows.some(t=>t.horizon===k&&t.enabled);const time=rows.find(t=>t.schedule_time)?.schedule_time||'—';return `<tr><td>${escapeHtml(p.name)}</td><td><span class="check-mark">${has('hour_ahead')?'✓':'—'}</span></td><td><span class="check-mark">${has('day_ahead')?'✓':'—'}</span></td><td><span class="check-mark">${has('week_ahead')?'✓':'—'}</span></td><td>${time}</td><td><span class="status-pill ${rows.some(t=>t.enabled)?'success':'failed'}">${rows.some(t=>t.enabled)?'已启用':'未配置'}</span></td></tr>`}).join('')||'<tr><td colspan="6">暂无预测点</td></tr>'}
-function renderManualRun(){const checks=$('#manualPointChecks');if(!checks)return;const objects=state.objects.filter(o=>o.enabled!==false);checks.innerHTML=objects.map((o,i)=>`<label class="point-check ${i===0?'checked':''}"><input type="checkbox" value="${escapeHtml(o.object_id)}" ${i===0?'checked':''}>${escapeHtml(o.object_name)}<small>${escapeHtml(o.object_type)} · ${escapeHtml(o.technology)}</small></label>`).join('');renderRunPreview()}
-function setManualObjectSelection(checked){$all('#manualPointChecks input').forEach(input=>{input.checked=checked;input.closest('.point-check')?.classList.toggle('checked',checked)});renderRunPreview()}
-function csvCell(value){const text=String(value??'');return /[",\n]/.test(text)?`"${text.replace(/"/g,'""')}"`:text}
-function exportCurrentRows(){
-  const page=$('.view.active')?.dataset.page, snapshot=querySnapshots.get(page);
-  if(!snapshot || snapshot.loading || snapshot.error || !snapshot.rows.length){toast('当前查询没有可导出的数据',true);return}
-  const columns=['timestamp',...(page.includes('weather')?['wind_speed_mps','temperature_c','solar_radiation_wm2']:['pv_power_kw','wind_power_kw','load_kw']),'source'];
-  const rows=snapshot.rows.map(row=>({...row,point_id:snapshot.point,object_id:snapshot.objectId||'',run_id:snapshot.runId||'',horizon:snapshot.horizon||''}));
-  downloadCSV(rows,[...columns,'point_id','object_id','run_id','horizon'],`forecast-${page}-${snapshot.runId||snapshot.objectId||snapshot.point}`);
-  toast(`已导出当前查询的 ${rows.length} 条数据`);
-}
-function renderRunPreview(){const checked=$all('#manualPointChecks input:checked').map(x=>objectById(x.value));const horizon=$('input[name=manualHorizon]:checked')?.value||'day_ahead';$('#runPreviewBody').innerHTML=[['预测对象',checked.length?checked.map(o=>o.object_name).join('、'):'未选择'],['预测周期',horizonNames[horizon]],['输出',`${({hour_ahead:4,ultrashort:16,day_ahead:96,week_ahead:672}[horizon])} 个 15 分钟点`]].map(x=>`<div class="preview-item"><span>${x[0]}</span><b>${escapeHtml(x[1])}</b></div>`).join('')}
-function historyRows(){const range=$('#historyRange')?.value||'all',status=$('#historyStatus')?.value||'all';const now=Date.now(),windowMs=range==='24h'?86400000:range==='7d'?604800000:range==='30d'?259200000:Infinity;return state.runRecords.filter(r=>(status==='all'||r.status===status)&&(now-new Date(r.started_at).getTime()<=windowMs))}
-function renderHistory(){const body=$('#historyTable');if(!body)return;const rows=historyRows();body.innerHTML=rows.map(r=>{const point=pointById(r.point_id);const displayStatus=r.status==='success'?'成功':r.status==='failed'?'失败':r.status==='running'?'运行中':'已受理';const retry=r.status==='failed'?`<button class="text-button" data-retry-run="${escapeHtml(r.run_id)}">重试</button>`:'';return `<tr><td>${escapeHtml(r.run_id)}</td><td>${escapeHtml(point?.name||r.point_id||'全局')}</td><td>${r.forecast_kind==='weather'?'风速 / 温度 / 辐射':r.forecast_kind==='energy'?'光伏 / 风电 / 负荷':'天气 + 能源'}</td><td>${horizonNames[r.horizon]||r.horizon||'—'}</td><td>${r.started_at?fmtTime(r.started_at):'—'}</td><td>${r.finished_at&&r.started_at?`${Math.max(0,(new Date(r.finished_at)-new Date(r.started_at))/1000).toFixed(1)} s`:'—'}</td><td><span class="status-pill ${r.status==='success'?'success':r.status==='running'?'running':'failed'}">${displayStatus}</span></td><td><button class="text-button" data-result-run="${escapeHtml(r.run_id)}">查看结果</button>${retry}</td></tr>`}).join('')||'<tr><td colspan="8">暂无运行记录</td></tr>'}
-function exportHistory(){const rows=historyRows();if(!rows.length){toast('当前筛选没有运行记录',true);return}const columns=['run_id','point_id','object_id','forecast_kind','horizon','trigger_type','started_at','finished_at','status','rows_written','error_message'];const labels={run_id:'任务编号',point_id:'点位',object_id:'对象',forecast_kind:'预测类型',horizon:'周期',trigger_type:'触发方式',started_at:'启动时间',finished_at:'完成时间',status:'状态',rows_written:'写入点数',error_message:'错误信息'};const csv='\uFEFF'+[columns.map(key=>labels[key]),...rows.map(row=>columns.map(key=>csvCell(row[key])))] .map(line=>line.join(',')).join('\n');const blob=new Blob([csv],{type:'text/csv;charset=utf-8'});const url=URL.createObjectURL(blob);const link=document.createElement('a');link.href=url;link.download=`forecast-run-log-${new Date().toISOString().slice(0,19).replace(/[:T]/g,'-')}.csv`;link.click();URL.revokeObjectURL(url);toast(`已导出 ${rows.length} 条运行记录`)}
-function renderSources(){const el=$('#sourceList');if(el)el.innerHTML=[['Open-Meteo','公开 NWP · 历史与预测','在线'],['hefty','GFS / HRRR / IFS','已下载'],['OpenSTEF','短期能源预测流水线','已下载'],['Quartz','站点级光伏预测','已下载'],['loadforecasting','短期负荷模型','已下载']].map(x=>`<div class="source-item"><b>${x[0]}</b><span>${x[1]}</span><span class="${x[2]==='在线'?'online':''}">● ${x[2]}</span></div>`).join('')}
-function weatherSpecs(metric='all'){return metricSpecs('weather',metric)}
-async function renderWeatherDashboard(){const rows=await getForecast('day_ahead',state.selectedPoint,null,'weather');const first=rows[0]||{};$('#weatherKpiWind').textContent=num(first.wind_speed_mps,2);$('#weatherKpiTemp').textContent=num(first.temperature_c,1);$('#weatherKpiSolar').textContent=num(first.solar_radiation_wm2,0);const evals=await getJSON('/api/evaluations?limit=20',{evaluations:[]});const latest=evals.evaluations?.find(e=>e.forecast_kind==='weather'||e.forecast_kind==='combined');$('#weatherKpiConfidence').textContent=latest?.status==='success'?'已评估':latest?.status==='pending'?'待实测':'—';renderLineChart($('#weatherOverviewChart'),rows,weatherSpecs());const sourceData=await getJSON('/api/nwp-sources',{sources:[]});const health=$('#weatherSourceHealth');if(health)health.innerHTML=(sourceData.sources||[]).map(x=>`<div class="health-row"><i></i><div><b>${escapeHtml(x.name)}</b><small>${escapeHtml(x.status)} · 刷新 ${x.refresh_minutes} 分钟</small></div><span class="health-value">${x.enabled?'启用':'停用'}</span></div>`).join('')||'<div class="empty">暂无 NWP 数据源</div>'}
-function renderWeatherResultTable(rows){const body=$('#weatherResultTable');if(body)body.innerHTML=rows.map(r=>`<tr><td>${fmtTime(r.timestamp)}</td><td>${num(r.wind_speed_mps,2)}</td><td>${num(r.temperature_c,1)}</td><td>${num(r.solar_radiation_wm2,0)}</td><td><span class="source-label">${escapeHtml(r.source||'—')}</span></td></tr>`).join('')}
-async function queryWeatherResults(){return queryPage('weather-results')}
-async function renderWeatherEvaluation(){const point=$('.view[data-page="weather-evaluation"] .query-point')?.value||state.selectedPoint;const data=await getJSON(`/api/evaluations?point_id=${encodeURIComponent(point)}&limit=50`,{evaluations:[]});const rows=(data.evaluations||[]).filter(e=>e.forecast_kind==='weather'||e.forecast_kind==='combined');const latest=rows[0];const metric=latest?.metrics||{};const grid=$('#weatherMetricGrid');if(grid)grid.innerHTML=[['风速',metric.wind_speed_mps?.mae==null?'—':`${num(metric.wind_speed_mps.mae,3)} m/s`,'MAE',latest?.status==='success'?'已完成':'待实测'],['温度',metric.temperature_c?.rmse==null?'—':`${num(metric.temperature_c.rmse,3)} °C`,'RMSE',latest?.status==='success'?'已完成':'待实测'],['太阳辐射',metric.solar_radiation_wm2?.mae==null?'—':`${num(metric.solar_radiation_wm2.mae,1)} W/m²`,'MAE',latest?.status==='success'?'已完成':'待实测'],['综合偏差',latest?.bias==null?'—':`${num(latest.bias,3)}`,'BIAS',latest?.status==='success'?'可用':'等待实测']].map(x=>`<div class="weather-metric-card"><span>${x[0]}</span><b>${x[1]}</b><small>${x[2]} · ${x[3]}</small></div>`).join('');const chartRows=rows.slice(0,96).map(e=>({timestamp:e.evaluated_at,wind_speed_mps:e.metrics?.wind_speed_mps?.mae||0,temperature_c:e.metrics?.temperature_c?.rmse||0,solar_radiation_wm2:e.metrics?.solar_radiation_wm2?.mae||0}));renderLineChart($('#weatherErrorChart'),chartRows,[{key:'wind_speed_mps',label:'风速 MAE',color:'var(--cyan)'},{key:'temperature_c',label:'温度 RMSE',color:'var(--violet)'},{key:'solar_radiation_wm2',label:'辐射 MAE',color:'var(--amber)'}])}
-async function renderMeteoObservations(){const data=await getJSON('/api/observation-summary',{stations:[]});const stations=$('#weatherStationGrid');const rows=data.stations||[];if(stations)stations.innerHTML=rows.map(x=>`<article class="station-card"><div class="station-top"><div><h3>${escapeHtml(x.station_id)}</h3><p>${escapeHtml(x.name)}</p></div><span class="point-status">${x.status}</span></div><div class="station-meta"><span>${x.variables} · ${x.sample_count} 条</span><b>${x.quality}%</b></div><button class="text-button" data-observation-source="${escapeHtml(x.name)}">查询观测曲线 →</button></article>`).join('')||'<div class="empty">暂无本地气象观测，请通过采集接口写入数据</div>';const total=rows.reduce((sum,x)=>sum+Number(x.sample_count||0),0);const quality=rows.length?num(rows.reduce((sum,x)=>sum+Number(x.quality||0),0)/rows.length,1)+'%':'—';const latest=rows.map(x=>x.last_timestamp).filter(Boolean).sort().pop();const qualityEl=$('#meteoQualityGrid');if(qualityEl)qualityEl.innerHTML=[['观测记录',total,'SQLite'],['有效率',quality,'quality_code=valid'],['气象源数',rows.length,'按 source 聚合'],['最后采集',latest?fmtTime(latest):'—','UTC']].map(x=>`<div class="quality-card"><span>${x[0]}</span><b>${x[1]}</b><small>● ${x[2]}</small></div>`).join('')}
-async function renderNwpConfig(){const data=await getJSON('/api/nwp-sources',{sources:[]});const sources=data.sources||[];const primary=$('#nwpPrimary'),backup=$('#nwpBackup');if(primary)primary.innerHTML=sources.map(s=>`<option value="${escapeHtml(s.source_id)}">${escapeHtml(s.name)}</option>`).join('');if(backup)backup.innerHTML=sources.map(s=>`<option value="${escapeHtml(s.source_id)}">${escapeHtml(s.name)}</option>`).join('');const first=sources.find(s=>s.enabled)||sources[0];if(first){if(primary)primary.value=first.source_id;if(backup)backup.value=sources.find(s=>s.source_id!==first.source_id)?.source_id||first.source_id;$('#nwpRefresh').value=String(first.refresh_minutes);$('#nwpWindVariable').value=first.variables?.find(v=>v.startsWith('wind_'))||'wind_speed_10m';$('#nwpTempVariable').value=first.variables?.find(v=>v.startsWith('temperature_'))||'temperature_2m';$('#nwpSolarVariable').value=first.variables?.find(v=>v.includes('radiation'))||'shortwave_radiation';$('#nwpStatusBadge').textContent=first.status==='configured'?'已配置':first.status}const grid=$('#nwpArrivalGrid');if(grid)grid.innerHTML=sources.map(s=>`<div class="nwp-arrival-card"><span>${escapeHtml(s.model_name)}</span><b>${s.enabled?'已启用':'已停用'}</b><small>刷新 ${s.refresh_minutes} 分钟 · ${s.variables?.length||0} 个变量</small><i style="width:${s.enabled?96:25}%"></i></div>`).join('')||'<div class="empty">暂无 NWP 数据源</div>'}
-function fmtTime(iso){return new Date(iso).toLocaleString('zh-CN',{month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit'})}
-async function queryCurves(kind){return queryPage(kind)}
-function renderWeatherTable(rows){const body=$('#weatherDataTable');if(body)body.innerHTML=rows.map(r=>`<tr><td>${fmtTime(r.timestamp)}</td><td>${num(r.wind_speed_mps,2)}</td><td>${num(r.temperature_c,1)}</td><td>${num(r.solar_radiation_wm2,0)}</td><td><span class="source-label">${escapeHtml(r.source||'—')}</span></td></tr>`).join('')}
-function renderResultTable(rows){
-  const body=$('#resultDataTable');if(!body)return;
-  body.innerHTML=rows.map(r=>{
-    const hasCoverage=[r.pv_power_kw,r.wind_power_kw,r.load_kw].every(v=>v!=null&&Number.isFinite(Number(v)))&&Number(r.load_kw)>0;
-    const coverage=hasCoverage?num(Math.min(100,(Number(r.pv_power_kw)+Number(r.wind_power_kw))/Number(r.load_kw)*100))+'%':'—';
-    return `<tr><td>${fmtTime(r.timestamp)}</td><td>${num(r.pv_power_kw)}</td><td>${num(r.wind_power_kw)}</td><td>${num(r.load_kw)}</td><td>${coverage}</td></tr>`;
-  }).join('');
-}
-function authoritativeEnergyRow(row){return !['test','demo','seed','sample','mock','fixture'].includes(String(row.source||'').trim().toLowerCase())}
-function confirmedCurtailmentRow(row){return Number(row.curtailment_flag)>0||String(row.curtailment_reason||'').trim()!==''}
-function renderQuality(rows){
-  const el=$('#qualityGrid');if(!el)return;
-  const valid=rows.filter(row=>row.quality_code==='valid').length;
-  const known=rows.filter(authoritativeEnergyRow).filter(confirmedCurtailmentRow);
-  const curtailed=known.filter(row=>Number(row.pv_curtailment_kw)>0||Number(row.wind_curtailment_kw)>0||Number(row.curtailment_flag)>0).length;
-  const loss=known.reduce((total,row)=>total+Math.max(0,Number(row.pv_curtailment_kw)||0)+Math.max(0,Number(row.wind_curtailment_kw)||0),0)*0.25;
-  const knownTimes=known.map(row=>row.timestamp).filter(Boolean).sort();
-  const knownLabel=known.length?`${curtailed} 条已记录`:'未知';
-  const lossLabel=known.length?num(loss)+' kWh':'未知';
-  const timeLabel=knownTimes.length?`${fmtTime(knownTimes[0])} — ${fmtTime(knownTimes[knownTimes.length-1])}`:'未知';
-  el.innerHTML=[['采集记录',rows.length,'当前查询范围'],['有效率',rows.length?num(valid/rows.length*100)+'%':'—','quality_code=valid'],['弃电状态',knownLabel,known.length?'仅统计非测试来源':'缺少可确认标记'],['弃电时段',timeLabel,known.length?'按已确认记录起止时刻':'没有可确认的弃电时段'],['弃电电量',lossLabel,known.length?'按已记录弃电功率累计':'没有可确认的弃电数据']].map(x=>`<div class="quality-card"><span>${x[0]}</span><b>${x[1]}</b><small>● ${x[2]}</small></div>`).join('');
-}
-function setRunState(element,stateName,label){element.className=`run-state ${stateName}`;element.innerHTML=`<i></i>${label}`}
-async function startRun(source='dashboard'){const objectIds=source==='dashboard'?[$('#dashPointSelect').value]:$all('#manualPointChecks input:checked').map(x=>x.value);const selectedObject=objectById(objectIds[0]);const point=selectedObject?.point_id||state.selectedPoint;const horizon=source==='dashboard'?$('#dashHorizon').value:$('input[name=manualHorizon]:checked')?.value||'day_ahead';if(!objectIds.length){toast('请至少选择一个预测对象',true);return}const scheduled=source==='manual'&&$('input[name=manualStart]:checked')?.value==='scheduled';const scheduledAt=scheduled&&$('#manualStartTime').value?new Date($('#manualStartTime').value).toISOString():null;const button=source==='dashboard'?$('#dashRunBtn'):$('#manualRunBtn');button.disabled=true;button.textContent=scheduled?'已排队…':'运行中…';const stateEls=source==='dashboard'?[$('#runState')]:[$('#manualRunState')];stateEls.forEach(el=>setRunState(el,'running',scheduled?'已排队':'运行中'));try{const request=await postJSON('/api/run',{object_ids:objectIds,horizon,kind:'combined',trigger:scheduled?'scheduled':source==='manual'?'manual':'api',scheduled_at:scheduledAt});if(scheduled){toast('任务已加入定时队列');return}if(source==='manual')setExecutionStep(1);toast(`已启动 ${objectIds.length} 个预测对象的${horizonNames[horizon]}任务`);if(source==='manual')setExecutionStep(2);if(source==='manual')setExecutionStep(3);const data=await getForecast(horizon,point,objectIds[0]);state.currentRows=data;state.runRecords=request.run_ids?.map((run_id,i)=>({run_id,object_id:request.object_ids?.[i]||objectIds[i],point_id:objectById(request.object_ids?.[i]||objectIds[i])?.point_id||point,horizon,forecast_kind:'combined',status:'success',started_at:new Date().toISOString(),finished_at:new Date().toISOString(),trigger_type:source==='manual'?'manual':'api'}))||[];state.runs=state.runRecords.map(run=>({id:run.run_id,point:objectById(run.object_id)?.object_name||pointById(run.point_id).name,horizon:horizonNames[run.horizon],time:'刚刚',duration:'—',status:'成功'})).concat(state.runs).slice(0,20);if(source==='manual')setExecutionStep(4);stateEls.forEach(el=>setRunState(el,'success','已完成'));$('#dashRunHint').textContent=`上次运行：${horizonNames[horizon]}`;$('#dashRunTime').textContent='刚刚完成';toast('预测完成，结果已写入查询列表');await refreshDashboard();await loadRunsFromDb();}catch(err){stateEls.forEach(el=>setRunState(el,'failed','失败'));toast(err.message,true)}finally{button.disabled=false;button.textContent=source==='dashboard'?'▶ 启动预测':'▶ 立即启动预测'}}
-function setExecutionStep(done){$all('.exec-step').forEach((el,i)=>{el.classList.toggle('done',i<done);el.classList.toggle('active',i===done)});}
-function openEditModal(id){const p=pointById(id);$('#modalTitle').textContent='新增预测点';$('#modalForm').dataset.editId=id||'';$('#modalName').value=id?p.name:'';$('#modalLat').value=id?p.lat:-36.85;$('#modalLon').value=id?p.lon:174.76;$('#modalPv').value=id?p.pv:100;$('#modalWind').value=id?p.wind:0;$('#modalBackdrop').hidden=false}
-function closeModal(){$('#modalBackdrop').hidden=true}
+  /* ==================== 模态框与高危操作确认 ==================== */
+  function closeModal() {
+    document.getElementById("modalBackdrop").hidden = true;
+    document.getElementById("modalBox").classList.remove("danger-modal");
+  }
 
-const pageTabDefs={
-  dashboard:[['指标摘要',['.kpi-grid']],['任务控制',['.dashboard-grid']],['曲线摘要',['.chart-grid']],['运行记录',['.run-log']]],
-  points:[['预测点列表',['.point-grid']]],
-  history:[['运行记录',['.panel']]],
-  'weather-run':[['运行配置',['.weather-run-panel']]],
-  'weather-dashboard':[['天气摘要',['.weather-kpi-grid']],['预测曲线与数据源',['.chart-grid']]],
-  'run-status':[['服务状态',['.status-grid']],['运行时间线',['#timeline']]],
-  'weather-input':[['曲线查询',['.query-chart']],['输入明细',['#weatherDataTable']]],
-  'energy-input':[['曲线查询',['.query-chart']],['数据质量',['#qualityGrid']]],
-  results:[['预测曲线',['.query-chart']],['结果明细',['#resultDataTable']]],
-  'weather-results':[['预测曲线',['.query-chart']],['预测明细',['#weatherResultTable']]],
-  'weather-evaluation':[['误差指标',['#weatherMetricGrid']],['误差趋势',['#weatherErrorChart']]],
-  'task-config':[['运行策略',['.task-config-grid']],['点位覆盖',['.task-table-panel']]],
-  'manual-run':[['任务设置',['.manual-run-panel']],['执行进度',['#executionSteps']]],
-  'auto-schedule':[['调度配置',[':scope > .settings-grid > .settings-card:first-child']],['执行说明',[':scope > .settings-grid > .panel:not(.settings-card)']],['任务列表',['.task-table-panel']]],
-  'model-training':[['训练配置',['.settings-grid']],['模型版本',['#modelTable']]],
-  'model-update':[['更新配置',['.manual-run-panel']],['更新记录',[':scope > .panel:not(.manual-run-panel)']]],
-  evaluation:[['评估摘要',['#evaluationMetricGrid']],['评估明细',['#evaluationTable']]],
-  'system-settings':[['数据源与模型',['.settings-grid']],['开源组件',['.source-table']]],
-  'meteo-observations':[['气象站',['#weatherStationGrid']],['质量检查',['#meteoQualityGrid']]],
-  'nwp-config':[['NWP配置',['.settings-grid']],['资料到达监视',['#nwpArrivalGrid']]],
-  'point-config':[['点位选择',['#configPointList']],['参数编辑',['.form-panel']]],
-};
-function directNode(view,selector){const target=view.querySelector(selector);if(!target)return null;if(target.parentElement===view)return target;if(target.classList.contains('panel')||target.classList.contains('kpi-grid')||target.classList.contains('dashboard-grid')||target.classList.contains('chart-grid')||target.classList.contains('task-config-grid')||target.classList.contains('settings-grid')||target.classList.contains('manual-run-panel')||target.classList.contains('source-table'))return target;return target.closest('.panel')||target.parentElement}
-function installPageTabs(){Object.entries(pageTabDefs).forEach(([page,defs])=>{const view=document.querySelector(`.view[data-page="${page}"]`);if(!view||view.querySelector(':scope > .page-tabs'))return;const heading=view.querySelector(':scope > .page-heading');if(!heading)return;const bar=document.createElement('div');bar.className='page-tabs';const content=document.createElement('div');content.className='page-tab-content';const moved=new Set();defs.forEach((def,index)=>{const panel=document.createElement('div');panel.className=`sub-panel${index===0?' active':''}`;panel.dataset.tabPanel=String(index);def[1].forEach(selector=>{const node=directNode(view,selector);if(node&&!moved.has(node)){moved.add(node);panel.append(node)}});content.append(panel);const tab=document.createElement('button');tab.className=`page-tab${index===0?' active':''}`;tab.type='button';tab.dataset.tabIndex=String(index);tab.textContent=def[0];tab.addEventListener('click',()=>activatePageTab(view,index));bar.append(tab)});const shared=[...view.children].filter(child=>child.classList.contains('query-bar'));if(shared.length)shared[0].after(bar,content);else heading.after(bar,content);view.querySelectorAll(':scope > *').forEach(child=>{if(child!==heading&&child!==bar&&child!==content&&!shared.includes(child)&&!moved.has(child)&&!child.classList.contains('page-tabs'))child.hidden=true})})}
-function activatePageTab(view,index){view.querySelectorAll(':scope > .page-tab').forEach(()=>{});$all(':scope > .page-tabs .page-tab',view).forEach((tab,i)=>tab.classList.toggle('active',i===index));$all(':scope > .page-tab-content > .sub-panel',view).forEach((panel,i)=>panel.classList.toggle('active',i===index))}
-async function startWeatherRun(){const button=$('#weatherRunBtn');const stateEl=$('#weatherRunState');const point=$('.view[data-page="weather-run"] .query-point')?.value||state.selectedPoint;const horizon=$('input[name=weatherRunHorizon]:checked')?.value||'day_ahead';button.disabled=true;button.textContent='运行中…';setRunState(stateEl,'running','运行中');$('#weatherPreviewBadge').textContent='执行中';try{const result=await postJSON('/api/run',{point_ids:[point],horizon,kind:'weather',trigger:'manual'});state.selectedPoint=point;const rows=await getForecast(horizon,point);$('#weatherRunPreview').innerHTML=[['预测点',pointById(point)?.name||point],['预测周期',horizonNames[horizon]],['输出',`${rows.length} 个 15 分钟点`]].map(x=>`<div class="preview-item"><span>${x[0]}</span><b>${escapeHtml(x[1])}</b></div>`).join('');setRunState(stateEl,'success','已完成');$('#weatherPreviewBadge').textContent=result.status==='success'?'已完成':'已受理';await renderWeatherDashboard();toast('气象预测完成，风速、温度和太阳辐射结果已更新')}catch(err){setRunState(stateEl,'failed','失败');$('#weatherPreviewBadge').textContent='失败';toast(err.message,true)}finally{button.disabled=false;button.textContent='▶ 启动气象预测'}}
+  function openModal({ title, bodyHtml, footHtml, danger = false, focusSelector = null }) {
+    const backdrop = document.getElementById("modalBackdrop");
+    const box = document.getElementById("modalBox");
+    box.classList.toggle("danger-modal", danger);
+    document.getElementById("modalTitle").textContent = title;
+    document.getElementById("modalBody").innerHTML = bodyHtml;
+    document.getElementById("modalFoot").innerHTML = footHtml;
+    backdrop.hidden = false;
+    if (focusSelector) box.querySelector(focusSelector)?.focus();
+  }
 
-document.addEventListener('DOMContentLoaded',()=>{
-  const page=currentPage();
-  installPageTabs();
-  loadPoints();fillPointSelects();fillObjectSelects();fillTrainingPointSelects();
-  loadPointsFromDb();loadObjectsFromDb();
-  if(page==='dashboard'){refreshDashboard();loadRunsFromDb()}
-  if(page==='run-status')renderStatus();
-  if(page==='points')renderPointGrid();
-  if(page==='point-config')renderPointConfig(state.selectedPoint);
-  if(page==='task-config')renderTaskTable();
-  if(page==='manual-run')renderManualRun();
-  if(page==='history'){renderHistory();loadRunsFromDb()}
-  if(page==='auto-schedule')loadSchedules();
-  if(page==='model-training'){loadModels();fillTrainingPointSelects()}
-  if(page==='model-update'){loadModelUpdates();fillTrainingPointSelects()}
-  if(page==='evaluation')loadEvaluations();
-  if(page==='system-settings'){renderSources();loadSystemSettings()}
-  if(page==='weather-dashboard')renderWeatherDashboard();
-  if(page==='weather-results')queryWeatherResults();
-  if(page==='weather-evaluation')renderWeatherEvaluation();
-  if(page==='meteo-observations')renderMeteoObservations();
-  if(page==='nwp-config')renderNwpConfig();
-  if(page==='weather-input')queryCurves('weather');
-  if(page==='energy-input')queryCurves('energy');
-  if(page==='results')queryCurves('results');
+  function confirmDanger(title, message, onConfirm) {
+    openModal({
+      title,
+      danger: true,
+      bodyHtml: `<p style="margin:0;line-height:1.6">${esc(message)}</p>`,
+      footHtml: `<button type="button" class="btn" id="modalCancelBtn">${esc(t("action.cancel"))}</button><button type="button" class="btn btn-danger" id="modalDangerOkBtn">${esc(t("action.confirmDelete"))}</button>`,
+      focusSelector: "#modalCancelBtn",
+    });
+    document.getElementById("modalCancelBtn").addEventListener("click", closeModal);
+    document.getElementById("modalDangerOkBtn").addEventListener("click", async (e) => {
+      e.currentTarget.disabled = true;
+      try {
+        await onConfirm();
+        closeModal();
+      } catch (err) {
+        toast(err.message, "error");
+        e.currentTarget.disabled = false;
+      }
+    });
+  }
 
-  $all('[data-view-link]').forEach(btn=>btn.addEventListener('click',()=>setView(btn.dataset.viewLink)));
-  $all('[data-action="manual-run"]').forEach(btn=>btn.addEventListener('click',()=>setView('manual-run')));
-  on('#refreshBtn','click',()=>location.reload());
-  on('#statusRefresh','click',()=>{renderStatus();toast('运行状态已刷新')});
-  on('#historyRange','change',renderHistory);on('#historyStatus','change',renderHistory);on('#historyFilterBtn','click',renderHistory);on('#exportLogBtn','click',exportHistory);
-  on('#historyTable','click',async e=>{const retry=e.target.closest('[data-retry-run]');if(retry){retry.disabled=true;retry.textContent='重试中…';try{const result=await postJSON('/api/run/retry',{run_id:retry.dataset.retryRun});toast(`重试已完成，写入 ${result.rows_written||0} 个点`);await loadRunsFromDb()}catch(err){toast(err.message,true)}finally{retry.disabled=false;retry.textContent='重试'}return}const btn=e.target.closest('[data-result-run]');if(!btn)return;const run=state.runRecords.find(x=>x.run_id===btn.dataset.resultRun);if(run)openRunResults(run)});
-  on('#dashStartMode','change',e=>$('#dashStartTime').disabled=e.target.value!=='scheduled');on('#dashRunBtn','click',()=>startRun('dashboard'));on('#manualRunBtn','click',()=>startRun('manual'));on('#validateRunBtn','click',()=>{renderRunPreview();$('#previewBadge').textContent='校验通过';$('#previewBadge').style.color='var(--green)';toast('输入校验通过，可以启动预测')});
-  on('#selectAllObjectsBtn','click',()=>setManualObjectSelection(true));on('#clearObjectsBtn','click',()=>setManualObjectSelection(false));
-  $all('input[name=manualStart]').forEach(r=>r.addEventListener('change',e=>$('#manualStartTime').disabled=e.target.value!=='scheduled'));
-  $all('#manualPointChecks input, input[name=manualHorizon]').forEach(i=>i.addEventListener('change',()=>{i.closest('.point-check')?.classList.toggle('checked',i.checked);renderRunPreview()}));
-  $all('.query-btn').forEach(btn=>btn.addEventListener('click',()=>btn.dataset.kind==='weather-results'?queryWeatherResults():queryCurves(btn.dataset.kind)));
-  on('#weatherMetric','change',()=>queryCurves('weather'));on('#energyMetric','change',()=>queryCurves('energy'));on('#resultMetric','change',()=>queryCurves('results'));on('#resultHorizon','change',()=>queryCurves('results'));
-  on('#weatherResultHorizon','change',queryWeatherResults);on('#weatherResultMetric','change',queryWeatherResults);on('#weatherEvalBtn','click',()=>{renderWeatherEvaluation();toast('气象误差评估已刷新')});on('#weatherEvalRefresh','click',()=>{renderWeatherEvaluation();toast('气象误差评估已刷新')});on('#weatherRunBtn','click',startWeatherRun);on('#weatherValidateBtn','click',()=>{$('#weatherPreviewBadge').textContent='校验通过';$('#weatherPreviewBadge').style.color='var(--green)';toast('气象输入数据校验通过')});
-  on('#saveNwpBtn','click',async()=>{try{const sources=await getJSON('/api/nwp-sources',{sources:[]});const primary=sources.sources?.find(s=>s.source_id===$('#nwpPrimary').value);const backup=sources.sources?.find(s=>s.source_id===$('#nwpBackup').value);for(const source of [primary,backup].filter(Boolean)){await postJSON('/api/nwp-sources',{...source,refresh_minutes:Number($('#nwpRefresh').value),enabled:true,variables:[$('#nwpWindVariable').value,$('#nwpTempVariable').value,$('#nwpSolarVariable').value]})}await renderNwpConfig();toast('NWP 资料配置已保存')}catch(err){toast(err.message,true)}});
-  on('#addStationBtn','click',()=>toast('请通过气象观测 API 接入新站点'));
-  on('#trainModelBtn','click',async()=>{const button=$('#trainModelBtn');button.disabled=true;setRunState($('#trainingState'),'running','训练中');try{const data=await postJSON('/api/train',{object_id:$('#trainingObject').value,target_kind:$('#trainingKind').value,horizon:$('#trainingHorizon').value,mode:'offline',strategy:$('#trainingStrategy').value});const result=data.results?.[0]||data;const object=objectById($('#trainingObject').value);$('#trainingResultHint').textContent=`${object?.object_name||'对象'} · ${result.sample_count||0} 个训练样本 · ${result.model_id||''}`;$('#trainingMetricGrid').innerHTML=[['光伏 MAE',result.metrics?.pv_power_kw?.mae==null?'—':num(result.metrics.pv_power_kw.mae,3),'离线验证'],['风电 MAE',result.metrics?.wind_power_kw?.mae==null?'—':num(result.metrics.wind_power_kw.mae,3),'离线验证'],['负荷 MAE',result.metrics?.load_kw?.mae==null?'—':num(result.metrics.load_kw.mae,3),'离线验证'],['容量边界',Object.entries(result.capacity_limits||{}).map(([k,v])=>`${metricNames[k]||k} ${num(v,0)} kW`).join(' · ')||'不限制','物理约束']].map(x=>`<div class="quality-card"><span>${x[0]}</span><b>${x[1]}</b><small>${x[2]}</small></div>`).join('');setRunState($('#trainingState'),'success','训练完成');await loadModels();toast('对象级离线训练完成，模型版本已保存')}catch(err){setRunState($('#trainingState'),'failed','训练失败');toast(err.message,true)}finally{button.disabled=false}});
-  on('#updateModelBtn','click',async()=>{const button=$('#updateModelBtn');button.disabled=true;$('#updateBadge').textContent='更新中';try{const result=await postJSON('/api/model-update',{object_id:$('#updateObject').value,target_kind:$('#updateKind').value,horizon:$('#updateHorizon').value,window_size:Number($('#updateWindow').value||672),strategy:$('#updateStrategy').value});$('#updateBadge').textContent='已完成';$('#updateResult').innerHTML=`<div class="preview-item"><span>对象</span><b>${escapeHtml(objectById($('#updateObject').value)?.object_name||'—')}</b></div><div class="preview-item"><span>新模型</span><b>${escapeHtml(result.model_id||'—')}</b></div><div class="preview-item"><span>训练样本</span><b>${result.sample_count||0}</b></div>`;await loadModelUpdates();await loadModels();toast('对象级模型滚动更新完成')}catch(err){$('#updateBadge').textContent='失败';toast(err.message,true)}finally{button.disabled=false}});
-  on('#saveScheduleBtn','click',async()=>{try{const objectIds=($('#scheduleObject').value||'').split(',').filter(Boolean);const pointIds=[...new Set(objectIds.map(id=>objectById(id)?.point_id).filter(Boolean))];const next=$('#scheduleNextRun').value?new Date($('#scheduleNextRun').value).toISOString():new Date(Date.now()+60000).toISOString();await postJSON('/api/schedules',{schedule_id:'SCH-UI-'+$('#scheduleHorizon').value,name:$('#scheduleName').value,object_ids:objectIds,point_ids:pointIds,forecast_kind:$('#scheduleKind').value,horizon:$('#scheduleHorizon').value,cadence_minutes:Number($('#scheduleCadence').value||1440),enabled:$('#scheduleEnabled').checked,next_run_at:next});await loadSchedules();toast('自动定时任务已保存')}catch(err){toast(err.message,true)}});
-  on('#evaluationRefresh','click',()=>{loadEvaluations();toast('评估记录已刷新')});on('#evaluateLatestBtn','click',async()=>{try{const runs=await getJSON('/api/runs?limit=1',{runs:[]});if(!runs.runs?.[0]){toast('暂无运行记录',true);return}await postJSON('/api/evaluate',{run_id:runs.runs[0].run_id});await loadEvaluations();toast('最近运行已完成后评估')}catch(err){toast(err.message,true)}});on('#evaluatePendingBtn','click',async()=>{const button=$('#evaluatePendingBtn');button.disabled=true;button.textContent='评估中…';try{const result=await postJSON('/api/evaluate-pending',{limit:200});await loadEvaluations();toast(`已处理 ${result.requested} 条待评估，完成 ${result.completed} 条`)}catch(err){toast(err.message,true)}finally{button.disabled=false;button.textContent='评估全部待实测'}});
-  on('#pointGrid','click',e=>{const btn=e.target.closest('[data-edit-point]');if(btn){state.selectedPoint=btn.dataset.editPoint;setView('point-config')}});
-  on('#configPointList','click',e=>{const btn=e.target.closest('[data-config-point]');if(btn)renderPointConfig(btn.dataset.configPoint)});
-  on('#pointForm','submit',async e=>{e.preventDefault();const p=pointById($('#formPointId').value);p.name=$('#formPointName').value.trim();p.lat=Number($('#formLat').value);p.lon=Number($('#formLon').value);p.pv=Number($('#formPv').value);p.wind=Number($('#formWind').value);p.objects=['pv','wind','load'].filter(x=>$(`#form${x==='pv'?'Pv':x==='wind'?'Wind':'Load'}Enabled`).checked);p.model=$('#formModel').value;p.source=$('#formSource').value;try{await savePoint(p);fillPointSelects();renderPointConfig(p.id);renderPointGrid();renderHealth();toast('预测点配置已保存到 SQLite')}catch(err){toast(err.message,true)}});
-  on('#disablePointBtn','click',async()=>{const p=pointById($('#formPointId').value);p.enabled=!p.enabled;try{await savePoint(p);renderPointConfig(p.id);renderPointGrid();toast(p.enabled?'预测点已启用':'预测点已停用')}catch(err){p.enabled=!p.enabled;toast(err.message,true)}});
-  on('#addPointBtn','click',()=>openEditModal());on('#modalClose','click',closeModal);on('#modalCancel','click',closeModal);on('#modalBackdrop','click',e=>{if(e.target.id==='modalBackdrop')closeModal()});
-  on('#modalForm','submit',async e=>{e.preventDefault();const id=`P${String(state.points.length+1).padStart(3,'0')}`;const point={id,name:$('#modalName').value.trim(),type:'自定义预测点',lat:Number($('#modalLat').value),lon:Number($('#modalLon').value),pv:Number($('#modalPv').value),wind:Number($('#modalWind').value),objects:['pv','wind'],model:'Ridge 15分钟基线',source:'本地采集 + Open-Meteo',enabled:true,lastRun:'未运行',quality:'待检查'};try{state.points.push(point);await savePoint(point);fillPointSelects();renderPointGrid();renderPointConfig(id);closeModal();toast('预测点已新增到 SQLite')}catch(err){state.points=state.points.filter(p=>p.id!==id);toast(err.message,true)}});
-  on('#saveTaskBtn','click',async()=>{try{const enabled=$('#autoSchedule').checked;const horizon=$('#defaultHorizon').value;const times={hour_ahead:$('#hourAheadTime').value||'每小时',ultrashort:'每15分钟',day_ahead:$('#dayAheadTime').value,week_ahead:$('#weekAheadTime').value};for(const point of state.points){for(const item of Object.keys(horizonNames)){await postJSON('/api/tasks',{task_id:`TASK-${point.id}-${item}`,point_id:point.id,forecast_kind:'combined',horizon:item,enabled,schedule_time:times[item],timezone:'Pacific/Auckland'})}}await postJSON('/api/schedules',{schedule_id:'SCH-DEFAULT-DAY-AHEAD',name:'默认日前预测',point_ids:state.points.map(p=>p.id),forecast_kind:'combined',horizon,enabled,cadence_minutes:horizon==='hour_ahead'?60:horizon==='ultrashort'?15:horizon==='week_ahead'?10080:1440,next_run_at:new Date(Date.now()+60000).toISOString()});await renderTaskTable();await loadSchedules();toast('任务配置已保存到 SQLite')}catch(err){toast(err.message,true)}});
-  on('#saveSystemBtn','click',async()=>{try{await postJSON('/api/settings',{weatherSource:$('#weatherSource').value,localInterface:$('[data-setting="localInterface"]').value,biasWindow:Number($('#biasWindow').value||96),energyModel:$('[data-setting="energyModel"]').value,loadModel:$('[data-setting="loadModel"]').value,outputInterval:$('[data-setting="outputInterval"]').value});toast('系统设置已保存到 SQLite')}catch(err){toast(err.message,true)}});
-  $all('.export-btn').forEach(btn=>btn.addEventListener('click',exportCurrentRows));
-});
+  function openPointModal(existing, defaultDomainHint, onSaved) {
+    const isNew = !existing;
+    const weatherPts = state.points.filter((p) => p.domain === "weather");
+    const parentCandidates = state.points.filter((p) => p.id !== existing?.id && p.scope_level !== "unit");
+    const defaultDomain = existing?.domain || defaultDomainHint || "renewable";
+    const defaultId = existing?.id || `P${String(state.points.length + 1).padStart(3, "0")}`;
+
+    openModal({
+      title: isNew ? t("action.newPoint") : `${t("action.edit")} · ${existing.id}`,
+      bodyHtml: `
+        <form id="ptModalForm" class="form-grid-2">
+          <label class="field"><span>点位编号</span><input id="mPtId" class="ctrl" value="${esc(defaultId)}" ${isNew ? "required" : "readonly"}></label>
+          <label class="field"><span>点位名称</span><input id="mPtName" class="ctrl" value="${esc(existing?.name || "")}" required placeholder="如：秦岭北坡 2# 风机"></label>
+          <label class="field"><span>业务域</span>
+            <select id="mPtDomain" class="ctrl">
+              <option value="weather" ${defaultDomain === "weather" ? "selected" : ""}>气象地点</option>
+              <option value="renewable" ${defaultDomain === "renewable" ? "selected" : ""}>新能源预测点</option>
+              <option value="load" ${defaultDomain === "load" ? "selected" : ""}>负荷预测点</option>
+              <option value="mixed" ${defaultDomain === "mixed" ? "selected" : ""}>综合微网</option>
+            </select>
+          </label>
+          <label class="field"><span>预测粒度</span>
+            <select id="mPtScope" class="ctrl">
+              <option value="grid" ${(existing?.scope_level || "grid") === "grid" ? "selected" : ""}>全网预测</option>
+              <option value="group" ${existing?.scope_level === "group" ? "selected" : ""}>组合预测</option>
+              <option value="unit" ${existing?.scope_level === "unit" ? "selected" : ""}>单机预测</option>
+            </select>
+          </label>
+          <label class="field"><span>绑定气象预测点（输入条件）</span>
+            <select id="mPtWeather" class="ctrl">
+              <option value="">无 / 自身融合</option>
+              ${weatherPts.map((w) => `<option value="${esc(w.id)}" ${existing?.weather_point_id === w.id ? "selected" : ""}>${esc(w.id)} · ${esc(w.name)}</option>`).join("")}
+            </select>
+          </label>
+          <label class="field"><span>上级汇总点</span>
+            <select id="mPtParent" class="ctrl">
+              <option value="">无（顶层）</option>
+              ${parentCandidates.map((p) => `<option value="${esc(p.id)}" ${existing?.parent_point_id === p.id ? "selected" : ""}>${esc(p.id)} · ${esc(p.name)}</option>`).join("")}
+            </select>
+          </label>
+          <label class="field"><span>纬度</span><input id="mPtLat" type="number" step="0.0001" class="ctrl" value="${existing?.lat ?? -74.9369}"></label>
+          <label class="field"><span>经度</span><input id="mPtLon" type="number" step="0.0001" class="ctrl" value="${existing?.lon ?? 163.7145}"></label>
+          <label class="field"><span>光伏容量 (kW)</span><input id="mPtPv" type="number" min="0" class="ctrl" value="${existing?.pv ?? (defaultDomain === "renewable" ? 120 : 0)}"></label>
+          <label class="field"><span>风电容量 (kW)</span><input id="mPtWind" type="number" min="0" class="ctrl" value="${existing?.wind ?? (defaultDomain === "renewable" ? 140 : 0)}"></label>
+          <label class="field"><span>额定负荷 (kW)</span><input id="mPtLoad" type="number" min="0" class="ctrl" value="${existing?.load_capacity_kw ?? (defaultDomain === "load" ? 150 : 0)}"></label>
+          <label class="field"><span>启用状态</span>
+            <select id="mPtEnabled" class="ctrl">
+              <option value="1" ${existing?.enabled !== false ? "selected" : ""}>启用</option>
+              <option value="0" ${existing?.enabled === false ? "selected" : ""}>停用</option>
+            </select>
+          </label>
+        </form>
+        <div class="preset-chips">
+          <span style="font-size:11px;color:var(--text-secondary)">快捷容量预设:</span>
+          ${[65, 120, 140, 260, 420].map((v) => `<button type="button" class="chip-btn" data-cap-preset="${v}">${v} kW</button>`).join("")}
+        </div>
+      `,
+      footHtml: `<button type="button" class="btn" id="mPtCancel">${esc(t("action.cancel"))}</button><button type="button" class="btn btn-primary" id="mPtSave">${esc(t("action.save"))}</button>`,
+    });
+
+    document.querySelectorAll("[data-cap-preset]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const v = Number(btn.dataset.capPreset);
+        const dom = document.getElementById("mPtDomain").value;
+        if (dom === "load") document.getElementById("mPtLoad").value = v;
+        else document.getElementById("mPtWind").value = v;
+      });
+    });
+    document.getElementById("mPtCancel").addEventListener("click", closeModal);
+    document.getElementById("mPtSave").addEventListener("click", async () => {
+      const name = document.getElementById("mPtName").value.trim();
+      const id = document.getElementById("mPtId").value.trim();
+      if (!id || !name) { toast("点位编号与名称不能为空", "error"); return; }
+      const domain = document.getElementById("mPtDomain").value;
+      const scope_level = document.getElementById("mPtScope").value;
+      try {
+        await api.post("/api/points", {
+          id,
+          name,
+          type: `${t(`scope.${scope_level}`)}·${t(`domain.${domain}`)}`,
+          domain,
+          scope_level,
+          weather_point_id: document.getElementById("mPtWeather").value || null,
+          parent_point_id: document.getElementById("mPtParent").value || null,
+          lat: Number(document.getElementById("mPtLat").value),
+          lon: Number(document.getElementById("mPtLon").value),
+          pv: Number(document.getElementById("mPtPv").value || 0),
+          wind: Number(document.getElementById("mPtWind").value || 0),
+          load_capacity_kw: Number(document.getElementById("mPtLoad").value || 0),
+          enabled: document.getElementById("mPtEnabled").value === "1",
+          model: existing?.model || "多模型加权平均集成",
+          source: domain === "weather" ? "公开NWP + 本地微气象" : `气象预测输入 (${document.getElementById("mPtWeather").value || "自动"})`,
+        });
+        closeModal();
+        toast(`已保存预测点 ${id}`, "ok");
+        await onSaved();
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+  }
+
+  function openScheduleModal(horizon, kind, points, onSaved) {
+    openModal({
+      title: "新增自动定时预测",
+      bodyHtml: `
+        <div class="form-grid-2">
+          <label class="field"><span>任务名称</span><input id="mSchName" class="ctrl" value="${esc(t(`horizon.${horizon}`))}自动调度"></label>
+          <label class="field"><span>执行频率</span>
+            <select id="mSchCadence" class="ctrl">
+              <option value="15" ${horizon === "ultrashort" ? "selected" : ""}>每 15 分钟</option>
+              <option value="60" ${horizon === "hour_ahead" ? "selected" : ""}>每 1 小时</option>
+              <option value="1440" ${horizon === "day_ahead" ? "selected" : ""}>每天 (1440m)</option>
+              <option value="10080" ${horizon === "week_ahead" ? "selected" : ""}>每周 (10080m)</option>
+            </select>
+          </label>
+          <label class="field"><span>覆盖预测点</span>
+            <select id="mSchPoint" class="ctrl">
+              <option value="__ALL__">全部启用预测点 (${points.length})</option>
+              ${points.map((p) => `<option value="${esc(p.id)}">${esc(p.id)} · ${esc(p.name)}</option>`).join("")}
+            </select>
+          </label>
+          <label class="field"><span>启用状态</span>
+            <select id="mSchEnabled" class="ctrl"><option value="1" selected>启用</option><option value="0">停用</option></select>
+          </label>
+        </div>
+      `,
+      footHtml: `<button type="button" class="btn" id="mSchCancel">${esc(t("action.cancel"))}</button><button type="button" class="btn btn-primary" id="mSchSave">${esc(t("action.addSchedule"))}</button>`,
+    });
+    document.getElementById("mSchCancel").addEventListener("click", closeModal);
+    document.getElementById("mSchSave").addEventListener("click", async () => {
+      const sel = document.getElementById("mSchPoint").value;
+      const pointIds = sel === "__ALL__" ? points.map((p) => p.id) : [sel];
+      try {
+        await api.post("/api/schedules", {
+          name: document.getElementById("mSchName").value.trim() || "自动调度任务",
+          point_ids: pointIds,
+          forecast_kind: kind,
+          horizon,
+          cadence_minutes: Number(document.getElementById("mSchCadence").value),
+          enabled: document.getElementById("mSchEnabled").value === "1",
+        });
+        closeModal();
+        toast("定时任务已保存", "ok");
+        await onSaved();
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+  }
+
+  /* ==================== 8 大主目录侧边栏 + 5 大模块大屏/操作台切换 ==================== */
+  function renderSidebar(route) {
+    const nav = document.getElementById("sidebarNav");
+    if (!nav) return;
+    nav.innerHTML =
+      `<div class="side-section-label">${esc(t("nav.section.system"))}</div>` +
+      R().MAIN_NAV.map((item) => {
+        const isModActive = route.id === item.id;
+        const badgeText = item.badgeI18n ? t(item.badgeI18n) : (item.badge || "");
+        if (!item.hasScreen) {
+          return `<a class="nav-link ${isModActive ? "active" : ""}" href="${item.path}" data-route="${item.path}" ${isModActive ? 'aria-current="page"' : ""}>
+            <span class="nav-ic">${ICONS[item.icon] || ""}</span>
+            <span class="nav-txt">${esc(t(item.i18n))}</span>
+            <span class="nav-badge">${esc(badgeText)}</span>
+          </a>`;
+        }
+        const scrCur = isModActive && route.mode === "screen";
+        const wrkCur = isModActive && route.mode === "work";
+        return `<details class="nav-branch" ${isModActive ? "open" : ""}>
+          <summary class="nav-link ${isModActive ? "active" : ""}">
+            <span class="nav-ic">${ICONS[item.icon] || ""}</span>
+            <span class="nav-txt">${esc(t(item.i18n))}</span>
+            <span class="nav-badge">${esc(badgeText)}</span>
+          </summary>
+          <div class="nav-children">
+            <a class="nav-link ${scrCur ? "active" : ""}" href="${item.path}" data-route="${item.path}" ${scrCur ? 'aria-current="page"' : ""}>
+              <span class="nav-txt">${esc(t("nav.sub.screen"))}</span>
+            </a>
+            <a class="nav-link ${wrkCur ? "active" : ""}" href="${item.workPath}" data-route="${item.workPath}" ${wrkCur ? 'aria-current="page"' : ""}>
+              <span class="nav-txt">${esc(t("nav.sub.work"))}</span>
+            </a>
+          </div>
+        </details>`;
+      }).join("");
+    nav.querySelectorAll("a[data-route]").forEach((a) => {
+      a.addEventListener("click", (e) => {
+        e.preventDefault();
+        stopScreenTour(false);
+        navigate(a.dataset.route);
+      });
+    });
+  }
+
+  function renderBreadcrumbAndContext(route) {
+    const bc = document.getElementById("breadcrumb");
+    const modeLabel = route.hasScreen ? (route.mode === "screen" ? t("nav.sub.screen") : t("nav.sub.work")) : "";
+    bc.innerHTML =
+      `<a href="/system" data-route="/system">${esc(t("nav.main.home"))}</a>` +
+      (route.id !== "system" ? `<span class="sep">/</span><strong>${esc(t(route.i18n))}</strong>` : "") +
+      (modeLabel ? `<span class="sep">/</span><span style="color:var(--accent)">${modeLabel}</span>` : "");
+    bc.querySelectorAll("a[data-route]").forEach((a) => a.addEventListener("click", (e) => { e.preventDefault(); navigate(a.dataset.route); }));
+
+    // 左侧：若有专属大屏，优先置顶「大屏主页面 | 业务操作台」瞬切 + 业务域选择题
+    const tabsEl = document.getElementById("contextTabs");
+    const modeSwitchHtml = route.hasScreen
+      ? `<div class="seg-group" style="margin-right:6px">
+          <a class="seg-btn ${route.mode === "screen" ? "active" : ""}" href="${route.path}" data-route="${route.path}" style="display:inline-flex;align-items:center;text-decoration:none">${esc(t("ctx.screen"))}</a>
+          <a class="seg-btn ${route.mode === "work" ? "active" : ""}" href="${route.workPath}" data-route="${route.workPath}" style="display:inline-flex;align-items:center;text-decoration:none">${esc(t("ctx.work"))}</a>
+        </div>`
+      : "";
+    const domains = [
+      { id: "all", label: t("ctx.allDomains") },
+      { id: "weather", label: t("sub.weather") },
+      { id: "renewable", label: t("sub.renewable") },
+      { id: "load", label: t("sub.load") },
+    ];
+    tabsEl.innerHTML =
+      modeSwitchHtml +
+      domains.map((d) => `<button type="button" class="ctx-tab ${state.activeDomain === d.id ? "active" : ""}" data-ctx-dom="${d.id}">${esc(d.label)}</button>`).join("");
+    tabsEl.querySelectorAll("a[data-route]").forEach((a) => a.addEventListener("click", (e) => { e.preventDefault(); navigate(a.dataset.route); }));
+    tabsEl.querySelectorAll("[data-ctx-dom]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.activeDomain = btn.dataset.ctxDom;
+        const pts = state.pointsForDomain(state.activeDomain);
+        if (pts.length && !pts.some((p) => p.id === state.selectedPoint)) state.selectedPoint = pts[0].id;
+        renderCurrentRoute();
+      });
+    });
+
+    // 右侧：预测周期选择题（周前 / 日前短期 / 日内超短期 / 日内小时前）+ 独立预测点下拉框
+    const ctrlEl = document.getElementById("contextControls");
+    const pts = state.pointsForDomain(state.activeDomain);
+    if (pts.length && !pts.some((p) => p.id === state.selectedPoint)) state.selectedPoint = pts[0].id;
+
+    const horizons = [
+      { id: "week_ahead", label: t("ctx.h.week_ahead") },
+      { id: "day_ahead", label: t("ctx.h.day_ahead") },
+      { id: "ultrashort", label: t("ctx.h.ultrashort") },
+      { id: "hour_ahead", label: t("ctx.h.hour_ahead") },
+    ];
+    ctrlEl.innerHTML = `
+      <div class="seg-group" id="ctxHorizonSeg">
+        ${horizons.map((h) => `<button type="button" class="seg-btn ${state.activeHorizon === h.id ? "active" : ""}" data-ctx-h="${h.id}">${h.label}</button>`).join("")}
+      </div>
+      <select id="ctxPointSelect" class="ctrl" aria-label="独立预测点">
+        ${pts.map((p) => `<option value="${esc(p.id)}" ${p.id === state.selectedPoint ? "selected" : ""}>${esc(p.id)} · ${esc(p.name)} [${esc(t(`scope.${p.scope_level || "grid"}`))}]</option>`).join("")}
+      </select>
+    `;
+    ctrlEl.querySelectorAll("[data-ctx-h]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.activeHorizon = btn.dataset.ctxH;
+        if (btn.dataset.ctxH === "ultrashort" || btn.dataset.ctxH === "hour_ahead") state.intradaySubHorizon = btn.dataset.ctxH;
+        renderCurrentRoute();
+      });
+    });
+    document.getElementById("ctxPointSelect")?.addEventListener("change", (e) => {
+      state.selectedPoint = e.target.value;
+      renderCurrentRoute();
+    });
+  }
+
+  async function reloadMeta() {
+    const [pRes, oRes] = await Promise.all([api.get("/api/points"), api.get("/api/objects")]);
+    state.points = pRes.points || [];
+    state.objects = oRes.objects || [];
+    if (state.points.length && !state.points.some((p) => p.id === state.selectedPoint)) {
+      state.selectedPoint = state.points[0].id;
+    }
+  }
+
+  let renderSeq = 0;
+
+  async function renderCurrentRoute() {
+    const seq = ++renderSeq;
+    const route = R().resolveRoute(location.pathname);
+    state.currentRoute = route;
+    document.body.dataset.route = route.path;
+    document.body.dataset.pageId = route.id;
+    renderSidebar(route);
+    renderBreadcrumbAndContext(route);
+
+    const ctx = {
+      route,
+      state,
+      api,
+      toast,
+      navigate,
+      refresh: renderCurrentRoute,
+      reloadMeta,
+      confirmDanger,
+      openPointModal,
+      openScheduleModal,
+      isStale: () => seq !== renderSeq,
+    };
+
+    try {
+      if (route.id === "system") {
+        await window.ForecastDashboardViews.renderSystemOverview(ctx);
+      } else if (route.hasScreen && route.mode === "screen") {
+        const scrFn = window.ForecastModuleScreens?.[route.id];
+        if (scrFn) await scrFn(ctx);
+      } else if (route.id === "monitor") {
+        await window.ForecastMonitorView.renderRealtimeMonitor(ctx);
+      } else {
+        const fn = window.ForecastPageViews[route.id];
+        if (fn) await fn(ctx);
+      }
+    } catch (err) {
+      if (seq === renderSeq) toast(err.message || "页面加载失败", "error");
+    }
+  }
+
+  function navigate(targetPath) {
+    const url = new URL(targetPath, location.origin);
+    history.pushState(null, "", url.pathname + url.search);
+    renderCurrentRoute();
+  }
+
+  async function checkHealth() {
+    const el = document.getElementById("connStatus");
+    if (!el) return;
+    try {
+      const res = await api.get("/api/health");
+      if (res.status !== "ok") throw new Error("unhealthy");
+      el.textContent = t("ui.connected");
+      el.classList.add("ok");
+      el.classList.remove("error");
+    } catch (_) {
+      el.textContent = t("ui.disconnected");
+      el.classList.remove("ok");
+      el.classList.add("error");
+    }
+  }
+
+  function startClock() {
+    const el = document.getElementById("liveClock");
+    if (!el) return;
+    const tick = () => { el.textContent = new Date().toLocaleTimeString("zh-CN", { hour12: false }); };
+    tick();
+    setInterval(tick, 1000);
+  }
+
+  let tourTimer = null;
+
+  function stopScreenTour(notify = false) {
+    if (!tourTimer) return;
+    clearInterval(tourTimer);
+    tourTimer = null;
+    const btn = document.getElementById("screenTourBtn");
+    if (btn) {
+      btn.classList.remove("active");
+      btn.innerHTML = '<svg class="ui-nav-icon" viewBox="0 0 24 24"><polygon points="5 3 19 12 5 21 5 3"/></svg>';
+    }
+    if (notify) toast("已暂停大屏巡检轮播", "info");
+  }
+
+  function toggleScreenTour() {
+    const btn = document.getElementById("screenTourBtn");
+    if (tourTimer) {
+      stopScreenTour(true);
+      return;
+    }
+    const paths = R().SCREEN_TOUR_PATHS || ["/system"];
+    let idx = Math.max(0, paths.indexOf(location.pathname));
+    if (btn) {
+      btn.classList.add("active");
+      btn.innerHTML = '<svg class="ui-nav-icon" viewBox="0 0 24 24"><rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/></svg>';
+    }
+    toast("已开启 6 大屏自动巡检轮播（每 18 秒切换）", "ok");
+    tourTimer = setInterval(() => {
+      if (document.hidden) return;
+      idx = (idx + 1) % paths.length;
+      navigate(paths[idx]);
+    }, 18000);
+  }
+
+  function updatePolarBadge() {
+    const el = document.getElementById("polarBadge");
+    if (!el) return;
+    const now = new Date();
+    const start = new Date(now.getFullYear(), 0, 0);
+    const doy = Math.floor((now - start) / 86400000);
+    // 南纬 74.93° 太阳赤纬粗算：南半球夏季 11月~次年2月极昼，5月~8月极夜
+    const decl = -23.44 * Math.cos((2 * Math.PI * (doy + 10)) / 365);
+    const phase = decl <= -15.1 ? "☀ 极昼期" : decl >= 15.1 ? "☾ 极夜期" : "◐ 昼夜交替";
+    el.textContent = `74°56'S · ${phase}`;
+  }
+
+  function openCommandPalette() {
+    const navItems = R().MAIN_NAV || [];
+    const pts = state.points || [];
+    openModal({
+      title: "快捷速达 · 极地指挥控制台 (Ctrl+K)",
+      bodyHtml: `
+        <div style="font-size:11px;color:var(--text-secondary);font-weight:600">主目录与专属大屏（快捷键 1–8）</div>
+        <div class="cmd-grid">
+          ${navItems.map((it, idx) => `<button type="button" class="cmd-item" data-cmd-go="${esc(it.path)}"><span>${esc(t(it.i18n))}</span><span class="cmd-kbd">${idx + 1}</span></button>`).join("")}
+        </div>
+        <div style="font-size:11px;color:var(--text-secondary);font-weight:600;margin-top:4px">快捷切换独立预测点（快捷键 [ / ]）</div>
+        <div class="cmd-grid">
+          ${pts.slice(0, 8).map((p) => `<button type="button" class="cmd-item" data-cmd-pt="${esc(p.id)}"><span>${esc(p.id)} · ${esc(p.name.slice(0, 9))}</span><span class="cmd-kbd">${esc(t(`scope.${p.scope_level || "grid"}`))}</span></button>`).join("")}
+        </div>
+        <div style="font-size:11px;color:var(--text-secondary);font-weight:600;margin-top:4px">快捷调度动作</div>
+        <div class="cmd-grid">
+          <button type="button" class="cmd-item" data-cmd-act="tour"><span>开启 / 暂停 6 大屏巡检</span><span class="cmd-kbd">T</span></button>
+          <button type="button" class="cmd-item" data-cmd-act="refresh"><span>强制刷新全部视图数据</span><span class="cmd-kbd">R</span></button>
+        </div>
+      `,
+      footHtml: `<button type="button" class="btn" id="cmdCloseBtn">关闭 (Esc)</button>`,
+    });
+    document.getElementById("cmdCloseBtn")?.addEventListener("click", closeModal);
+    document.querySelectorAll("[data-cmd-go]").forEach((b) => b.addEventListener("click", () => { closeModal(); stopScreenTour(false); navigate(b.dataset.cmdGo); }));
+    document.querySelectorAll("[data-cmd-pt]").forEach((b) => b.addEventListener("click", () => { state.selectedPoint = b.dataset.cmdPt; closeModal(); renderCurrentRoute(); }));
+    document.querySelectorAll("[data-cmd-act]").forEach((b) => b.addEventListener("click", () => {
+      closeModal();
+      if (b.dataset.cmdAct === "tour") toggleScreenTour();
+      else if (b.dataset.cmdAct === "refresh") { reloadMeta().then(() => renderCurrentRoute()); toast("数据已刷新", "ok"); }
+    }));
+  }
+
+  function bindGlobalShortcuts() {
+    window.addEventListener("keydown", (e) => {
+      const tag = (e.target?.tagName || "").toLowerCase();
+      const inInput = tag === "input" || tag === "textarea" || tag === "select" || e.target?.isContentEditable;
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        openCommandPalette();
+        return;
+      }
+      if (e.key === "Escape" && !document.getElementById("modalBackdrop")?.hidden) {
+        closeModal();
+        return;
+      }
+      if (inInput || e.ctrlKey || e.metaKey || e.altKey) return;
+      if (e.key >= "1" && e.key <= "8") {
+        const nav = R().MAIN_NAV?.[Number(e.key) - 1];
+        if (nav) { stopScreenTour(false); navigate(nav.path); }
+      } else if (e.key === "[" || e.key === "]") {
+        const pts = state.pointsForDomain(state.activeDomain);
+        if (pts.length > 1) {
+          const cur = Math.max(0, pts.findIndex((p) => p.id === state.selectedPoint));
+          const nxt = (cur + (e.key === "]" ? 1 : -1) + pts.length) % pts.length;
+          state.selectedPoint = pts[nxt].id;
+          renderCurrentRoute();
+        }
+      } else if (e.key.toLowerCase() === "t") {
+        toggleScreenTour();
+      } else if (e.key.toLowerCase() === "r") {
+        reloadMeta().then(() => renderCurrentRoute());
+        toast("数据已刷新", "ok");
+      }
+    });
+  }
+
+  async function boot() {
+    document.getElementById("modalCloseBtn")?.addEventListener("click", closeModal);
+    document.getElementById("modalBackdrop")?.addEventListener("click", (e) => { if (e.target.id === "modalBackdrop") closeModal(); });
+    document.getElementById("cmdPaletteBtn")?.addEventListener("click", openCommandPalette);
+    document.getElementById("screenTourBtn")?.addEventListener("click", toggleScreenTour);
+    updatePolarBadge();
+    bindGlobalShortcuts();
+    document.getElementById("globalRefreshBtn")?.addEventListener("click", async () => {
+      await reloadMeta();
+      await renderCurrentRoute();
+      toast("数据已刷新", "ok");
+    });
+    document.querySelector(".workbench-brand")?.addEventListener("click", (e) => { e.preventDefault(); navigate("/system"); });
+    window.addEventListener("popstate", () => renderCurrentRoute());
+    window.addEventListener("forecast:themechange", () => { if (state.currentRoute) renderCurrentRoute(); });
+    window.addEventListener("forecast:langchange", () => { if (state.currentRoute) { renderCurrentRoute(); checkHealth(); } });
+
+    startClock();
+    await checkHealth();
+    setInterval(() => { if (!document.hidden) checkHealth(); }, 15000);
+    await reloadMeta();
+    await renderCurrentRoute();
+  }
+
+  window.ForecastApp = { state, navigate, reloadMeta, renderCurrentRoute };
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", boot);
+  } else {
+    boot();
+  }
+})();
