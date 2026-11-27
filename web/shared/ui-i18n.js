@@ -70,6 +70,7 @@
       "nav.group.admin": "系统运维",
       "nav.system.overview": "总览大屏",
       "nav.realtime.monitor": "实时监视",
+      "nav.main.cockpit": "全息首页",
       "nav.main.home": "总览大屏",
       "nav.main.datasources": "数据源定义",
       "nav.main.points": "预测点定义",
@@ -82,6 +83,7 @@
       "nav.main.logs": "运行日志",
       "nav.sub.screen": "大屏主页面",
       "nav.sub.work": "业务操作台",
+      "nav.badge.cockpit": "实景",
       "nav.badge.home": "总屏",
       "nav.badge.datasources": "3中心",
       "nav.badge.points": "点位",
@@ -236,6 +238,7 @@
       "nav.group.admin": "Operations",
       "nav.system.overview": "Overview",
       "nav.realtime.monitor": "Live Monitor",
+      "nav.main.cockpit": "Holo Home",
       "nav.main.home": "Overview",
       "nav.main.datasources": "Data Sources",
       "nav.main.points": "Forecast Points",
@@ -248,6 +251,7 @@
       "nav.main.logs": "Run Logs",
       "nav.sub.screen": "Overview Screen",
       "nav.sub.work": "Console",
+      "nav.badge.cockpit": "HOME",
       "nav.badge.home": "HUB",
       "nav.badge.datasources": "SRC",
       "nav.badge.points": "PTS",
@@ -402,6 +406,7 @@
       "nav.group.admin": "Эксплуатация",
       "nav.system.overview": "Главный экран",
       "nav.realtime.monitor": "Онлайн-монитор",
+      "nav.main.cockpit": "Главная",
       "nav.main.home": "Главный экран",
       "nav.main.datasources": "Источники данных",
       "nav.main.points": "Точки прогноза",
@@ -414,6 +419,7 @@
       "nav.main.logs": "Журнал работы",
       "nav.sub.screen": "Сводный экран",
       "nav.sub.work": "Пульт",
+      "nav.badge.cockpit": "ДОМ",
       "nav.badge.home": "ЭКР",
       "nav.badge.datasources": "ИСТ",
       "nav.badge.points": "ТЧК",
@@ -535,8 +541,25 @@
     },
   };
 
+  const THEME_SWATCHES = {
+    "sci-fi-cyan": ["#040812", "#00E5FF"],
+    "ocean-slate": ["#071422", "#38BDF8"],
+    "precision-dark": ["#0B0F19", "#38BDF8"],
+    "nord-dark": ["#242933", "#88C0D0"],
+    "industrial-amber": ["#121110", "#F59E0B"],
+    "glassmorphism": ["#0F172A", "#60A5FA"],
+    "sci-fi-purple": ["#090614", "#C084FC"],
+    "sci-fi-matrix": ["#040D08", "#00E676"],
+    "arctic-frost": ["#F0F6FB", "#0284C7"],
+    "minimalist-light": ["#F4F6F8", "#2563EB"],
+    "slate-daylight": ["#EDF1F5", "#1D4ED8"],
+    "warm-paper": ["#F6F2E9", "#15803D"],
+    "bento-grid": ["#F5F5F7", "#0071E3"],
+    "editorial": ["#FAF9F6", "#9F1239"],
+  };
+
   let currentLang = "zh-CN";
-  let currentTheme = "ocean-slate";
+  let currentTheme = "sci-fi-cyan";
 
   try {
     const savedLang = localStorage.getItem(LANG_KEY);
@@ -556,8 +579,30 @@
     return text;
   }
 
+  function renderThemeSwatchGrid() {
+    const grid = document.getElementById("uiThemeSwatchGrid");
+    if (!grid) return;
+    const darkIds = THEMES.filter((id) => DARK_THEMES.has(id));
+    const lightIds = THEMES.filter((id) => !DARK_THEMES.has(id));
+    const chip = (id) => {
+      const [bg, acc] = THEME_SWATCHES[id] || ["#0B0F19", "#38BDF8"];
+      return `<button type="button" class="ui-theme-chip ${currentTheme === id ? "active" : ""}" data-pick-theme="${id}">
+        <span class="swatch-pair"><i style="background:${bg}"></i><i style="background:${acc}"></i></span>
+        <span>${t(`ui.theme.${id}`)}</span>
+      </button>`;
+    };
+    const darkLbl = currentLang === "en-US" ? "Dark / Sci-Fi (8)" : currentLang === "ru-RU" ? "Тёмные (8)" : "暗色 / 科幻 (8)";
+    const lightLbl = currentLang === "en-US" ? "Light / Engineering (6)" : currentLang === "ru-RU" ? "Светлые (6)" : "浅色 / 工程 (6)";
+    grid.innerHTML =
+      `<div class="ui-swatch-sec">${darkLbl}</div><div class="ui-swatch-cols">${darkIds.map(chip).join("")}</div>` +
+      `<div class="ui-swatch-sec">${lightLbl}</div><div class="ui-swatch-cols">${lightIds.map(chip).join("")}</div>`;
+    grid.querySelectorAll("[data-pick-theme]").forEach((btn) => {
+      btn.addEventListener("click", () => applyTheme(btn.dataset.pickTheme));
+    });
+  }
+
   function applyTheme(theme) {
-    if (!THEMES.includes(theme)) theme = "ocean-slate";
+    if (!THEMES.includes(theme)) theme = "sci-fi-cyan";
     currentTheme = theme;
     const root = document.documentElement;
     root.setAttribute("data-theme", theme);
@@ -565,6 +610,7 @@
     try { localStorage.setItem(THEME_KEY, theme); } catch (_) {}
     const sel = document.getElementById("uiThemeSelect");
     if (sel && sel.value !== theme) sel.value = theme;
+    renderThemeSwatchGrid();
     window.dispatchEvent(new CustomEvent("forecast:themechange", { detail: { theme } }));
   }
 
@@ -592,6 +638,7 @@
     if (prefsBtn) {
       prefsBtn.textContent = lang === "zh-CN" ? "中" : lang === "en-US" ? "EN" : "RU";
     }
+    renderThemeSwatchGrid();
     window.dispatchEvent(new CustomEvent("forecast:langchange", { detail: { lang } }));
   }
 

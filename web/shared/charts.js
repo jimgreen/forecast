@@ -124,8 +124,9 @@
       if (!finite.length) return;
       const low = normalized ? Math.min(...finite) : minY;
       const high = normalized ? Math.max(...finite) : maxY;
+      const isFlatNorm = normalized && Math.abs(high - low) < 1e-9;
       const span = high - low || 1;
-      const yOf = (v) => pad.t + plotH * (1 - (v - low) / span);
+      const yOf = (v) => (isFlatNorm ? pad.t + plotH * 0.5 : pad.t + plotH * (1 - (v - low) / span));
       seriesY.push({ spec, color, vals, yOf });
 
       let d = "";
@@ -531,6 +532,414 @@
   }
 
   /**
+   * 渲染支持连续拖拽修改的交互式 SVG 曲线编辑器（连续画笔插值 + 精确/平滑双笔刷 + 原始虚线基线 + 物理限幅）
+   */
+  function renderEditableSeriesChart(svg, rows, options = {}) {
+    if (!svg) return null;
+    const p = palette();
+    const width = options.width || 760;
+    const height = options.height || 215;
+    const pad = { l: 54, r: 16, t: 24, b: 28 };
+    const valueKey = options.valueKey;
+    const digits = options.digits ?? 2;
+    const unit = options.unit || "";
+    const color = options.color || p.c1;
+    const minLimit = options.minVal ?? 0;
+    const maxLimit = options.maxVal ?? 1000;
+    const baseline = Array.isArray(options.baselineValues)
+      ? options.baselineValues.map((v) => (v == null ? null : Number(v)))
+      : rows.map((r) => (r[valueKey] == null ? null : Number(r[valueKey])));
+    const readoutEl = options.readoutEl || svg.parentElement?.querySelector(".chart-readout");
+    let brushMode = options.brushMode || "precise";
+
+    svg.replaceChildren();
+    svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
+    svg.style.touchAction = "none";
+    svg.style.userSelect = "none";
+    svg.style.cursor = "crosshair";
+
+    if (!rows || !rows.length || !valueKey) {
+      el(svg, "text", { x: width / 2, y: height / 2, fill: p.axis, "font-size": 12, "text-anchor": "middle" }, "—");
+      if (readoutEl) readoutEl.textContent = "—";
+      return null;
+    }
+
+    const n = rows.length;
+    const plotW = width - pad.l - pad.r;
+    const plotH = height - pad.t - pad.b;
+    const xAt = (i) => pad.l + (n > 1 ? (plotW * i) / (n - 1) : plotW / 2);
+
+    // 计算稳定 Y 轴范围（固定在一次编辑会话内避免拖拽时坐标轴抖动）
+    const initVals = [
+      ...rows.map((r) => Number(r[valueKey])),
+      ...baseline.map((v) => Number(v)),
+    ].filter(Number.isFinite);
+    let dataMin = initVals.length ? Math.min(...initVals) : minLimit;
+    let dataMax = initVals.length ? Math.max(...initVals) : minLimit + 10;
+    if (options.fixedMinY != null) dataMin = options.fixedMinY;
+    else if (minLimit >= 0 && dataMin > 0) dataMin = 0;
+    if (options.fixedMaxY != null) dataMax = options.fixedMaxY;
+    else {
+      const span0 = Math.max(1, dataMax - dataMin);
+      dataMax = Math.min(maxLimit, dataMax + span0 * 0.28);
+      if (minLimit < 0) dataMin = Math.max(minLimit, dataMin - span0 * 0.18);
+    }
+    if (dataMax <= dataMin) dataMax = dataMin + 10;
+
+    const ySpan = dataMax - dataMin;
+    const yOf = (v) => pad.t + plotH * (1 - (v - dataMin) / ySpan);
+    const valFromY = (y) => {
+      const ratio = 1 - (y - pad.t) / plotH;
+      const raw = dataMin + ratio * ySpan;
+      const clamped = Math.max(minLimit, Math.min(maxLimit, raw));
+      const factor = Math.pow(10, digits);
+      return Math.round(clamped * factor) / factor;
+    };
+
+    // 网格与坐标轴
+    const yTickDigits = ySpan < 3 ? 2 : ySpan < 30 ? 1 : 0;
+    el(svg, "text", { x: pad.l, y: 14, fill: p.axis, "font-size": 10.5 }, unit ? `${options.label || ""} (${unit})` : (options.label || ""));
+    for (let i = 0; i <= 4; i++) {
+      const y = pad.t + (plotH * i) / 4;
+      const v = dataMax - (ySpan * i) / 4;
+      el(svg, "line", { x1: pad.l, x2: width - pad.r, y1: y, y2: y, stroke: p.grid, "stroke-dasharray": "3 4" });
+      el(svg, "text", { x: pad.l - 7, y: y + 4, fill: p.axis, "font-size": 10.5, "text-anchor": "end", "font-family": "var(--font-mono)" }, fmtNum(v, yTickDigits));
+    }
+
+    const tickIdx = [...new Set([0, Math.floor((n - 1) / 3), Math.floor(((n - 1) * 2) / 3), n - 1])];
+    tickIdx.forEach((idx) => {
+      const anchor = idx === 0 ? "start" : idx === n - 1 ? "end" : "middle";
+      el(svg, "text", { x: xAt(idx), y: height - 8, fill: p.axis, "font-size": 10.5, "text-anchor": anchor, "font-family": "var(--font-mono)" }, fmtShortTime(rows[idx].timestamp || rows[idx].timestamp_utc));
+    });
+
+    // 原始基线（柔和虚线，便于随时对比改动幅度）
+    let baseD = "";
+    baseline.forEach((v, i) => {
+      if (v == null || !Number.isFinite(v)) return;
+      baseD += `${baseD ? "L" : "M"} ${xAt(i).toFixed(2)} ${yOf(v).toFixed(2)} `;
+    });
+    if (baseD) {
+      el(svg, "path", { d: baseD, fill: "none", stroke: p.axis, "stroke-width": 1.3, "stroke-dasharray": "4 4", opacity: 0.65 });
+    }
+
+    // 渐变面积 + 可编辑主曲线
+    const gradId = `edit-area-${Math.random().toString(36).slice(2, 8)}`;
+    const defs = el(svg, "defs");
+    const grad = el(defs, "linearGradient", { id: gradId, x1: "0", y1: "0", x2: "0", y2: "1" });
+    el(grad, "stop", { offset: "0%", "stop-color": color, "stop-opacity": "0.22" });
+    el(grad, "stop", { offset: "100%", "stop-color": color, "stop-opacity": "0.01" });
+
+    const areaPath = el(svg, "path", { d: "", fill: `url(#${gradId})`, stroke: "none", "pointer-events": "none" });
+    const mainPath = el(svg, "path", { d: "", fill: "none", stroke: color, "stroke-width": 2.3, "stroke-linejoin": "round", "stroke-linecap": "round", "pointer-events": "none" });
+
+    // 控制节点层
+    const dotGroup = el(svg, "g", { "pointer-events": "none" });
+    const pointDots = [];
+    const showAllDots = n <= 96;
+    const dotStep = showAllDots ? 1 : Math.ceil(n / 64);
+    for (let i = 0; i < n; i++) {
+      const c = el(dotGroup, "circle", {
+        cx: xAt(i).toFixed(2),
+        cy: pad.t,
+        r: i % dotStep === 0 ? 2.6 : 0,
+        fill: color,
+        stroke: p.labelBg,
+        "stroke-width": 1.1,
+      });
+      pointDots.push(c);
+    }
+
+    // 悬停/拖拽十字准星与发光手环
+    const crossV = el(svg, "line", { x1: pad.l, x2: pad.l, y1: pad.t, y2: height - pad.b, stroke: p.crosshair, "stroke-dasharray": "3 3", "stroke-width": 1.1, opacity: 0, "pointer-events": "none" });
+    const activeHalo = el(svg, "circle", { cx: pad.l, cy: pad.t, r: 9, fill: color, opacity: 0, "pointer-events": "none" });
+    const activeDot = el(svg, "circle", { cx: pad.l, cy: pad.t, r: 4.4, fill: p.warn, stroke: p.labelBg, "stroke-width": 1.8, opacity: 0, "pointer-events": "none" });
+
+    const tipGroup = el(svg, "g", { opacity: 0, "pointer-events": "none" });
+    const tipRect = el(tipGroup, "rect", { x: 0, y: 0, width: 186, height: 40, rx: 6, fill: p.labelBg, stroke: p.labelBorder, "stroke-width": 1, "fill-opacity": 0.95 });
+    const tipLine1 = el(tipGroup, "text", { x: 8, y: 15, fill: p.axis, "font-size": 10, "font-family": "var(--font-mono)" }, "");
+    const tipLine2 = el(tipGroup, "text", { x: 8, y: 31, fill: p.text, "font-size": 11, "font-weight": 700, "font-family": "var(--font-mono)" }, "");
+
+    function redrawGeometry() {
+      let d = "";
+      let firstX = null;
+      let lastX = null;
+      for (let i = 0; i < n; i++) {
+        const v = Number(rows[i][valueKey]);
+        if (!Number.isFinite(v)) continue;
+        const x = xAt(i);
+        const y = yOf(v);
+        if (firstX === null) firstX = x;
+        lastX = x;
+        d += `${d ? "L" : "M"} ${x.toFixed(2)} ${y.toFixed(2)} `;
+        const changed = baseline[i] != null && Math.abs(v - baseline[i]) > Math.pow(10, -(digits + 1));
+        pointDots[i].setAttribute("cy", y.toFixed(2));
+        if (changed) {
+          pointDots[i].setAttribute("r", "3.4");
+          pointDots[i].setAttribute("fill", p.warn);
+        } else {
+          pointDots[i].setAttribute("r", i % dotStep === 0 ? "2.4" : "0");
+          pointDots[i].setAttribute("fill", color);
+        }
+      }
+      mainPath.setAttribute("d", d);
+      if (d && firstX !== null && lastX !== null) {
+        areaPath.setAttribute("d", `${d} L ${lastX.toFixed(2)} ${(height - pad.b).toFixed(2)} L ${firstX.toFixed(2)} ${(height - pad.b).toFixed(2)} Z`);
+      } else {
+        areaPath.setAttribute("d", "");
+      }
+    }
+
+    function updateCursor(idx, showTip) {
+      const clampedIdx = Math.max(0, Math.min(n - 1, idx));
+      const v = Number(rows[clampedIdx][valueKey]);
+      if (!Number.isFinite(v)) return;
+      const cx = xAt(clampedIdx);
+      const cy = yOf(v);
+      crossV.setAttribute("x1", cx);
+      crossV.setAttribute("x2", cx);
+      crossV.setAttribute("opacity", showTip ? "1" : "0");
+      activeHalo.setAttribute("cx", cx);
+      activeHalo.setAttribute("cy", cy);
+      activeHalo.setAttribute("opacity", showTip ? "0.22" : "0");
+      activeDot.setAttribute("cx", cx);
+      activeDot.setAttribute("cy", cy);
+      activeDot.setAttribute("opacity", showTip ? "1" : "0");
+
+      const tsStr = fmtShortTime(rows[clampedIdx].timestamp || rows[clampedIdx].timestamp_utc);
+      const baseV = baseline[clampedIdx];
+      const delta = baseV != null && Number.isFinite(baseV) ? v - baseV : 0;
+      const deltaStr = Math.abs(delta) > Math.pow(10, -(digits + 1)) ? ` (${delta >= 0 ? "+" : ""}${fmtNum(delta, digits)})` : "";
+      const summary = `${tsStr} · ${fmtNum(v, digits)} ${unit}${deltaStr}`;
+      if (readoutEl) readoutEl.textContent = summary;
+
+      if (showTip) {
+        tipLine1.textContent = `${tsStr}  [T${clampedIdx + 1}/${n}]`;
+        tipLine2.textContent = `${fmtNum(v, digits)} ${unit}${deltaStr}`;
+        const boxW = Math.min(248, Math.max(150, Math.max(tipLine1.textContent.length, tipLine2.textContent.length) * 6.8 + 18));
+        tipRect.setAttribute("width", boxW.toFixed(0));
+        const tx = cx + boxW + 14 > width - pad.r ? Math.max(pad.l + 4, cx - boxW - 12) : cx + 12;
+        const ty = Math.max(pad.t + 2, Math.min(height - pad.b - 44, cy - 20));
+        tipGroup.setAttribute("transform", `translate(${tx.toFixed(1)}, ${ty.toFixed(1)})`);
+        tipGroup.setAttribute("opacity", "1");
+      } else {
+        tipGroup.setAttribute("opacity", "0");
+      }
+    }
+
+    function clientToSvg(e) {
+      const pt = svg.createSVGPoint();
+      pt.x = e.clientX;
+      pt.y = e.clientY;
+      const ctm = svg.getScreenCTM();
+      if (!ctm) return { x: pad.l, y: pad.t };
+      return pt.matrixTransform(ctm.inverse());
+    }
+
+    function indexFromX(x) {
+      if (n <= 1) return 0;
+      const frac = Math.max(0, Math.min(1, (x - pad.l) / plotW));
+      return Math.round(frac * (n - 1));
+    }
+
+    function applyPointEdit(idx, targetVal, touchedSet) {
+      const factor = Math.pow(10, digits);
+      const roundClamp = (val) => Math.round(Math.max(minLimit, Math.min(maxLimit, val)) * factor) / factor;
+      if (brushMode === "smooth") {
+        const radius = 3;
+        const sigma = 1.65;
+        for (let d = -radius; d <= radius; d++) {
+          const j = idx + d;
+          if (j < 0 || j >= n) continue;
+          const w = Math.exp(-(d * d) / (2 * sigma * sigma));
+          const oldV = Number(rows[j][valueKey]);
+          const nextV = Number.isFinite(oldV) ? oldV * (1 - w) + targetVal * w : targetVal;
+          rows[j][valueKey] = roundClamp(nextV);
+          touchedSet.add(j);
+        }
+      } else {
+        rows[idx][valueKey] = roundClamp(targetVal);
+        touchedSet.add(idx);
+      }
+    }
+
+    let dragging = false;
+    let lastIdx = null;
+    let lastVal = null;
+    let dirtyDuringDrag = false;
+
+    const handleDragAt = (e) => {
+      const pos = clientToSvg(e);
+      const idx = indexFromX(pos.x);
+      const val = valFromY(pos.y);
+      const touched = new Set();
+
+      if (lastIdx !== null && lastVal !== null && idx !== lastIdx) {
+        // 连续画笔线性插值：覆盖鼠标快速滑过的所有中间采样点
+        const step = idx > lastIdx ? 1 : -1;
+        const dist = Math.abs(idx - lastIdx);
+        for (let k = 1; k <= dist; k++) {
+          const curIdx = lastIdx + step * k;
+          const interpVal = lastVal + ((val - lastVal) * k) / dist;
+          applyPointEdit(curIdx, interpVal, touched);
+        }
+      } else {
+        applyPointEdit(idx, val, touched);
+      }
+
+      lastIdx = idx;
+      lastVal = val;
+      dirtyDuringDrag = true;
+      redrawGeometry();
+      updateCursor(idx, true);
+      if (typeof options.onChange === "function") options.onChange([...touched], rows);
+    };
+
+    svg.onpointerdown = (e) => {
+      if (e.button !== 0) return;
+      e.preventDefault();
+      dragging = true;
+      lastIdx = null;
+      lastVal = null;
+      dirtyDuringDrag = false;
+      try { svg.setPointerCapture(e.pointerId); } catch (_) {}
+      handleDragAt(e);
+    };
+
+    svg.onpointermove = (e) => {
+      if (dragging) {
+        handleDragAt(e);
+        return;
+      }
+      const pos = clientToSvg(e);
+      updateCursor(indexFromX(pos.x), true);
+    };
+
+    const endDrag = (e) => {
+      if (!dragging) return;
+      dragging = false;
+      lastIdx = null;
+      lastVal = null;
+      try { svg.releasePointerCapture(e.pointerId); } catch (_) {}
+      if (dirtyDuringDrag && typeof options.onCommit === "function") options.onCommit(rows);
+    };
+    svg.onpointerup = endDrag;
+    svg.onpointercancel = endDrag;
+    svg.onpointerleave = () => {
+      if (!dragging) {
+        crossV.setAttribute("opacity", "0");
+        activeHalo.setAttribute("opacity", "0");
+        activeDot.setAttribute("opacity", "0");
+        tipGroup.setAttribute("opacity", "0");
+      }
+    };
+
+    redrawGeometry();
+    updateCursor(0, false);
+
+    return {
+      refresh: redrawGeometry,
+      setBrushMode(mode) { brushMode = mode === "smooth" ? "smooth" : "precise"; },
+    };
+  }
+
+  /**
+   * 渲染南极气象 ↔ 功率物理耦合特征散点图（独立 X/Y 物理轴 + 线性回归拟合线 + 相关系数 r）
+   */
+  function renderCouplingScatter(svg, rows, options = {}) {
+    if (!svg) return;
+    const p = palette();
+    const width = options.width || 460;
+    const height = options.height || 205;
+    const pad = { l: 48, r: 16, t: 24, b: 30 };
+    const xKey = options.xKey;
+    const yKey = options.yKey;
+    const xUnit = options.xUnit || "";
+    const yUnit = options.yUnit || "";
+    const color = options.color || p.c1;
+
+    svg.replaceChildren();
+    svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
+
+    const pts = (rows || [])
+      .map((r) => ({ x: Number(r[xKey]), y: Number(r[yKey]), ts: r.timestamp || r.timestamp_utc }))
+      .filter((pt) => Number.isFinite(pt.x) && Number.isFinite(pt.y));
+
+    if (pts.length < 2) {
+      el(svg, "text", { x: width / 2, y: height / 2, fill: p.axis, "font-size": 12, "text-anchor": "middle" }, "—");
+      return;
+    }
+
+    let minX = Math.min(...pts.map((pt) => pt.x));
+    let maxX = Math.max(...pts.map((pt) => pt.x));
+    let minY = Math.min(...pts.map((pt) => pt.y));
+    let maxY = Math.max(...pts.map((pt) => pt.y));
+    if (minX > 0 && options.xZeroBase !== false) minX = 0;
+    if (minY > 0) minY = 0;
+    if (Math.abs(maxX - minX) < 1e-6) { minX -= 1; maxX += 1; } else { maxX += (maxX - minX) * 0.08; }
+    if (Math.abs(maxY - minY) < 1e-6) { minY -= 1; maxY += 1; } else { maxY += (maxY - minY) * 0.1; }
+
+    const plotW = width - pad.l - pad.r;
+    const plotH = height - pad.t - pad.b;
+    const xOf = (v) => pad.l + (plotW * (v - minX)) / (maxX - minX);
+    const yOf = (v) => pad.t + plotH * (1 - (v - minY) / (maxY - minY));
+
+    // 网格与刻度
+    const ySpanS = maxY - minY;
+    const xSpanS = maxX - minX;
+    const yDigS = ySpanS < 3 ? 2 : ySpanS < 40 ? 1 : 0;
+    const xDigS = xSpanS < 3 ? 2 : xSpanS < 40 ? 1 : 0;
+    for (let i = 0; i <= 3; i++) {
+      const y = pad.t + (plotH * i) / 3;
+      const v = maxY - ((maxY - minY) * i) / 3;
+      el(svg, "line", { x1: pad.l, x2: width - pad.r, y1: y, y2: y, stroke: p.grid, "stroke-dasharray": "3 4" });
+      el(svg, "text", { x: pad.l - 6, y: y + 3.5, fill: p.axis, "font-size": 10, "text-anchor": "end", "font-family": "var(--font-mono)" }, fmtNum(v, yDigS));
+    }
+    for (let i = 0; i <= 3; i++) {
+      const x = pad.l + (plotW * i) / 3;
+      const v = minX + ((maxX - minX) * i) / 3;
+      el(svg, "line", { x1: x, x2: x, y1: pad.t, y2: height - pad.b, stroke: p.grid, "stroke-dasharray": "3 4", opacity: 0.65 });
+      el(svg, "text", { x, y: height - 8, fill: p.axis, "font-size": 10, "text-anchor": i === 0 ? "start" : i === 3 ? "end" : "middle", "font-family": "var(--font-mono)" }, fmtNum(v, xDigS));
+    }
+
+    // 计算皮尔逊相关系数 r 与线性回归拟合线
+    const meanX = pts.reduce((a, b) => a + b.x, 0) / pts.length;
+    const meanY = pts.reduce((a, b) => a + b.y, 0) / pts.length;
+    let sxx = 0, syy = 0, sxy = 0;
+    pts.forEach((pt) => {
+      const dx = pt.x - meanX;
+      const dy = pt.y - meanY;
+      sxx += dx * dx;
+      syy += dy * dy;
+      sxy += dx * dy;
+    });
+    const rVal = sxx > 1e-9 && syy > 1e-9 ? sxy / Math.sqrt(sxx * syy) : 0;
+    const slope = sxx > 1e-9 ? sxy / sxx : 0;
+    const intercept = meanY - slope * meanX;
+
+    // 绘制散点
+    pts.forEach((pt) => {
+      el(svg, "circle", { cx: xOf(pt.x).toFixed(1), cy: yOf(pt.y).toFixed(1), r: 3.1, fill: color, "fill-opacity": 0.68, stroke: p.labelBg, "stroke-width": 0.6 });
+    });
+
+    // 绘制拟合趋势线
+    const fx1 = minX;
+    const fx2 = maxX;
+    const fy1 = Math.max(minY, Math.min(maxY, slope * fx1 + intercept));
+    const fy2 = Math.max(minY, Math.min(maxY, slope * fx2 + intercept));
+    el(svg, "line", {
+      x1: xOf(fx1).toFixed(1), y1: yOf(fy1).toFixed(1),
+      x2: xOf(fx2).toFixed(1), y2: yOf(fy2).toFixed(1),
+      stroke: p.warn, "stroke-width": 2, "stroke-dasharray": "5 3",
+    });
+
+    // 轴标签与相关系数胶囊
+    el(svg, "text", { x: pad.l, y: 14, fill: p.axis, "font-size": 10.5 }, `${options.yLabel || yKey} (${yUnit}) vs ${options.xLabel || xKey} (${xUnit})`);
+    const badgeTxt = `r = ${rVal >= 0 ? "+" : ""}${rVal.toFixed(2)}`;
+    el(svg, "rect", { x: width - pad.r - 78, y: 4, width: 78, height: 17, rx: 4, fill: p.labelBg, stroke: p.labelBorder, "stroke-width": 0.9 });
+    el(svg, "text", { x: width - pad.r - 39, y: 15.5, fill: Math.abs(rVal) >= 0.5 ? p.ok : p.warn, "font-size": 10.5, "font-weight": 700, "text-anchor": "middle", "font-family": "var(--font-mono)" }, badgeTxt);
+  }
+
+  /**
    * 渲染迷你卡片内嵌走势曲线（Sparkline）
    */
   function sparklineSvg(values, colorVar = "var(--chart-c1)") {
@@ -546,7 +955,9 @@
   window.ForecastCharts = {
     palette,
     renderLineChart,
+    renderEditableSeriesChart,
     renderScatterChart,
+    renderCouplingScatter,
     renderResidualBarChart,
     renderCompareBars,
     renderGauge,

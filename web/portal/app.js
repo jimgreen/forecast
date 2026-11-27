@@ -8,6 +8,7 @@
   const esc = (v) => String(v ?? "").replace(/[&<>'"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", "'": "&#39;", '"': "&quot;" }[c]));
 
   const ICONS = {
+    home: '<svg class="ui-nav-icon" viewBox="0 0 24 24"><path d="M3 10.5 12 3l9 7.5V20a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"/></svg>',
     system: '<svg class="ui-nav-icon" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>',
     datasources: '<svg class="ui-nav-icon" viewBox="0 0 24 24"><ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v6c0 1.66 3.58 3 8 3s8-1.34 8-3V5"/><path d="M4 11v6c0 1.66 3.58 3 8 3s8-1.34 8-3v-6"/></svg>',
     points: '<svg class="ui-nav-icon" viewBox="0 0 24 24"><circle cx="12" cy="10" r="3"/><path d="M12 21s7-5.4 7-11a7 7 0 1 0-14 0c0 5.6 7 11 7 11z"/></svg>',
@@ -361,8 +362,8 @@
     const subTag = route.subLabel && route.subCenter !== "overview" ? route.subLabel : "";
     const modeLabel = route.hasScreen ? (route.mode === "screen" ? t("nav.sub.screen") : t("nav.sub.work")) : "";
     bc.innerHTML =
-      `<a href="/system" data-route="/system">${esc(t("nav.main.home"))}</a>` +
-      (route.id !== "system" ? `<span class="sep">/</span><strong>${esc(t(route.i18n))}</strong>` : "") +
+      `<a href="/home" data-route="/home">${esc(t("nav.main.cockpit"))}</a>` +
+      (route.id !== "home" ? `<span class="sep">/</span><strong>${esc(t(route.i18n))}</strong>` : "") +
       (subTag ? `<span class="sep">/</span><span>${esc(subTag)}</span>` : "") +
       (modeLabel ? `<span class="sep">/</span><span style="color:var(--accent)">${esc(modeLabel)}</span>` : "");
     bc.querySelectorAll("a[data-route]").forEach((a) => a.addEventListener("click", (e) => { e.preventDefault(); navigate(a.dataset.route); }));
@@ -493,6 +494,9 @@
     state.currentRoute = route;
     document.body.dataset.route = route.routePath || route.path;
     document.body.dataset.pageId = route.id;
+    document.body.classList.toggle("view-home", route.id === "home");
+    const kpiStrip = document.getElementById("kpiStrip");
+    if (kpiStrip) kpiStrip.hidden = route.id === "home";
     renderSidebar(route);
     renderBreadcrumbAndContext(route);
 
@@ -511,7 +515,9 @@
     };
 
     try {
-      if (route.id === "system") {
+      if (route.id === "home") {
+        await window.ForecastHomeView.renderCockpitHome(ctx);
+      } else if (route.id === "system") {
         await window.ForecastHomeView.renderSystemOverview(ctx);
       } else if (route.id === "datasources") {
         const ds = window.ForecastDataSourcesViews;
@@ -553,11 +559,11 @@
     }
   }
 
-  /* ==================== 左栏自由控制：内嵌 / 悬浮 · 显示 / 隐藏 ==================== */
-  const SB_MODE_KEY = "forecast.sidebar.mode";
+  /* ==================== 左栏自由控制：默认悬浮（SCADA 风格）· 可切内嵌固定 · 显示/隐藏 ==================== */
+  const SB_MODE_KEY = "forecast.sidebar.mode.v2";
   const SB_VIS_KEY = "forecast.sidebar.visible";
   const sidebarState = {
-    mode: localStorage.getItem(SB_MODE_KEY) === "floating" ? "floating" : "docked",
+    mode: localStorage.getItem(SB_MODE_KEY) === "docked" ? "docked" : "floating",
     visible: localStorage.getItem(SB_VIS_KEY) !== "0",
     floatOpen: false,
     beforeFullscreen: null,
@@ -836,7 +842,7 @@
       await renderCurrentRoute();
       toast("数据已刷新", "ok");
     });
-    document.querySelector(".workbench-brand")?.addEventListener("click", (e) => { e.preventDefault(); navigate("/system"); });
+    document.querySelector(".workbench-brand")?.addEventListener("click", (e) => { e.preventDefault(); navigate("/home"); });
     window.addEventListener("popstate", () => renderCurrentRoute());
     window.addEventListener("forecast:themechange", () => { if (state.currentRoute) renderCurrentRoute(); });
     window.addEventListener("forecast:langchange", () => { if (state.currentRoute) { renderCurrentRoute(); checkHealth(); } });

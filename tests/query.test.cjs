@@ -12,7 +12,7 @@ function setup() {
   };
   const context = vm.createContext({URLSearchParams, AbortController, console, setTimeout,
     document:{addEventListener(){},querySelector:node,querySelectorAll:()=>[]}});
-  for (const file of ['app.js','analysis.js','query.js']) vm.runInContext(fs.readFileSync(path.join(__dirname,'../web',file),'utf8'),context);
+  for (const file of ['portal/app.js','shared/analysis.js','shared/query.js']) vm.runInContext(fs.readFileSync(path.join(__dirname,'../web',file),'utf8'),context);
   vm.runInContext('renderQueryChart=()=>{};renderQueryAnalytics=()=>{};renderLegend=()=>{};toast=()=>{};for(const d of Object.values(queryDefinitions))d.render=()=>{};',context);
   node('#resultObject').value='OBJ-GRID';node('#resultHorizon').value='week_ahead';node('#resultMetric').value='all';
   node('.query-point').value='P002';node('#weatherResultHorizon').value='hour_ahead';node('#weatherResultMetric').value='all';

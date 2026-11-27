@@ -1,46 +1,68 @@
 <!doctype html>
-<html lang="zh-CN" translate="no" class="notranslate" data-theme="ocean-slate" data-color-scheme="dark">
+<html lang="zh-CN" translate="no" class="notranslate" data-theme="sci-fi-cyan" data-color-scheme="dark">
 <head>
   <meta charset="utf-8">
   <meta name="google" content="notranslate">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>南极考察站高比例新能源预测平台 · FORECAST</title>
   <meta name="description" content="面向南极考察站周前、日前、日内调度的气象、新能源与负荷预测一体化平台">
-  <link rel="stylesheet" href="/web/ui-theme.css">
-  <link rel="stylesheet" href="/web/workbench.css">
-  <script defer src="/web/ui-i18n.js"></script>
-  <script defer src="/web/layout-resizer.js"></script>
-  <script defer src="/web/routes.js"></script>
-  <script defer src="/web/charts.js"></script>
-  <script defer src="/web/analysis.js"></script>
-  <script defer src="/web/query.js"></script>
-  <script defer src="/web/views-home.js"></script>
-  <script defer src="/web/views-datasources.js"></script>
-  <script defer src="/web/views-modeling.js"></script>
-  <script defer src="/web/views-monitor.js"></script>
-  <script defer src="/web/views-stats.js"></script>
-  <script defer src="/web/views-eval-admin.js"></script>
-  <script defer src="/web/app.js"></script>
+  <link rel="stylesheet" href="/web/shared/ui-theme.css">
+  <link rel="stylesheet" href="/web/portal/portal.css">
+  <script defer src="/web/shared/ui-i18n.js"></script>
+  <script defer src="/web/shared/layout-resizer.js"></script>
+  <script defer src="/web/portal/routes.js"></script>
+  <script defer src="/web/shared/charts.js"></script>
+  <script defer src="/web/shared/analysis.js"></script>
+  <script defer src="/web/shared/query.js"></script>
+  <script defer src="/web/views/home.js"></script>
+  <script defer src="/web/views/datasources.js"></script>
+  <script defer src="/web/views/modeling.js"></script>
+  <script defer src="/web/views/monitor.js"></script>
+  <script defer src="/web/views/stats.js"></script>
+  <script defer src="/web/views/eval-admin.js"></script>
+  <script defer src="/web/portal/app.js"></script>
 </head>
-<body class="workbench">
+<body class="workbench view-home">
   <a class="workbench-skip" href="#workbenchContent">跳到页面内容</a>
 
+  <!-- SCADA 同款南极秦岭站全屏实景底图与星舰全息舷窗叠层 -->
+  <div class="cockpit-backdrop" id="cockpitBackdrop" aria-hidden="true">
+    <img class="cockpit-bg-img" src="/web/assets/qinling-hero.jpg" alt="" draggable="false">
+    <div class="cockpit-vignette"></div>
+    <div class="cockpit-grid-overlay"></div>
+  </div>
+  <div class="cockpit-corners" aria-hidden="true">
+    <div class="cockpit-corner tl"></div>
+    <div class="cockpit-corner tr"></div>
+    <div class="cockpit-corner bl"></div>
+    <div class="cockpit-corner br"></div>
+  </div>
+
+  <!-- 三段式星舰主桥顶栏 -->
   <header class="workbench-topbar">
     <div class="topbar-left">
       <button type="button" class="icon-btn" id="sidebarVisBtn" title="显示/隐藏左侧目录 (B)" aria-label="显示或隐藏左侧目录">
         <svg class="ui-nav-icon" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/></svg>
       </button>
-      <a class="workbench-brand" href="/system" data-route="/system">
+      <a class="workbench-brand" href="/home" data-route="/home">
         <span class="brand-icon" aria-hidden="true">F</span>
-        <strong><span data-i18n="app.brand" style="border:0;margin:0;padding:0;color:inherit;font-size:inherit;font-weight:inherit">FORECAST</span><span data-i18n="app.subtitle">南极考察站高比例新能源预测平台</span></strong>
+        <div class="brand-titles">
+          <span class="brand-tag" data-i18n="app.brand">FORECAST</span>
+          <small>qinling · ai</small>
+        </div>
       </a>
+      <span id="connStatus" class="conn-status" role="status" data-i18n="ui.checking">连接中</span>
       <nav class="breadcrumb" id="breadcrumb" aria-label="面包屑导航"></nav>
     </div>
 
+    <div class="bridge-crest">
+      <span class="crest-wing left" aria-hidden="true"></span>
+      <strong data-i18n="app.subtitle">南极考察站高比例新能源预测平台</strong>
+      <span class="crest-wing right" aria-hidden="true"></span>
+    </div>
+
     <div class="header-tools">
-      <span id="polarBadge" class="polar-badge" title="南极秦岭站 · 罗斯海恩克斯堡岛">74°56'S · 163°42'E</span>
-      <span id="liveClock" class="live-clock">--:--:--</span>
-      <span id="connStatus" class="conn-status" role="status" data-i18n="ui.checking">连接检查中…</span>
+      <span id="polarBadge" class="polar-badge" title="南极秦岭站 · 罗斯海恩克斯堡岛">74°56'S</span>
       <button type="button" class="icon-btn" id="cmdPaletteBtn" title="快捷速达 (Ctrl+K)" aria-label="快捷速达">
         <svg class="ui-nav-icon" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
       </button>
@@ -59,39 +81,49 @@
           <svg class="ui-nav-icon" viewBox="0 0 24 24"><path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3"/></svg>
         </button>
       </div>
+      <span id="liveClock" class="live-clock">--:--:--</span>
     </div>
   </header>
 
+  <!-- SCADA 同款 14 套双色风格预览 + 三语快选浮层 -->
   <div class="ui-prefs-popover" id="uiPrefsPopover" hidden>
     <div class="ui-prefs-row">
       <span class="ui-prefs-lbl" data-i18n="ui.lang.label">界面语言</span>
       <div class="ui-prefs-lang-seg">
         <button type="button" class="ui-prefs-lang-btn active" data-lang="zh-CN">中文</button>
-        <button type="button" class="ui-prefs-lang-btn" data-lang="en-US">EN</button>
-        <button type="button" class="ui-prefs-lang-btn" data-lang="ru-RU">RU</button>
+        <button type="button" class="ui-prefs-lang-btn" data-lang="en-US">English</button>
+        <button type="button" class="ui-prefs-lang-btn" data-lang="ru-RU">Русский</button>
       </div>
     </div>
     <div class="ui-prefs-row">
       <label class="ui-prefs-lbl" for="uiThemeSelect" data-i18n="ui.theme.label">界面风格</label>
       <select id="uiThemeSelect" class="ui-theme-select"></select>
     </div>
+    <div id="uiThemeSwatchGrid"></div>
   </div>
 
+  <!-- 主体骨架：SCADA 悬浮/内嵌双模式左栏 + 全屏主视口 -->
   <div class="workbench-shell" id="workbenchShell">
     <aside class="workbench-sidebar" id="workbenchSidebar" aria-label="功能目录">
       <div class="sidebar-toolbar">
-        <span class="sidebar-mode-tag" id="sidebarModeTag">内嵌</span>
+        <span class="sidebar-mode-tag" id="sidebarModeTag">悬浮</span>
         <div class="sidebar-toolbar-btns">
-          <button type="button" class="sidebar-mini-btn" id="sidebarModeBtn" title="切换悬浮 / 内嵌模式">悬浮</button>
+          <button type="button" class="sidebar-mini-btn" id="sidebarModeBtn" title="切换悬浮 / 内嵌模式">内嵌</button>
           <button type="button" class="sidebar-mini-btn" id="sidebarHideBtn" title="隐藏左侧目录 (B)">隐藏</button>
         </div>
       </div>
       <nav class="sidebar-nav" id="sidebarNav" aria-label="主导航"></nav>
+      <div class="sidebar-health" id="sidebarHealth">
+        <div class="sh-row"><span>新能源</span><strong id="shRen">-- kW</strong></div>
+        <div class="sh-row"><span>实时负荷</span><strong id="shLoad">-- kW</strong></div>
+        <div class="sh-row"><span>综合合格率</span><strong id="shPass" style="color:var(--ok)">--%</strong></div>
+        <div class="sh-row"><span>风速 / 风寒</span><strong id="shWx">-- m/s</strong></div>
+      </div>
     </aside>
 
     <button type="button" class="layout-resizer" id="sidebarResizer" role="separator" aria-orientation="vertical" aria-expanded="true" title="拖动调整侧栏宽度 · 点击折叠 · 双击复位">‹</button>
     <div class="sidebar-float-backdrop" id="sidebarFloatBackdrop" hidden></div>
-    <button type="button" class="sidebar-edge-handle" id="sidebarEdgeHandle" title="展开左侧目录 (B)" aria-label="展开左侧目录" hidden>›</button>
+    <button type="button" class="sidebar-edge-handle" id="sidebarEdgeHandle" title="展开左侧目录 (B)" aria-label="展开左侧目录" hidden><span></span></button>
 
     <main class="workbench-content" id="workbenchContent" tabindex="-1">
       <div class="context-bar" id="contextBar">

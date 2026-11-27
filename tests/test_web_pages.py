@@ -10,38 +10,66 @@ from forecast_pipeline import storage
 
 WEB = Path(__file__).parents[1] / "web"
 
+ALL_14_THEMES = (
+    "ocean-slate",
+    "precision-dark",
+    "sci-fi-cyan",
+    "sci-fi-purple",
+    "sci-fi-matrix",
+    "nord-dark",
+    "industrial-amber",
+    "glassmorphism",
+    "minimalist-light",
+    "arctic-frost",
+    "slate-daylight",
+    "warm-paper",
+    "bento-grid",
+    "editorial",
+)
 
-def test_unified_workbench_shell_and_assets_exist() -> None:
-    index_html = (WEB / "index.html").read_text(encoding="utf-8")
+
+def test_scada_aligned_web_directory_and_assets_exist() -> None:
+    index_html = (WEB / "portal" / "index.html").read_text(encoding="utf-8")
     required_assets = [
-        "ui-theme.css",
-        "workbench.css",
-        "ui-i18n.js",
-        "layout-resizer.js",
-        "routes.js",
-        "charts.js",
-        "analysis.js",
-        "query.js",
-        "views-home.js",
-        "views-datasources.js",
-        "views-modeling.js",
-        "views-monitor.js",
-        "views-stats.js",
-        "views-eval-admin.js",
-        "app.js",
+        "assets/qinling-hero.jpg",
+        "shared/ui-theme.css",
+        "shared/ui-i18n.js",
+        "shared/layout-resizer.js",
+        "shared/charts.js",
+        "shared/analysis.js",
+        "shared/query.js",
+        "portal/portal.css",
+        "portal/routes.js",
+        "portal/app.js",
+        "views/home.js",
+        "views/datasources.js",
+        "views/modeling.js",
+        "views/monitor.js",
+        "views/stats.js",
+        "views/eval-admin.js",
     ]
     for asset in required_assets:
-        assert (WEB / asset).is_file(), f"missing asset: {asset}"
-        assert f"/web/{asset}" in index_html, f"index.html missing reference: {asset}"
+        assert (WEB / asset).is_file(), f"missing SCADA-layered asset: {asset}"
+        assert f"/web/{asset}" in index_html, f"portal/index.html missing reference: {asset}"
+    for marker in ("cockpit-backdrop", "cockpit-corners", "bridge-crest", "uiThemeSwatchGrid", "sidebarHealth"):
+        assert marker in index_html, f"portal/index.html missing SCADA marker: {marker}"
 
 
-def test_theme_presets_and_i18n_languages_complete() -> None:
-    theme_css = (WEB / "ui-theme.css").read_text(encoding="utf-8")
-    i18n_js = (WEB / "ui-i18n.js").read_text(encoding="utf-8")
-    for theme in ("ocean-slate", "precision-dark", "sci-fi-cyan", "minimalist-light", "arctic-frost", "slate-daylight"):
+def test_theme_presets_i18n_and_draggable_curve_editor_complete() -> None:
+    theme_css = (WEB / "shared" / "ui-theme.css").read_text(encoding="utf-8")
+    i18n_js = (WEB / "shared" / "ui-i18n.js").read_text(encoding="utf-8")
+    charts_js = (WEB / "shared" / "charts.js").read_text(encoding="utf-8")
+    ds_js = (WEB / "views" / "datasources.js").read_text(encoding="utf-8")
+
+    for theme in ALL_14_THEMES:
         assert f'[data-theme="{theme}"]' in theme_css
     for lang in ("zh-CN", "en-US", "ru-RU"):
         assert f'"{lang}"' in i18n_js
+    assert "renderEditableSeriesChart" in charts_js
+    assert "mountCurveEditor" in ds_js
+    assert "/api/nwp-forecasts" in ds_js
+    assert "/api/weather-observations" in ds_js
+    assert "/api/energy-measurements" in ds_js
 
 
 def test_all_main_routes_served_by_backend(tmp_path, monkeypatch=None) -> None:
@@ -58,6 +86,7 @@ def test_all_main_routes_served_by_backend(tmp_path, monkeypatch=None) -> None:
         try:
             main_paths = [
                 "/",
+                "/home",
                 "/system",
                 "/data-sources/overview",
                 "/data-sources/nwp/overview",
@@ -86,6 +115,7 @@ def test_all_main_routes_served_by_backend(tmp_path, monkeypatch=None) -> None:
                     assert resp.status == 200
                     body = resp.read().decode("utf-8")
                     assert "workbench-shell" in body
+                    assert "bridge-crest" in body
         finally:
             server.shutdown()
             server.server_close()

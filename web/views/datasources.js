@@ -36,8 +36,239 @@
     microMetric: "wind_speed_mps",
     mwStation: "P008",
     histMetric: "renewable_power_kw",
+    histEditKey: "pv_power_kw",
     hcPoint: "P001",
+    nwpEditSource: "openmeteo-icon",
+    nwpEditMetric: "wind_speed_mps",
+    nwpBottomTab: "editor",
   };
+
+  const METRIC_BOUNDS = {
+    wind_speed_mps: { label: "风速", unit: "m/s", digits: 2, min: 0, max: 45, step: 0.1 },
+    temperature_c: { label: "气温", unit: "°C", digits: 1, min: -75, max: 25, step: 0.2 },
+    solar_radiation_wm2: { label: "太阳辐射", unit: "W/m²", digits: 0, min: 0, max: 1400, step: 5 },
+    pv_power_kw: { label: "光伏出力", unit: "kW", digits: 1, min: 0, max: 600, step: 1 },
+    wind_power_kw: { label: "风电出力", unit: "kW", digits: 1, min: 0, max: 600, step: 1 },
+    load_kw: { label: "系统负荷", unit: "kW", digits: 1, min: 0, max: 600, step: 1 },
+  };
+
+  /**
+   * 公共输入曲线连续拖拽编辑器 + 双向联动无框数据表（供多源 NWP / 微气象 / 历史功率三中心复用）
+   */
+  function mountCurveEditor({ container, rows, valueKey, color, onSave, toast, height = 195 }) {
+    if (!container) return;
+    const meta = METRIC_BOUNDS[valueKey] || { label: valueKey, unit: "", digits: 2, min: 0, max: 1000, step: 0.5 };
+    const draft = (rows || []).map((r) => ({ ...r }));
+    const baseline = draft.map((r) => (r[valueKey] == null ? 0 : Number(r[valueKey])));
+    const undoStack = [];
+    let brushMode = "precise";
+
+    if (!draft.length) {
+      container.innerHTML = `<div style="display:grid;place-items:center;flex:1;color:var(--text-secondary)">—</div>`;
+      return;
+    }
+
+    const fmtT = (r) => esc(String(r.timestamp || r.timestamp_utc || "").slice(5, 16).replace("T", " "));
+    const factor = Math.pow(10, meta.digits);
+    const clampVal = (v) => Math.round(Math.max(meta.min, Math.min(meta.max, Number(v) || 0)) * factor) / factor;
+
+    container.innerHTML = `
+      <div class="curve-editor-shell">
+        <div class="curve-editor-bar">
+          <div class="curve-editor-bar-group">
+            <div class="seg-group" data-ce-brush>
+              <button type="button" class="seg-btn active" data-bm="precise">精确连笔</button>
+              <button type="button" class="seg-btn" data-bm="smooth">平滑笔刷</button>
+            </div>
+            <button type="button" class="btn" data-ce-act="scaleDown">-10%</button>
+            <button type="button" class="btn" data-ce-act="scaleUp">+10%</button>
+            <button type="button" class="btn" data-ce-act="smoothAll">平滑</button>
+            <button type="button" class="btn" data-ce-act="undo" disabled>撤销</button>
+            <button type="button" class="btn" data-ce-act="reset">还原</button>
+          </div>
+          <div class="curve-editor-bar-group">
+            <span class="pill" data-ce-dirty>未改动</span>
+            <button type="button" class="btn btn-primary" data-ce-save>保存曲线与数据</button>
+          </div>
+        </div>
+        <div class="curve-editor-body">
+          <div class="curve-editor-canvas">
+            <div class="chart-legend" style="margin-bottom:2px">
+              <div class="chart-legend-items">
+                <span class="chart-legend-item"><i class="legend-swatch" style="background:${color}"></i>${esc(meta.label)} (${esc(meta.unit)})</span>
+                <span class="chart-legend-item"><i class="legend-swatch dashed" style="color:var(--chart-axis)"></i>原值基线</span>
+              </div>
+              <span class="chart-readout" data-ce-readout>按住曲线连续拖动调整</span>
+            </div>
+            <svg class="chart-svg" data-ce-svg></svg>
+          </div>
+          <div class="curve-editor-table">
+            <div class="table-wrap" style="border:0">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>时刻</th>
+                    <th class="num" style="width:92px">${esc(meta.label)} (${esc(meta.unit)})</th>
+                    <th class="num" style="width:68px">Δ偏差</th>
+                  </tr>
+                </thead>
+                <tbody data-ce-tbody>
+                  ${draft
+                    .map((r, i) => `<tr>
+                      <td class="num">${fmtT(r)}</td>
+                      <td class="cell-inline-host">
+                        <input type="number" class="cell-inline-control num" data-ce-idx="${i}" step="any" min="${meta.min}" max="${meta.max}" value="${Number(r[valueKey] ?? 0).toFixed(meta.digits)}">
+                      </td>
+                      <td class="num curve-delta-zero" data-ce-delta="${i}">0</td>
+                    </tr>`)
+                    .join("")}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </div>
+    `;
+
+    const svgEl = container.querySelector("[data-ce-svg]");
+    const readoutEl = container.querySelector("[data-ce-readout]");
+    const dirtyEl = container.querySelector("[data-ce-dirty]");
+    const undoBtn = container.querySelector('[data-ce-act="undo"]');
+    const saveBtn = container.querySelector("[data-ce-save]");
+    const inputs = [...container.querySelectorAll("[data-ce-idx]")];
+    const deltas = [...container.querySelectorAll("[data-ce-delta]")];
+
+    const pushUndo = () => {
+      undoStack.push(draft.map((r) => Number(r[valueKey] ?? 0)));
+      if (undoStack.length > 30) undoStack.shift();
+      if (undoBtn) undoBtn.disabled = false;
+    };
+
+    const syncRowUI = (indices) => {
+      const list = indices || draft.map((_, i) => i);
+      for (const i of list) {
+        const val = Number(draft[i][valueKey] ?? 0);
+        if (inputs[i] && document.activeElement !== inputs[i]) {
+          inputs[i].value = val.toFixed(meta.digits);
+        }
+        const diff = val - baseline[i];
+        if (deltas[i]) {
+          if (Math.abs(diff) > Math.pow(10, -(meta.digits + 1))) {
+            deltas[i].textContent = `${diff >= 0 ? "+" : ""}${diff.toFixed(meta.digits)}`;
+            deltas[i].className = `num ${diff >= 0 ? "curve-delta-pos" : "curve-delta-neg"}`;
+          } else {
+            deltas[i].textContent = "0";
+            deltas[i].className = "num curve-delta-zero";
+          }
+        }
+      }
+      let changedCount = 0;
+      for (let i = 0; i < draft.length; i++) {
+        if (Math.abs(Number(draft[i][valueKey] ?? 0) - baseline[i]) > Math.pow(10, -(meta.digits + 1))) changedCount++;
+      }
+      if (dirtyEl) {
+        dirtyEl.textContent = changedCount > 0 ? `已改 ${changedCount} 点` : "未改动";
+        dirtyEl.className = `pill ${changedCount > 0 ? "warn" : ""}`;
+      }
+    };
+
+    let preDragSnapshot = null;
+    svgEl.addEventListener("pointerdown", () => {
+      preDragSnapshot = draft.map((r) => Number(r[valueKey] ?? 0));
+    }, true);
+
+    const chartCtl = C().renderEditableSeriesChart(svgEl, draft, {
+      valueKey,
+      label: meta.label,
+      unit: meta.unit,
+      digits: meta.digits,
+      minVal: meta.min,
+      maxVal: meta.max,
+      color,
+      baselineValues: baseline,
+      brushMode,
+      width: 680,
+      height,
+      readoutEl,
+      onChange: (touched) => syncRowUI(touched),
+      onCommit: () => {
+        if (preDragSnapshot) {
+          undoStack.push(preDragSnapshot);
+          if (undoStack.length > 30) undoStack.shift();
+          if (undoBtn) undoBtn.disabled = false;
+          preDragSnapshot = null;
+        }
+        syncRowUI();
+      },
+    });
+
+    // 表格输入双向联动曲线
+    inputs.forEach((inp) => {
+      inp.addEventListener("change", () => {
+        const i = Number(inp.dataset.ceIdx);
+        pushUndo();
+        draft[i][valueKey] = clampVal(inp.value);
+        inp.value = draft[i][valueKey].toFixed(meta.digits);
+        chartCtl?.refresh();
+        syncRowUI([i]);
+      });
+    });
+
+    // 笔刷模式切换
+    container.querySelectorAll("[data-ce-brush] [data-bm]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        brushMode = btn.dataset.bm;
+        container.querySelectorAll("[data-ce-brush] [data-bm]").forEach((b) => b.classList.toggle("active", b === btn));
+        chartCtl?.setBrushMode(brushMode);
+      });
+    });
+
+    // 批量调节、撤销与还原
+    container.querySelectorAll("[data-ce-act]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const act = btn.dataset.ceAct;
+        if (act === "undo") {
+          const prev = undoStack.pop();
+          if (!prev) return;
+          prev.forEach((v, i) => { draft[i][valueKey] = v; });
+          if (undoBtn) undoBtn.disabled = undoStack.length === 0;
+          chartCtl?.refresh();
+          syncRowUI();
+          return;
+        }
+        pushUndo();
+        if (act === "scaleDown" || act === "scaleUp") {
+          const mul = act === "scaleUp" ? 1.1 : 0.9;
+          draft.forEach((r) => { r[valueKey] = clampVal(Number(r[valueKey] ?? 0) * mul); });
+        } else if (act === "smoothAll") {
+          const cur = draft.map((r) => Number(r[valueKey] ?? 0));
+          for (let i = 1; i < cur.length - 1; i++) {
+            draft[i][valueKey] = clampVal(cur[i - 1] * 0.25 + cur[i] * 0.5 + cur[i + 1] * 0.25);
+          }
+        } else if (act === "reset") {
+          baseline.forEach((v, i) => { draft[i][valueKey] = v; });
+        }
+        chartCtl?.refresh();
+        syncRowUI();
+      });
+    });
+
+    // 保存到后端 SQLite
+    saveBtn?.addEventListener("click", async () => {
+      const changedRows = draft.filter((r, i) => Math.abs(Number(r[valueKey] ?? 0) - baseline[i]) > Math.pow(10, -(meta.digits + 1)));
+      const targetRows = changedRows.length ? changedRows : draft;
+      saveBtn.disabled = true;
+      try {
+        await onSave(targetRows, draft);
+        draft.forEach((r, i) => { baseline[i] = Number(r[valueKey] ?? 0); });
+        syncRowUI();
+      } catch (err) {
+        toast?.(err.message || "保存失败", "error");
+      } finally {
+        saveBtn.disabled = false;
+      }
+    });
+  }
 
   /* ==================== 1. 三中心合并总大屏 (/data-sources/overview) ==================== */
   async function renderOverviewScreen(ctx) {
@@ -504,21 +735,84 @@
           </div>
         </section>
 
-        <section class="panel" style="flex:0.75 1 0">
+        <section class="panel" style="flex:1.15 1 0">
           <div class="panel-head">
-            <h2>各公开气象信源本地缓存分布</h2>
-            <span class="pill accent">自动落库 SQLite 支撑离线高可用</span>
+            <h2>NWP 输入曲线连续拖拽编辑与缓存分布</h2>
+            <div class="panel-head-actions">
+              <div class="seg-group" id="nwpBottomTabSeg">
+                <button type="button" class="seg-btn ${dsState.nwpBottomTab === "editor" ? "active" : ""}" data-nbt="editor">曲线拖拽编辑</button>
+                <button type="button" class="seg-btn ${dsState.nwpBottomTab === "cache" ? "active" : ""}" data-nbt="cache">缓存分布</button>
+              </div>
+              <select id="nwpEditSrcSel" class="ctrl" style="width:142px" aria-label="编辑信源" ${dsState.nwpBottomTab !== "editor" ? "hidden" : ""}>
+                ${nwps.map((n) => `<option value="${esc(n.source_id)}" ${n.source_id === dsState.nwpEditSource ? "selected" : ""}>${esc(n.name.split(" (")[0])}</option>`).join("")}
+              </select>
+              <div class="seg-group" id="nwpEditMetSeg" ${dsState.nwpBottomTab !== "editor" ? "hidden" : ""}>
+                ${[["wind_speed_mps", "风速"], ["temperature_c", "气温"], ["solar_radiation_wm2", "辐射"]].map(([k, l]) => `<button type="button" class="seg-btn ${dsState.nwpEditMetric === k ? "active" : ""}" data-nem="${k}">${l}</button>`).join("")}
+              </div>
+            </div>
           </div>
-          <svg class="chart-svg" id="nwpWorkCacheBars"></svg>
+          <div id="nwpCurveEditorHost" style="flex:1 1 0;min-height:0;display:flex;flex-direction:column" ${dsState.nwpBottomTab !== "editor" ? "hidden" : ""}></div>
+          <svg class="chart-svg" id="nwpWorkCacheBars" ${dsState.nwpBottomTab === "editor" ? "hidden" : ""}></svg>
         </section>
       </div>
     `;
 
-    C().renderCompareBars(
-      document.getElementById("nwpWorkCacheBars"),
-      nwps.map((n) => ({ label: n.name.split(" (")[0].slice(0, 14), value: Number(n.cached_rows || 0), highlight: Boolean(n.enabled) })),
-      { width: 880, height: 150, digits: 0, unit: "条" }
-    );
+    const p = C().palette();
+    if (dsState.nwpBottomTab === "cache") {
+      C().renderCompareBars(
+        document.getElementById("nwpWorkCacheBars"),
+        nwps.map((n) => ({ label: n.name.split(" (")[0].slice(0, 14), value: Number(n.cached_rows || 0), highlight: Boolean(n.enabled) })),
+        { width: 880, height: 150, digits: 0, unit: "条" }
+      );
+    } else {
+      const editPid = document.getElementById("nwpFetchPtSel")?.value || defaultWeatherPid;
+      const editH = state.activeHorizon || "day_ahead";
+      const fcRes = await api.get(`/api/nwp-forecasts?point_id=${encodeURIComponent(editPid)}&horizon=${encodeURIComponent(editH)}&limit=2000`);
+      const byTarget = new Map();
+      (fcRes.forecasts || [])
+        .filter((r) => r.source_id === dsState.nwpEditSource)
+        .sort((a, b) => String(a.issued_at_utc || "").localeCompare(String(b.issued_at_utc || "")))
+        .forEach((r) => byTarget.set(r.target_time_utc, r));
+      const editRows = [...byTarget.values()]
+        .sort((a, b) => String(a.target_time_utc).localeCompare(String(b.target_time_utc)))
+        .slice(0, 96)
+        .map((r) => ({ ...r, timestamp: r.target_time_utc }));
+
+      mountCurveEditor({
+        container: document.getElementById("nwpCurveEditorHost"),
+        rows: editRows,
+        valueKey: dsState.nwpEditMetric,
+        color: dsState.nwpEditMetric === "temperature_c" ? p.c4 : dsState.nwpEditMetric === "solar_radiation_wm2" ? p.c2 : p.c1,
+        height: 175,
+        toast: ctx.toast,
+        onSave: async (changed) => {
+          const issuedAt = new Date().toISOString();
+          const payload = changed.map((r) => ({
+            source_id: dsState.nwpEditSource,
+            point_id: editPid,
+            issued_at_utc: issuedAt,
+            target_time_utc: r.target_time_utc || r.timestamp,
+            horizon: editH,
+            wind_speed_mps: Number(r.wind_speed_mps ?? 0),
+            temperature_c: Number(r.temperature_c ?? 0),
+            solar_radiation_wm2: Number(r.solar_radiation_wm2 ?? 0),
+            quality_score: 0.99,
+          }));
+          const res = await api.post("/api/nwp-forecasts", { rows: payload });
+          ctx.toast(`已保存 ${dsState.nwpEditSource} 的 ${res.rows_written} 条 NWP 输入曲线修订`, "ok");
+          await renderNwpWork(ctx);
+        },
+      });
+    }
+
+    stage.querySelectorAll("#nwpBottomTabSeg [data-nbt]").forEach((btn) => {
+      btn.addEventListener("click", () => { dsState.nwpBottomTab = btn.dataset.nbt; renderNwpWork(ctx); });
+    });
+    document.getElementById("nwpEditSrcSel")?.addEventListener("change", (e) => { dsState.nwpEditSource = e.target.value; renderNwpWork(ctx); });
+    stage.querySelectorAll("#nwpEditMetSeg [data-nem]").forEach((btn) => {
+      btn.addEventListener("click", () => { dsState.nwpEditMetric = btn.dataset.nem; renderNwpWork(ctx); });
+    });
+    document.getElementById("nwpFetchPtSel")?.addEventListener("change", () => renderNwpWork(ctx));
 
     document.getElementById("goNwpCompareBtn")?.addEventListener("click", () => {
       state.selectedPoint = document.getElementById("nwpFetchPtSel")?.value || defaultWeatherPid;
@@ -803,12 +1097,19 @@
             </div>
           </section>
 
-          <section class="panel">
+          <section class="panel" style="grid-column:span 2">
             <div class="panel-head">
-              <h2>微气象三要素观测趋势</h2>
-              <span class="pill ok">质量 ${num(sum.quality_pct, 1)}% · ${obsRows.length} 点</span>
+              <h2>本地微气象输入曲线连续拖拽编辑 & 实测对照</h2>
+              <div class="panel-head-actions">
+                <div class="seg-group" id="mwBottomSeg">
+                  <button type="button" class="seg-btn active" data-mwb="edit">曲线拖拽编辑 (${obsRows.length})</button>
+                  <button type="button" class="seg-btn" data-mwb="obs">三要素总览</button>
+                  <button type="button" class="seg-btn" data-mwb="cmp">纠偏误差表</button>
+                </div>
+              </div>
             </div>
-            <div class="chart-wrap">
+            <div id="mwBottomEditPane" style="flex:1 1 0;min-height:0;display:flex;flex-direction:column"></div>
+            <div id="mwBottomObsPane" class="chart-wrap" hidden>
               <div class="chart-legend">
                 <div class="chart-legend-items">
                   <span class="chart-legend-item"><i class="legend-swatch" style="background:var(--chart-c1)"></i>风速</span>
@@ -819,17 +1120,7 @@
               </div>
               <svg class="chart-svg" id="mwObsChart"></svg>
             </div>
-          </section>
-
-          <section class="panel">
-            <div class="panel-head">
-              <h2>纠偏误差对比 & 实测明细</h2>
-              <div class="seg-group" id="mwBottomSeg">
-                <button type="button" class="seg-btn active" data-mwb="cmp">误差对比</button>
-                <button type="button" class="seg-btn" data-mwb="obs">实测明细 (${obsRows.length})</button>
-              </div>
-            </div>
-            <div id="mwBottomCmpPane" class="table-wrap">
+            <div id="mwBottomCmpPane" class="table-wrap" hidden>
               <table class="data-table">
                 <thead><tr><th>对比对象</th><th class="num">MAE</th><th class="num">RMSE</th><th class="num">BIAS</th><th class="num">R²</th><th class="num">合格率%</th></tr></thead>
                 <tbody>
@@ -852,20 +1143,6 @@
                 </tbody>
               </table>
             </div>
-            <div id="mwBottomObsPane" class="table-wrap" hidden>
-              <table class="data-table">
-                <thead><tr><th>时间</th><th class="num">风速 m/s</th><th class="num">气温 °C</th><th class="num">辐射 W/m²</th><th>质量</th></tr></thead>
-                <tbody>
-                  ${obsRows.slice(-24).reverse().map((r) => `<tr>
-                    <td class="num">${esc(String(r.timestamp || "").slice(5, 16).replace("T", " "))}</td>
-                    <td class="num">${num(r.wind_speed_mps, 2)}</td>
-                    <td class="num">${num(r.temperature_c, 1)}</td>
-                    <td class="num">${num(r.solar_radiation_wm2, 0)}</td>
-                    <td><span class="pill ok">${esc(r.quality_code)}</span></td>
-                  </tr>`).join("")}
-                </tbody>
-              </table>
-            </div>
           </section>
         </div>
       </div>
@@ -882,15 +1159,39 @@
       { key: "wind_speed_mps", label: "风速", unit: "m/s", color: p.c1, width: 2.0 },
       { key: "temperature_c", label: "气温", unit: "°C", color: p.c4, width: 1.9 },
       { key: "solar_radiation_wm2", label: "辐射", unit: "W/m²", color: p.c2, width: 1.8, area: true },
-    ], { width: 720, height: 190, normalize: true, readoutEl: document.getElementById("mwObsReadout") });
+    ], { width: 920, height: 180, normalize: true, readoutEl: document.getElementById("mwObsReadout") });
+
+    mountCurveEditor({
+      container: document.getElementById("mwBottomEditPane"),
+      rows: obsRows.slice(-64),
+      valueKey: dsState.microMetric,
+      color: dsState.microMetric === "temperature_c" ? p.c4 : dsState.microMetric === "solar_radiation_wm2" ? p.c2 : p.c1,
+      height: 170,
+      toast: ctx.toast,
+      onSave: async (changed) => {
+        const payload = changed.map((r) => ({
+          point_id: mw.point_id,
+          timestamp_utc: r.timestamp_utc || r.timestamp,
+          wind_speed_mps: Number(r.wind_speed_mps ?? 0),
+          temperature_c: Number(r.temperature_c ?? 0),
+          solar_radiation_wm2: Number(r.solar_radiation_wm2 ?? 0),
+          source: r.source || "local",
+          quality_code: r.quality_code || "valid",
+        }));
+        const res = await api.post("/api/weather-observations", { rows: payload });
+        ctx.toast(`已保存 ${mw.point_id} 本地微气象 ${res.rows_written} 条输入数据修改`, "ok");
+        await renderMicroWork(ctx);
+      },
+    });
 
     document.getElementById("mwStationSel")?.addEventListener("change", (e) => { dsState.mwStation = e.target.value; renderMicroWork(ctx); });
     stage.querySelectorAll("#mwMetricSeg [data-mwm]").forEach((btn) => btn.addEventListener("click", () => { dsState.microMetric = btn.dataset.mwm; renderMicroWork(ctx); }));
     stage.querySelectorAll("#mwBottomSeg [data-mwb]").forEach((btn) => btn.addEventListener("click", () => {
       stage.querySelectorAll("#mwBottomSeg [data-mwb]").forEach((b) => b.classList.toggle("active", b === btn));
-      const showObs = btn.dataset.mwb === "obs";
-      document.getElementById("mwBottomCmpPane").hidden = showObs;
-      document.getElementById("mwBottomObsPane").hidden = !showObs;
+      const mode = btn.dataset.mwb;
+      document.getElementById("mwBottomEditPane").hidden = mode !== "edit";
+      document.getElementById("mwBottomObsPane").hidden = mode !== "obs";
+      document.getElementById("mwBottomCmpPane").hidden = mode !== "cmp";
     }));
     document.getElementById("mwGoNwpBtn")?.addEventListener("click", () => { state.selectedPoint = mw.point_id; navigate("/data-sources/nwp/overview"); });
     document.getElementById("mwExportObsBtn")?.addEventListener("click", () => {
@@ -1174,12 +1475,22 @@
             </div>
           </section>
 
-          <section class="panel">
+          <section class="panel" style="grid-column:span 2">
             <div class="panel-head">
-              <h2>历史实测功率与负荷趋势（最近 96 点）</h2>
-              <span class="pill ok">光伏 · 风电 · 负荷</span>
+              <h2>历史功率与负荷输入曲线连续拖拽编辑 & 去污对比</h2>
+              <div class="panel-head-actions">
+                <div class="seg-group" id="hcEditKeySeg">
+                  ${[["pv_power_kw", "光伏 kW"], ["wind_power_kw", "风电 kW"], ["load_kw", "负荷 kW"]].map(([k, l]) => `<button type="button" class="seg-btn ${dsState.histEditKey === k ? "active" : ""}" data-hek="${k}">${l}</button>`).join("")}
+                </div>
+                <div class="seg-group" id="hcBottomSeg">
+                  <button type="button" class="seg-btn active" data-hcb="edit">曲线拖拽编辑 (${histRows.length})</button>
+                  <button type="button" class="seg-btn" data-hcb="trend">三线总览</button>
+                  <button type="button" class="seg-btn" data-hcb="cmp">去污误差表</button>
+                </div>
+              </div>
             </div>
-            <div class="chart-wrap">
+            <div id="hcBottomEditPane" style="flex:1 1 0;min-height:0;display:flex;flex-direction:column"></div>
+            <div id="hcBottomTrendPane" class="chart-wrap" hidden>
               <div class="chart-legend">
                 <div class="chart-legend-items">
                   <span class="chart-legend-item"><i class="legend-swatch" style="background:var(--chart-c1)"></i>光伏</span>
@@ -1190,17 +1501,7 @@
               </div>
               <svg class="chart-svg" id="hcHistChart"></svg>
             </div>
-          </section>
-
-          <section class="panel">
-            <div class="panel-head">
-              <h2>清洗去污效果对比 & 历史明细</h2>
-              <div class="seg-group" id="hcBottomSeg">
-                <button type="button" class="seg-btn active" data-hcb="cmp">误差对比</button>
-                <button type="button" class="seg-btn" data-hcb="rows">历史明细 (${histRows.length})</button>
-              </div>
-            </div>
-            <div id="hcBottomCmpPane" class="table-wrap">
+            <div id="hcBottomCmpPane" class="table-wrap" hidden>
               <table class="data-table">
                 <thead><tr><th>对比方案</th><th class="num">MAE</th><th class="num">RMSE</th><th class="num">BIAS</th><th class="num">R²</th><th class="num">合格率%</th></tr></thead>
                 <tbody>
@@ -1223,20 +1524,6 @@
                 </tbody>
               </table>
             </div>
-            <div id="hcBottomRowsPane" class="table-wrap" hidden>
-              <table class="data-table">
-                <thead><tr><th>时间</th><th class="num">光伏 kW</th><th class="num">风电 kW</th><th class="num">负荷 kW</th><th>来源</th></tr></thead>
-                <tbody>
-                  ${histRows.slice(-24).reverse().map((r) => `<tr>
-                    <td class="num">${esc(String(r.timestamp || "").slice(5, 16).replace("T", " "))}</td>
-                    <td class="num">${num(r.pv_power_kw, 1)}</td>
-                    <td class="num">${num(r.wind_power_kw, 1)}</td>
-                    <td class="num">${num(r.load_kw, 1)}</td>
-                    <td><span class="pill">${esc(r.source)}</span></td>
-                  </tr>`).join("")}
-                </tbody>
-              </table>
-            </div>
           </section>
         </div>
       </div>
@@ -1253,15 +1540,46 @@
       { key: "pv_power_kw", label: "光伏", unit: "kW", color: p.c1, width: 2.0, area: true },
       { key: "wind_power_kw", label: "风电", unit: "kW", color: p.c3, width: 2.0 },
       { key: "load_kw", label: "负荷", unit: "kW", color: p.c2, width: 2.0 },
-    ], { width: 720, height: 190, readoutEl: document.getElementById("hcHistReadout") });
+    ], { width: 920, height: 180, readoutEl: document.getElementById("hcHistReadout") });
+
+    mountCurveEditor({
+      container: document.getElementById("hcBottomEditPane"),
+      rows: histRows.slice(-64),
+      valueKey: dsState.histEditKey,
+      color: dsState.histEditKey === "wind_power_kw" ? p.c3 : dsState.histEditKey === "load_kw" ? p.c2 : p.c1,
+      height: 170,
+      toast: ctx.toast,
+      onSave: async (changed) => {
+        const payload = changed.map((r) => ({
+          point_id: hc.point_id,
+          timestamp_utc: r.timestamp_utc || r.timestamp,
+          pv_power_kw: Number(r.pv_power_kw ?? 0),
+          wind_power_kw: Number(r.wind_power_kw ?? 0),
+          load_kw: Number(r.load_kw ?? 0),
+          source: r.source || "local",
+        }));
+        const res = await api.post("/api/energy-measurements", { rows: payload });
+        ctx.toast(`已保存 ${hc.point_id} 历史实测 ${res.rows_written} 条曲线修订`, "ok");
+        await renderHistoryWork(ctx);
+      },
+    });
 
     document.getElementById("hcPointSel")?.addEventListener("change", (e) => { dsState.hcPoint = e.target.value; renderHistoryWork(ctx); });
-    stage.querySelectorAll("#hcMetricSeg [data-hcm]").forEach((btn) => btn.addEventListener("click", () => { dsState.histMetric = btn.dataset.hcm; renderHistoryWork(ctx); }));
+    stage.querySelectorAll("#hcMetricSeg [data-hcm]").forEach((btn) => btn.addEventListener("click", () => {
+      dsState.histMetric = btn.dataset.hcm;
+      if (["pv_power_kw", "wind_power_kw", "load_kw"].includes(btn.dataset.hcm)) dsState.histEditKey = btn.dataset.hcm;
+      renderHistoryWork(ctx);
+    }));
+    stage.querySelectorAll("#hcEditKeySeg [data-hek]").forEach((btn) => btn.addEventListener("click", () => {
+      dsState.histEditKey = btn.dataset.hek;
+      renderHistoryWork(ctx);
+    }));
     stage.querySelectorAll("#hcBottomSeg [data-hcb]").forEach((btn) => btn.addEventListener("click", () => {
       stage.querySelectorAll("#hcBottomSeg [data-hcb]").forEach((b) => b.classList.toggle("active", b === btn));
-      const showRows = btn.dataset.hcb === "rows";
-      document.getElementById("hcBottomCmpPane").hidden = showRows;
-      document.getElementById("hcBottomRowsPane").hidden = !showRows;
+      const mode = btn.dataset.hcb;
+      document.getElementById("hcBottomEditPane").hidden = mode !== "edit";
+      document.getElementById("hcBottomTrendPane").hidden = mode !== "trend";
+      document.getElementById("hcBottomCmpPane").hidden = mode !== "cmp";
     }));
     document.getElementById("hcGoMonitorBtn")?.addEventListener("click", () => { state.selectedPoint = hc.point_id; navigate("/realtime-monitor"); });
     document.getElementById("hcExportBtn")?.addEventListener("click", () => {

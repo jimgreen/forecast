@@ -15,6 +15,7 @@
    *  - "full"      : 完整模式切换 + 业务域 + 周期 + 预测点上下文栏
    */
   const MAIN_NAV = [
+    { group: "overview", path: "/home", id: "home", icon: "home", i18n: "nav.main.cockpit", badgeI18n: "nav.badge.cockpit", hasScreen: false, ctxMode: "none" },
     { group: "overview", path: "/system", id: "system", icon: "system", i18n: "nav.main.home", badgeI18n: "nav.badge.home", hasScreen: false, ctxMode: "none" },
     {
       group: "modeling",
@@ -44,6 +45,7 @@
   ];
 
   const SCREEN_TOUR_PATHS = [
+    "/home",
     "/system",
     "/data-sources/overview",
     "/data-sources/nwp/overview",
@@ -76,11 +78,11 @@
   }
 
   const LEGACY_MAP = {
-    "/": "/system",
+    "/": "/home",
     "/week-ahead": "/system",
     "/day-ahead": "/system",
     "/intraday": "/system",
-    "/web/index.html": "/system",
+    "/web/index.html": "/home",
     "/web/points.html": "/points/overview",
     "/web/point-config.html": "/points",
     "/web/model-training.html": "/training/overview",
@@ -104,7 +106,7 @@
     }
     if (ROUTE_MAP.has(clean)) return ROUTE_MAP.get(clean);
     if (LEGACY_MAP[clean]) return ROUTE_MAP.get(LEGACY_MAP[clean]);
-    return ROUTE_MAP.get("/system");
+    return ROUTE_MAP.get("/home");
   }
 
   window.ForecastRoutes = {
