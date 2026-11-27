@@ -50,543 +50,658 @@
   }
 
   /**
+   * 测量 SVG 容器的真实 CSS 像素宽高，确保 viewBox 1:1 匹配物理像素，避免文字随缩放失真。
+   */
+  function measureBox(svg, fallbackW, fallbackH) {
+    if (!svg) return { width: fallbackW, height: fallbackH, measured: false };
+    const rect = svg.getBoundingClientRect ? svg.getBoundingClientRect() : null;
+    if (rect && rect.width >= 90 && rect.height >= 54) {
+      return { width: Math.round(rect.width), height: Math.round(rect.height), measured: true };
+    }
+    return { width: fallbackW, height: fallbackH, measured: false };
+  }
+
+  const resizeRegistry = new WeakMap();
+  const sharedResizeObserver =
+    typeof ResizeObserver === "function"
+      ? new ResizeObserver((entries) => {
+          for (const entry of entries) {
+            const rec = resizeRegistry.get(entry.target);
+            if (!rec) continue;
+            const w = Math.round(entry.contentRect.width);
+            const h = Math.round(entry.contentRect.height);
+            if (w < 90 || h < 54) continue;
+            if (Math.abs(w - rec.w) <= 6 && Math.abs(h - rec.h) <= 6) continue;
+            clearTimeout(rec.timer);
+            rec.timer = setTimeout(() => {
+              if (!entry.target.isConnected) return;
+              rec.w = w;
+              rec.h = h;
+              rec.draw(w, h);
+            }, 90);
+          }
+        })
+      : null;
+
+  /**
+   * 为 SVG 图表绑定防抖 ResizeObserver：容器缩放或隐藏页签切回可见时自动按真实像素重绘。
+   */
+  function bindAutoRedraw(svg, drawFn, initW, initH) {
+    if (!svg || !sharedResizeObserver) return;
+    const prev = resizeRegistry.get(svg);
+    if (prev && prev.timer) clearTimeout(prev.timer);
+    resizeRegistry.set(svg, { w: initW, h: initH, draw: drawFn, timer: null });
+    sharedResizeObserver.observe(svg);
+  }
+
+  function approxTextWidth(str, fontSize = 11.5) {
+    let units = 0;
+    for (const ch of String(str || "")) {
+      units += ch.charCodeAt(0) > 127 ? 1.05 : 0.62;
+    }
+    return units * fontSize;
+  }
+
+  /**
    * 渲染多曲线交互折线图（带十字准星、键盘 ←/→ 逐点读数、主题自适应、可选面积柔填充及虚线）
    */
   function renderLineChart(svg, rows, specs, options = {}) {
     if (!svg) return;
-    const p = palette();
-    const width = options.width || 920;
-    const height = options.height || 260;
-    const pad = { l: 56, r: 18, t: 24, b: 28 };
-    svg.replaceChildren();
-    svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
-    svg.onpointermove = svg.onclick = svg.onkeydown = null;
+    const draw = (forcedW, forcedH) => {
+      const p = palette();
+      const box = forcedW && forcedH ? { width: forcedW, height: forcedH } : measureBox(svg, options.width || 920, options.height || 260);
+      const width = box.width;
+      const height = box.height;
+      const pad = { l: 54, r: 18, t: 22, b: 26 };
+      svg.replaceChildren();
+      svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
+      svg.onpointermove = svg.onclick = svg.onkeydown = null;
 
-    const readoutEl = options.readoutEl || svg.parentElement?.querySelector(".chart-readout");
-    if (!rows || !rows.length || !specs || !specs.length) {
-      el(svg, "text", { x: width / 2, y: height / 2, fill: p.axis, "font-size": 12, "text-anchor": "middle" }, options.emptyText || "—");
-      if (readoutEl) readoutEl.textContent = "—";
-      return;
-    }
-
-    const units = new Set(specs.map((s) => s.unit || ""));
-    const normalized = options.normalize ?? units.size > 1;
-    const times = rows.map((r, i) => {
-      const t = Date.parse(r.timestamp || r.timestamp_utc);
-      return Number.isFinite(t) ? t : i * 900000;
-    });
-    const t0 = times[0];
-    const tSpan = (times[times.length - 1] - t0) || 1;
-    const xAt = (i) => pad.l + ((width - pad.l - pad.r) * (times[i] - t0)) / tSpan;
-
-    let minY = 0;
-    let maxY = 100;
-    let unitLabel = normalized ? "0–100% (归一化)" : (specs[0]?.unit || "");
-    if (!normalized) {
-      const vals = rows.flatMap((r) => specs.map((s) => Number(r[s.key]))).filter(Number.isFinite);
-      minY = vals.length ? Math.min(...vals) : 0;
-      maxY = vals.length ? Math.max(...vals) : 1;
-      if (minY > 0 && !options.tightY) minY = 0;
-      if (Math.abs(maxY - minY) < 1e-6) { minY -= 1; maxY += 1; }
-      else {
-        const margin = (maxY - minY) * 0.08;
-        maxY += margin;
-        if (minY < 0) minY -= margin;
+      const readoutEl = options.readoutEl || svg.parentElement?.querySelector(".chart-readout");
+      if (!rows || !rows.length || !specs || !specs.length) {
+        el(svg, "text", { x: width / 2, y: height / 2, fill: p.axis, "font-size": 12, "text-anchor": "middle" }, options.emptyText || "—");
+        if (readoutEl) readoutEl.textContent = "—";
+        return;
       }
-    }
 
-    // 单位角标
-    el(svg, "text", { x: pad.l, y: 14, fill: p.axis, "font-size": 11 }, unitLabel);
-
-    // 水平网格与 Y 轴刻度
-    const plotH = height - pad.t - pad.b;
-    for (let i = 0; i <= 4; i++) {
-      const y = pad.t + (plotH * i) / 4;
-      const v = maxY - ((maxY - minY) * i) / 4;
-      el(svg, "line", { x1: pad.l, x2: width - pad.r, y1: y, y2: y, stroke: p.grid, "stroke-dasharray": "3 4" });
-      el(svg, "text", { x: pad.l - 7, y: y + 4, fill: p.axis, "font-size": 10.5, "text-anchor": "end", "font-family": "var(--font-mono)" }, fmtNum(v, normalized ? 0 : 1));
-    }
-
-    // X 轴时间刻度
-    const tickIdx = [...new Set([0, Math.floor((rows.length - 1) / 3), Math.floor(((rows.length - 1) * 2) / 3), rows.length - 1])];
-    tickIdx.forEach((idx) => {
-      const anchor = idx === 0 ? "start" : idx === rows.length - 1 ? "end" : "middle";
-      el(svg, "text", { x: xAt(idx), y: height - 8, fill: p.axis, "font-size": 10.5, "text-anchor": anchor, "font-family": "var(--font-mono)" }, fmtShortTime(rows[idx].timestamp || rows[idx].timestamp_utc));
-    });
-
-    const colors = [p.c1, p.c2, p.c3, p.c4, p.c5, p.c6];
-    const seriesY = [];
-
-    specs.forEach((spec, idx) => {
-      const color = spec.color || colors[idx % colors.length];
-      const vals = rows.map((r) => (r[spec.key] == null || r[spec.key] === "" ? null : Number(r[spec.key])));
-      const finite = vals.filter((v) => v !== null && Number.isFinite(v));
-      if (!finite.length) return;
-      const low = normalized ? Math.min(...finite) : minY;
-      const high = normalized ? Math.max(...finite) : maxY;
-      const isFlatNorm = normalized && Math.abs(high - low) < 1e-9;
-      const span = high - low || 1;
-      const yOf = (v) => (isFlatNorm ? pad.t + plotH * 0.5 : pad.t + plotH * (1 - (v - low) / span));
-      seriesY.push({ spec, color, vals, yOf });
-
-      let d = "";
-      vals.forEach((v, i) => {
-        if (v === null || !Number.isFinite(v)) return;
-        const cmd = i > 0 && vals[i - 1] !== null && Number.isFinite(vals[i - 1]) ? "L" : "M";
-        d += `${cmd} ${xAt(i).toFixed(2)} ${yOf(v).toFixed(2)} `;
+      const units = new Set(specs.map((s) => s.unit || ""));
+      const normalized = options.normalize ?? units.size > 1;
+      const times = rows.map((r, i) => {
+        const t = Date.parse(r.timestamp || r.timestamp_utc);
+        return Number.isFinite(t) ? t : i * 900000;
       });
+      const t0 = times[0];
+      const tSpan = (times[times.length - 1] - t0) || 1;
+      const xAt = (i) => pad.l + ((width - pad.l - pad.r) * (times[i] - t0)) / tSpan;
 
-      // 单曲线或显式指定 area 时绘制克制的 10% 透明渐隐面积
-      if ((specs.length === 1 || spec.area) && d) {
-        const gradId = `area-${Math.random().toString(36).slice(2, 8)}`;
-        const defs = el(svg, "defs");
-        const grad = el(defs, "linearGradient", { id: gradId, x1: "0", y1: "0", x2: "0", y2: "1" });
-        el(grad, "stop", { offset: "0%", "stop-color": color, "stop-opacity": "0.18" });
-        el(grad, "stop", { offset: "100%", "stop-color": color, "stop-opacity": "0.0" });
-        const firstIdx = vals.findIndex((v) => v !== null && Number.isFinite(v));
-        let lastIdx = vals.length - 1;
-        while (lastIdx >= 0 && (vals[lastIdx] === null || !Number.isFinite(vals[lastIdx]))) lastIdx--;
-        if (firstIdx >= 0 && lastIdx >= firstIdx) {
-          const areaD = `${d} L ${xAt(lastIdx).toFixed(2)} ${(height - pad.b).toFixed(2)} L ${xAt(firstIdx).toFixed(2)} ${(height - pad.b).toFixed(2)} Z`;
-          el(svg, "path", { d: areaD, fill: `url(#${gradId})`, stroke: "none" });
+      let minY = 0;
+      let maxY = 100;
+      let unitLabel = normalized ? "0–100% (归一化)" : (specs[0]?.unit || "");
+      if (!normalized) {
+        const vals = rows.flatMap((r) => specs.map((s) => Number(r[s.key]))).filter(Number.isFinite);
+        minY = vals.length ? Math.min(...vals) : 0;
+        maxY = vals.length ? Math.max(...vals) : 1;
+        if (minY > 0 && !options.tightY) minY = 0;
+        if (Math.abs(maxY - minY) < 1e-6) { minY -= 1; maxY += 1; }
+        else {
+          const margin = (maxY - minY) * 0.08;
+          maxY += margin;
+          if (minY < 0) minY -= margin;
         }
       }
 
-      const pathAttrs = {
-        d,
-        fill: "none",
-        stroke: color,
-        "stroke-width": spec.width || 2,
-        "stroke-linejoin": "round",
-        "stroke-linecap": "round",
-        class: "chart-anim-line",
-      };
-      if (spec.dashed) pathAttrs["stroke-dasharray"] = "5 4";
-      const lineNode = el(svg, "path", pathAttrs);
-      if (!spec.dashed && typeof lineNode.getTotalLength === "function") {
-        try {
-          const totalLen = lineNode.getTotalLength();
-          if (Number.isFinite(totalLen) && totalLen > 1 && totalLen < 12000) {
-            lineNode.style.strokeDasharray = `${totalLen.toFixed(1)}`;
-            lineNode.style.strokeDashoffset = `${totalLen.toFixed(1)}`;
-            requestAnimationFrame(() => {
-              lineNode.style.transition = "stroke-dashoffset 520ms cubic-bezier(0.22, 1, 0.36, 1)";
-              lineNode.style.strokeDashoffset = "0";
-            });
+      // 单位角标
+      el(svg, "text", { x: pad.l, y: 14, fill: p.axis, "font-size": 11 }, unitLabel);
+
+      // 水平网格与 Y 轴刻度
+      const plotH = Math.max(24, height - pad.t - pad.b);
+      const yTickSteps = plotH < 110 ? 3 : 4;
+      for (let i = 0; i <= yTickSteps; i++) {
+        const y = pad.t + (plotH * i) / yTickSteps;
+        const v = maxY - ((maxY - minY) * i) / yTickSteps;
+        el(svg, "line", { x1: pad.l, x2: width - pad.r, y1: y, y2: y, stroke: p.grid, "stroke-dasharray": "3 4" });
+        el(svg, "text", { x: pad.l - 7, y: y + 4, fill: p.axis, "font-size": 11, "text-anchor": "end", "font-family": "var(--font-mono)" }, fmtNum(v, normalized ? 0 : 1));
+      }
+
+      // X 轴时间刻度
+      const tickCount = width < 380 ? 3 : 4;
+      const tickIdx = [...new Set(Array.from({ length: tickCount }, (_, k) => Math.round(((rows.length - 1) * k) / (tickCount - 1))))];
+      tickIdx.forEach((idx) => {
+        const anchor = idx === 0 ? "start" : idx === rows.length - 1 ? "end" : "middle";
+        el(svg, "text", { x: xAt(idx), y: height - 7, fill: p.axis, "font-size": 11, "text-anchor": anchor, "font-family": "var(--font-mono)" }, fmtShortTime(rows[idx].timestamp || rows[idx].timestamp_utc));
+      });
+
+      const colors = [p.c1, p.c2, p.c3, p.c4, p.c5, p.c6];
+      const seriesY = [];
+
+      specs.forEach((spec, idx) => {
+        const color = spec.color || colors[idx % colors.length];
+        const vals = rows.map((r) => (r[spec.key] == null || r[spec.key] === "" ? null : Number(r[spec.key])));
+        const finite = vals.filter((v) => v !== null && Number.isFinite(v));
+        if (!finite.length) return;
+        const low = normalized ? Math.min(...finite) : minY;
+        const high = normalized ? Math.max(...finite) : maxY;
+        const isFlatNorm = normalized && Math.abs(high - low) < 1e-9;
+        const span = high - low || 1;
+        const yOf = (v) => (isFlatNorm ? pad.t + plotH * 0.5 : pad.t + plotH * (1 - (v - low) / span));
+        seriesY.push({ spec, color, vals, yOf });
+
+        let d = "";
+        vals.forEach((v, i) => {
+          if (v === null || !Number.isFinite(v)) return;
+          const cmd = i > 0 && vals[i - 1] !== null && Number.isFinite(vals[i - 1]) ? "L" : "M";
+          d += `${cmd} ${xAt(i).toFixed(2)} ${yOf(v).toFixed(2)} `;
+        });
+
+        if ((specs.length === 1 || spec.area) && d) {
+          const gradId = `area-${Math.random().toString(36).slice(2, 8)}`;
+          const defs = el(svg, "defs");
+          const grad = el(defs, "linearGradient", { id: gradId, x1: "0", y1: "0", x2: "0", y2: "1" });
+          el(grad, "stop", { offset: "0%", "stop-color": color, "stop-opacity": "0.18" });
+          el(grad, "stop", { offset: "100%", "stop-color": color, "stop-opacity": "0.0" });
+          const firstIdx = vals.findIndex((v) => v !== null && Number.isFinite(v));
+          let lastIdx = vals.length - 1;
+          while (lastIdx >= 0 && (vals[lastIdx] === null || !Number.isFinite(vals[lastIdx]))) lastIdx--;
+          if (firstIdx >= 0 && lastIdx >= firstIdx) {
+            const areaD = `${d} L ${xAt(lastIdx).toFixed(2)} ${(height - pad.b).toFixed(2)} L ${xAt(firstIdx).toFixed(2)} ${(height - pad.b).toFixed(2)} Z`;
+            el(svg, "path", { d: areaD, fill: `url(#${gradId})`, stroke: "none" });
           }
-        } catch (_) { /* 兼容非渲染上下文 */ }
-      }
-
-      if (finite.length === 1) {
-        const onlyIdx = vals.findIndex((v) => v !== null && Number.isFinite(v));
-        el(svg, "circle", { cx: xAt(onlyIdx), cy: yOf(vals[onlyIdx]), r: 4, fill: color });
-      }
-    });
-
-    // 十字准星、激活点高亮与跟随式悬浮信息卡（自动避让左右边界）
-    const marker = el(svg, "line", { x1: xAt(0), x2: xAt(0), y1: pad.t, y2: height - pad.b, stroke: p.crosshair, "stroke-dasharray": "3 3", "stroke-width": 1.2 });
-    const dots = seriesY.map((s) => el(svg, "circle", { cx: xAt(0), cy: pad.t, r: 3.8, fill: s.color, stroke: p.labelBg, "stroke-width": 1.6, opacity: 0 }));
-    const tipGroup = el(svg, "g", { opacity: 0, "pointer-events": "none" });
-    const tipRect = el(tipGroup, "rect", { x: 0, y: 0, width: 170, height: 48, rx: 6, fill: p.labelBg, stroke: p.labelBorder, "stroke-width": 1, "fill-opacity": 0.94 });
-    const tipTitle = el(tipGroup, "text", { x: 8, y: 15, fill: p.axis, "font-size": 10, "font-family": "var(--font-mono)" }, "");
-    const tipRows = seriesY.map((s, idx) => {
-      const y = 30 + idx * 15;
-      const dot = el(tipGroup, "circle", { cx: 11, cy: y - 3.5, r: 3, fill: s.color });
-      const txt = el(tipGroup, "text", { x: 19, y, fill: p.text, "font-size": 10.5, "font-family": "var(--font-mono)" }, "");
-      return { dot, txt };
-    });
-
-    let active = 0;
-    const updateActive = (i, showTip = false) => {
-      active = Math.max(0, Math.min(rows.length - 1, i));
-      const cx = xAt(active);
-      marker.setAttribute("x1", cx);
-      marker.setAttribute("x2", cx);
-      let firstVisibleY = pad.t + 12;
-      let hasY = false;
-      seriesY.forEach((s, idx) => {
-        const v = s.vals[active];
-        if (v !== null && Number.isFinite(v)) {
-          const cy = s.yOf(v);
-          dots[idx].setAttribute("cx", cx);
-          dots[idx].setAttribute("cy", cy);
-          dots[idx].setAttribute("opacity", "1");
-          if (!hasY) { firstVisibleY = cy; hasY = true; }
-        } else {
-          dots[idx].setAttribute("opacity", "0");
         }
-        const raw = rows[active][s.spec.key];
-        tipRows[idx].txt.textContent = `${s.spec.label}: ${fmtNum(raw, s.spec.digits ?? 2)}${s.spec.unit ? " " + s.spec.unit : ""}`;
+
+        const pathAttrs = {
+          d,
+          fill: "none",
+          stroke: color,
+          "stroke-width": spec.width || 2,
+          "stroke-linejoin": "round",
+          "stroke-linecap": "round",
+          class: "chart-anim-line",
+        };
+        if (spec.dashed) pathAttrs["stroke-dasharray"] = "5 4";
+        const lineNode = el(svg, "path", pathAttrs);
+        if (!spec.dashed && typeof lineNode.getTotalLength === "function") {
+          try {
+            const totalLen = lineNode.getTotalLength();
+            if (Number.isFinite(totalLen) && totalLen > 1 && totalLen < 12000) {
+              lineNode.style.strokeDasharray = `${totalLen.toFixed(1)}`;
+              lineNode.style.strokeDashoffset = `${totalLen.toFixed(1)}`;
+              requestAnimationFrame(() => {
+                lineNode.style.transition = "stroke-dashoffset 480ms cubic-bezier(0.22, 1, 0.36, 1)";
+                lineNode.style.strokeDashoffset = "0";
+              });
+            }
+          } catch (_) { /* 兼容非渲染上下文 */ }
+        }
+
+        if (finite.length === 1) {
+          const onlyIdx = vals.findIndex((v) => v !== null && Number.isFinite(v));
+          el(svg, "circle", { cx: xAt(onlyIdx), cy: yOf(vals[onlyIdx]), r: 4, fill: color });
+        }
       });
-      const tsStr = fmtShortTime(rows[active].timestamp || rows[active].timestamp_utc);
-      if (showTip && seriesY.length) {
-        tipTitle.textContent = tsStr;
-        const maxChars = Math.max(tsStr.length, ...tipRows.map((r) => r.txt.textContent.length));
-        const boxW = Math.min(250, Math.max(138, maxChars * 6.8 + 26));
-        const boxH = 22 + seriesY.length * 15;
-        tipRect.setAttribute("width", boxW.toFixed(0));
-        tipRect.setAttribute("height", boxH.toFixed(0));
-        const tx = cx + boxW + 14 > width - pad.r ? Math.max(pad.l + 4, cx - boxW - 10) : cx + 10;
-        const ty = Math.max(pad.t + 2, Math.min(height - pad.b - boxH - 2, firstVisibleY - boxH / 2));
-        tipGroup.setAttribute("transform", `translate(${tx.toFixed(1)}, ${ty.toFixed(1)})`);
-        tipGroup.setAttribute("opacity", "1");
-      } else {
-        tipGroup.setAttribute("opacity", "0");
-      }
-      if (readoutEl) {
-        const parts = specs.map((s) => `${s.label} ${fmtNum(rows[active][s.key], s.digits ?? 2)}${s.unit ? " " + s.unit : ""}`);
-        readoutEl.textContent = `${tsStr} · ${parts.join(" ｜ ")}`;
-      }
+
+      const marker = el(svg, "line", { x1: xAt(0), x2: xAt(0), y1: pad.t, y2: height - pad.b, stroke: p.crosshair, "stroke-dasharray": "3 3", "stroke-width": 1.2 });
+      const dots = seriesY.map((s) => el(svg, "circle", { cx: xAt(0), cy: pad.t, r: 3.8, fill: s.color, stroke: p.labelBg, "stroke-width": 1.6, opacity: 0 }));
+      const tipGroup = el(svg, "g", { opacity: 0, "pointer-events": "none" });
+      const tipRect = el(tipGroup, "rect", { x: 0, y: 0, width: 170, height: 48, rx: 6, fill: p.labelBg, stroke: p.labelBorder, "stroke-width": 1, "fill-opacity": 0.94 });
+      const tipTitle = el(tipGroup, "text", { x: 8, y: 15, fill: p.axis, "font-size": 10.5, "font-family": "var(--font-mono)" }, "");
+      const tipRows = seriesY.map((s, idx) => {
+        const y = 30 + idx * 15;
+        const dot = el(tipGroup, "circle", { cx: 11, cy: y - 3.5, r: 3, fill: s.color });
+        const txt = el(tipGroup, "text", { x: 19, y, fill: p.text, "font-size": 11, "font-family": "var(--font-mono)" }, "");
+        return { dot, txt };
+      });
+
+      let active = 0;
+      const updateActive = (i, showTip = false) => {
+        active = Math.max(0, Math.min(rows.length - 1, i));
+        const cx = xAt(active);
+        marker.setAttribute("x1", cx);
+        marker.setAttribute("x2", cx);
+        let firstVisibleY = pad.t + 12;
+        let hasY = false;
+        seriesY.forEach((s, idx) => {
+          const v = s.vals[active];
+          if (v !== null && Number.isFinite(v)) {
+            const cy = s.yOf(v);
+            dots[idx].setAttribute("cx", cx);
+            dots[idx].setAttribute("cy", cy);
+            dots[idx].setAttribute("opacity", "1");
+            if (!hasY) { firstVisibleY = cy; hasY = true; }
+          } else {
+            dots[idx].setAttribute("opacity", "0");
+          }
+          const raw = rows[active][s.spec.key];
+          tipRows[idx].txt.textContent = `${s.spec.label}: ${fmtNum(raw, s.spec.digits ?? 2)}${s.spec.unit ? " " + s.spec.unit : ""}`;
+        });
+        const tsStr = fmtShortTime(rows[active].timestamp || rows[active].timestamp_utc);
+        if (showTip && seriesY.length) {
+          tipTitle.textContent = tsStr;
+          const maxW = Math.max(approxTextWidth(tsStr, 10.5), ...tipRows.map((r) => approxTextWidth(r.txt.textContent, 11)));
+          const boxW = Math.min(270, Math.max(146, maxW + 30));
+          const boxH = 22 + seriesY.length * 15;
+          tipRect.setAttribute("width", boxW.toFixed(0));
+          tipRect.setAttribute("height", boxH.toFixed(0));
+          const tx = cx + boxW + 14 > width - pad.r ? Math.max(pad.l + 4, cx - boxW - 10) : cx + 10;
+          const ty = Math.max(pad.t + 2, Math.min(height - pad.b - boxH - 2, firstVisibleY - boxH / 2));
+          tipGroup.setAttribute("transform", `translate(${tx.toFixed(1)}, ${ty.toFixed(1)})`);
+          tipGroup.setAttribute("opacity", "1");
+        } else {
+          tipGroup.setAttribute("opacity", "0");
+        }
+        if (readoutEl) {
+          const parts = specs.map((s) => `${s.label} ${fmtNum(rows[active][s.key], s.digits ?? 2)}${s.unit ? " " + s.unit : ""}`);
+          readoutEl.textContent = `${tsStr} · ${parts.join(" ｜ ")}`;
+        }
+      };
+
+      svg.setAttribute("tabindex", "0");
+      svg.onpointermove = svg.onclick = (e) => {
+        const pt = svg.createSVGPoint();
+        pt.x = e.clientX;
+        pt.y = e.clientY;
+        const ctm = svg.getScreenCTM();
+        if (!ctm) return;
+        const cursorX = pt.matrixTransform(ctm.inverse()).x;
+        let best = 0;
+        let bestDist = Infinity;
+        for (let i = 0; i < rows.length; i++) {
+          const dist = Math.abs(xAt(i) - cursorX);
+          if (dist < bestDist) { bestDist = dist; best = i; }
+        }
+        updateActive(best, true);
+      };
+      svg.onpointerleave = () => { tipGroup.setAttribute("opacity", "0"); };
+      svg.onkeydown = (e) => {
+        if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+          e.preventDefault();
+          updateActive(active + (e.key === "ArrowLeft" ? -1 : 1), true);
+        }
+      };
+      updateActive(0, false);
     };
 
-    svg.setAttribute("tabindex", "0");
-    svg.onpointermove = svg.onclick = (e) => {
-      const pt = svg.createSVGPoint();
-      pt.x = e.clientX;
-      pt.y = e.clientY;
-      const ctm = svg.getScreenCTM();
-      if (!ctm) return;
-      const cursorX = pt.matrixTransform(ctm.inverse()).x;
-      let best = 0;
-      let bestDist = Infinity;
-      for (let i = 0; i < rows.length; i++) {
-        const dist = Math.abs(xAt(i) - cursorX);
-        if (dist < bestDist) { bestDist = dist; best = i; }
-      }
-      updateActive(best, true);
-    };
-    svg.onpointerleave = () => { tipGroup.setAttribute("opacity", "0"); };
-    svg.onkeydown = (e) => {
-      if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
-        e.preventDefault();
-        updateActive(active + (e.key === "ArrowLeft" ? -1 : 1), true);
-      }
-    };
-    updateActive(0, false);
+    const init = measureBox(svg, options.width || 920, options.height || 260);
+    draw(init.width, init.height);
+    bindAutoRedraw(svg, draw, init.width, init.height);
   }
 
   /**
-   * 渲染预测 vs 实测散点图（含 y=x 理想参考线，直观检验模型拟合度与未知限电削顶偏差）
+   * 渲染预测 vs 实测散点图（含 y=x 理想参考线，1:1 容器像素自适应）
    */
   function renderScatterChart(svg, points, options = {}) {
     if (!svg) return;
-    const p = palette();
-    const width = options.width || 440;
-    const height = options.height || 230;
-    const pad = { l: 48, r: 16, t: 22, b: 30 };
-    svg.replaceChildren();
-    svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
-    if (!points || !points.length) {
-      el(svg, "text", { x: width / 2, y: height / 2, fill: p.axis, "font-size": 12, "text-anchor": "middle" }, "—");
-      return;
-    }
-    const vals = points.flatMap((pt) => [pt.actual, pt.predicted]).filter(Number.isFinite);
-    let minV = Math.min(...vals);
-    let maxV = Math.max(...vals);
-    if (minV > 0) minV = 0;
-    if (maxV === minV) maxV += 1;
-    const xOf = (v) => pad.l + ((width - pad.l - pad.r) * (v - minV)) / (maxV - minV);
-    const yOf = (v) => pad.t + ((height - pad.t - pad.b) * (1 - (v - minV) / (maxV - minV)));
+    const draw = (forcedW, forcedH) => {
+      const p = palette();
+      const box = forcedW && forcedH ? { width: forcedW, height: forcedH } : measureBox(svg, options.width || 440, options.height || 230);
+      const width = box.width;
+      const height = box.height;
+      const pad = { l: 48, r: 16, t: 22, b: 26 };
+      svg.replaceChildren();
+      svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
+      if (!points || !points.length) {
+        el(svg, "text", { x: width / 2, y: height / 2, fill: p.axis, "font-size": 12, "text-anchor": "middle" }, "—");
+        return;
+      }
+      const vals = points.flatMap((pt) => [pt.actual, pt.predicted]).filter(Number.isFinite);
+      let minV = Math.min(...vals);
+      let maxV = Math.max(...vals);
+      if (minV > 0) minV = 0;
+      if (maxV === minV) maxV += 1;
+      const xOf = (v) => pad.l + ((width - pad.l - pad.r) * (v - minV)) / (maxV - minV);
+      const yOf = (v) => pad.t + ((height - pad.t - pad.b) * (1 - (v - minV) / (maxV - minV)));
 
-    for (let i = 0; i <= 4; i++) {
-      const v = minV + ((maxV - minV) * i) / 4;
-      const y = yOf(v);
-      el(svg, "line", { x1: pad.l, x2: width - pad.r, y1: y, y2: y, stroke: p.grid, "stroke-dasharray": "3 4" });
-      el(svg, "text", { x: pad.l - 6, y: y + 4, fill: p.axis, "font-size": 10, "text-anchor": "end", "font-family": "var(--font-mono)" }, fmtNum(v, 1));
-    }
-    // y = x 理想对角线
-    el(svg, "line", { x1: xOf(minV), y1: yOf(minV), x2: xOf(maxV), y2: yOf(maxV), stroke: p.warn, "stroke-dasharray": "4 4", "stroke-width": 1.5 });
-    el(svg, "text", { x: pad.l, y: 14, fill: p.axis, "font-size": 10.5 }, options.title || "预测 vs 实测 (y=x)");
+      const steps = height < 140 ? 3 : 4;
+      for (let i = 0; i <= steps; i++) {
+        const v = minV + ((maxV - minV) * i) / steps;
+        const y = yOf(v);
+        el(svg, "line", { x1: pad.l, x2: width - pad.r, y1: y, y2: y, stroke: p.grid, "stroke-dasharray": "3 4" });
+        el(svg, "text", { x: pad.l - 6, y: y + 4, fill: p.axis, "font-size": 10.5, "text-anchor": "end", "font-family": "var(--font-mono)" }, fmtNum(v, 1));
+      }
+      el(svg, "line", { x1: xOf(minV), y1: yOf(minV), x2: xOf(maxV), y2: yOf(maxV), stroke: p.warn, "stroke-dasharray": "4 4", "stroke-width": 1.5 });
+      el(svg, "text", { x: pad.l, y: 14, fill: p.axis, "font-size": 11 }, options.title || "预测 vs 实测 (y=x)");
 
-    points.forEach((pt) => {
-      if (!Number.isFinite(pt.actual) || !Number.isFinite(pt.predicted)) return;
-      const cx = xOf(pt.actual);
-      const cy = yOf(pt.predicted);
-      el(svg, "circle", { cx, cy, r: 5.5, fill: p.c1, "fill-opacity": 0.14 });
-      const dot = el(svg, "circle", { cx, cy, r: 3.1, fill: p.c1, "fill-opacity": 0.84, stroke: p.labelBg, "stroke-width": 0.7 });
-      el(dot, "title", {}, `实测 ${fmtNum(pt.actual, 2)} / 预测 ${fmtNum(pt.predicted, 2)}`);
-    });
+      points.forEach((pt) => {
+        if (!Number.isFinite(pt.actual) || !Number.isFinite(pt.predicted)) return;
+        const cx = xOf(pt.actual);
+        const cy = yOf(pt.predicted);
+        el(svg, "circle", { cx, cy, r: 5, fill: p.c1, "fill-opacity": 0.14 });
+        const dot = el(svg, "circle", { cx, cy, r: 3, fill: p.c1, "fill-opacity": 0.84, stroke: p.labelBg, "stroke-width": 0.7 });
+        el(dot, "title", {}, `实测 ${fmtNum(pt.actual, 2)} / 预测 ${fmtNum(pt.predicted, 2)}`);
+      });
+    };
+    const init = measureBox(svg, options.width || 440, options.height || 230);
+    draw(init.width, init.height);
+    bindAutoRedraw(svg, draw, init.width, init.height);
   }
 
   /**
-   * 渲染正负残差柱状图（渐变偏差分布可视化）
+   * 渲染正负残差柱状图（渐变偏差分布可视化，1:1 容器像素自适应）
    */
   function renderResidualBarChart(svg, points, options = {}) {
     if (!svg) return;
-    const p = palette();
-    const width = options.width || 440;
-    const height = options.height || 230;
-    const pad = { l: 48, r: 14, t: 22, b: 26 };
-    svg.replaceChildren();
-    svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
-    if (!points || !points.length) {
-      el(svg, "text", { x: width / 2, y: height / 2, fill: p.axis, "font-size": 12, "text-anchor": "middle" }, "—");
-      return;
-    }
-    const errs = points.map((pt) => Number(pt.error || 0));
-    const maxAbs = Math.max(...errs.map(Math.abs), 1);
-    const midY = pad.t + (height - pad.t - pad.b) / 2;
-    const halfH = (height - pad.t - pad.b) / 2;
-    const step = (width - pad.l - pad.r) / Math.max(points.length, 1);
-    const barW = Math.max(2, step * 0.68);
+    const draw = (forcedW, forcedH) => {
+      const p = palette();
+      const box = forcedW && forcedH ? { width: forcedW, height: forcedH } : measureBox(svg, options.width || 440, options.height || 230);
+      const width = box.width;
+      const height = box.height;
+      const pad = { l: 48, r: 14, t: 22, b: 22 };
+      svg.replaceChildren();
+      svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
+      if (!points || !points.length) {
+        el(svg, "text", { x: width / 2, y: height / 2, fill: p.axis, "font-size": 12, "text-anchor": "middle" }, "—");
+        return;
+      }
+      const errs = points.map((pt) => Number(pt.error || 0));
+      const maxAbs = Math.max(...errs.map(Math.abs), 1);
+      const midY = pad.t + (height - pad.t - pad.b) / 2;
+      const halfH = (height - pad.t - pad.b) / 2;
+      const step = (width - pad.l - pad.r) / Math.max(points.length, 1);
+      const barW = Math.max(2, step * 0.68);
 
-    el(svg, "line", { x1: pad.l, x2: width - pad.r, y1: pad.t, y2: pad.t, stroke: p.grid, "stroke-dasharray": "3 4" });
-    el(svg, "line", { x1: pad.l, x2: width - pad.r, y1: height - pad.b, y2: height - pad.b, stroke: p.grid, "stroke-dasharray": "3 4" });
-    el(svg, "line", { x1: pad.l, x2: width - pad.r, y1: midY, y2: midY, stroke: p.axis, "stroke-width": 1.1 });
-    el(svg, "text", { x: pad.l - 6, y: pad.t + 6, fill: p.axis, "font-size": 10, "text-anchor": "end", "font-family": "var(--font-mono)" }, `+${fmtNum(maxAbs, 1)}`);
-    el(svg, "text", { x: pad.l - 6, y: height - pad.b, fill: p.axis, "font-size": 10, "text-anchor": "end", "font-family": "var(--font-mono)" }, `-${fmtNum(maxAbs, 1)}`);
-    el(svg, "text", { x: pad.l, y: 14, fill: p.axis, "font-size": 10.5 }, options.title || "残差分布 (预测 - 实测)");
+      el(svg, "line", { x1: pad.l, x2: width - pad.r, y1: pad.t, y2: pad.t, stroke: p.grid, "stroke-dasharray": "3 4" });
+      el(svg, "line", { x1: pad.l, x2: width - pad.r, y1: height - pad.b, y2: height - pad.b, stroke: p.grid, "stroke-dasharray": "3 4" });
+      el(svg, "line", { x1: pad.l, x2: width - pad.r, y1: midY, y2: midY, stroke: p.axis, "stroke-width": 1.1 });
+      el(svg, "text", { x: pad.l - 6, y: pad.t + 5, fill: p.axis, "font-size": 10.5, "text-anchor": "end", "font-family": "var(--font-mono)" }, `+${fmtNum(maxAbs, 1)}`);
+      el(svg, "text", { x: pad.l - 6, y: height - pad.b, fill: p.axis, "font-size": 10.5, "text-anchor": "end", "font-family": "var(--font-mono)" }, `-${fmtNum(maxAbs, 1)}`);
+      el(svg, "text", { x: pad.l, y: 14, fill: p.axis, "font-size": 11 }, options.title || "残差分布 (预测 - 实测)");
 
-    errs.forEach((err, idx) => {
-      const h = (Math.abs(err) / maxAbs) * (halfH - 4);
-      const x = pad.l + idx * step + (step - barW) / 2;
-      const y = err >= 0 ? midY - h : midY;
-      const rect = el(svg, "rect", { x, y, width: barW, height: Math.max(1.2, h), fill: err >= 0 ? p.warn : p.c1, "fill-opacity": 0.86, rx: 1.5, class: "chart-anim-bar" });
-      el(rect, "title", {}, `偏差 ${err >= 0 ? "+" : ""}${fmtNum(err, 3)}`);
-    });
+      errs.forEach((err, idx) => {
+        const h = (Math.abs(err) / maxAbs) * Math.max(4, halfH - 4);
+        const x = pad.l + idx * step + (step - barW) / 2;
+        const y = err >= 0 ? midY - h : midY;
+        const rect = el(svg, "rect", { x, y, width: barW, height: Math.max(1.2, h), fill: err >= 0 ? p.warn : p.c1, "fill-opacity": 0.86, rx: 1.5, class: "chart-anim-bar" });
+        el(rect, "title", {}, `偏差 ${err >= 0 ? "+" : ""}${fmtNum(err, 3)}`);
+      });
+    };
+    const init = measureBox(svg, options.width || 440, options.height || 230);
+    draw(init.width, init.height);
+    bindAutoRedraw(svg, draw, init.width, init.height);
   }
 
   /**
-   * 渲染多模型指标横向条形对比图（带轨道槽、渐变发光条与高光端帽）
+   * 渲染多模型指标横向条形对比图（1:1 容器像素自适应 + 动态左右留白防截断）
    */
   function renderCompareBars(svg, items, options = {}) {
     if (!svg) return;
-    const p = palette();
-    const width = options.width || 440;
-    const height = options.height || 180;
-    const pad = { l: 120, r: 64, t: 14, b: 14 };
-    svg.replaceChildren();
-    svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
-    if (!items || !items.length) {
-      el(svg, "text", { x: width / 2, y: height / 2, fill: p.axis, "font-size": 12, "text-anchor": "middle" }, "—");
-      return;
-    }
-    const maxV = Math.max(...items.map((it) => Number(it.value || 0)), 1e-6);
-    const rowH = (height - pad.t - pad.b) / items.length;
-    const colors = [p.c1, p.c2, p.c3, p.c5, p.accent];
-    const trackW = width - pad.l - pad.r;
-    const defs = el(svg, "defs");
-
-    items.forEach((it, idx) => {
-      const y = pad.t + idx * rowH + rowH * 0.22;
-      const bh = Math.max(10, Math.min(18, rowH * 0.56));
-      const baseCol = it.highlight ? p.ok : colors[idx % colors.length];
-      const gid = `cb-${idx}-${Math.random().toString(36).slice(2, 6)}`;
-      const lg = el(defs, "linearGradient", { id: gid, x1: "0", y1: "0", x2: "1", y2: "0" });
-      el(lg, "stop", { offset: "0%", "stop-color": baseCol, "stop-opacity": "0.52" });
-      el(lg, "stop", { offset: "100%", "stop-color": baseCol, "stop-opacity": "0.96" });
-
-      const w = (trackW * Math.max(0, Number(it.value || 0))) / maxV;
-      el(svg, "text", { x: pad.l - 8, y: y + bh * 0.74, fill: it.highlight ? p.ok : p.text, "font-size": 11, "font-weight": it.highlight ? 700 : 500, "text-anchor": "end" }, it.label);
-      el(svg, "rect", { x: pad.l, y, width: trackW, height: bh, rx: bh / 2, fill: p.grid, "fill-opacity": 0.45 });
-      const bar = el(svg, "rect", { x: pad.l, y, width: Math.max(4, w), height: bh, rx: bh / 2, fill: `url(#${gid})` });
-      el(bar, "title", {}, `${it.label}: ${fmtNum(it.value, options.digits ?? 2)}${options.unit ? " " + options.unit : ""}`);
-      if (w > 6) {
-        el(svg, "circle", { cx: pad.l + w - bh / 2, cy: y + bh / 2, r: Math.max(2, bh * 0.28), fill: "#ffffff", "fill-opacity": 0.85 });
+    const draw = (forcedW, forcedH) => {
+      const p = palette();
+      const box = forcedW && forcedH ? { width: forcedW, height: forcedH } : measureBox(svg, options.width || 520, options.height || 180);
+      const width = box.width;
+      const height = box.height;
+      svg.replaceChildren();
+      svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
+      if (!items || !items.length) {
+        el(svg, "text", { x: width / 2, y: height / 2, fill: p.axis, "font-size": 12, "text-anchor": "middle" }, "—");
+        return;
       }
-      el(svg, "text", { x: pad.l + trackW + 7, y: y + bh * 0.74, fill: it.highlight ? p.ok : p.text, "font-size": 11, "font-weight": it.highlight ? 700 : 500, "font-family": "var(--font-mono)" }, `${fmtNum(it.value, options.digits ?? 2)}${options.unit ? " " + options.unit : ""}`);
-    });
+      const digits = options.digits ?? 2;
+      const unitStr = options.unit ? " " + options.unit : "";
+      const valTexts = items.map((it) => `${fmtNum(it.value, digits)}${unitStr}`);
+      const fontSize = height / items.length < 18 ? 10.5 : 11.5;
+      const maxLblW = Math.max(...items.map((it) => approxTextWidth(it.label, fontSize)));
+      const maxValW = Math.max(...valTexts.map((v) => approxTextWidth(v, fontSize)));
+      const padL = Math.round(Math.max(88, Math.min(width * 0.34, maxLblW + 16)));
+      const padR = Math.round(Math.max(62, Math.min(width * 0.28, maxValW + 16)));
+      const pad = { l: padL, r: padR, t: 8, b: 8 };
+
+      const maxV = Math.max(...items.map((it) => Number(it.value || 0)), 1e-6);
+      const rowH = Math.max(15, (height - pad.t - pad.b) / items.length);
+      const colors = [p.c1, p.c2, p.c3, p.c5, p.accent];
+      const trackW = Math.max(40, width - pad.l - pad.r);
+      const defs = el(svg, "defs");
+
+      items.forEach((it, idx) => {
+        const bh = Math.max(7, Math.min(13, rowH * 0.52));
+        const cy = pad.t + idx * rowH + rowH / 2;
+        const y = cy - bh / 2;
+        const baseCol = it.highlight ? p.ok : colors[idx % colors.length];
+        const gid = `cb-${idx}-${Math.random().toString(36).slice(2, 6)}`;
+        const lg = el(defs, "linearGradient", { id: gid, x1: "0", y1: "0", x2: "1", y2: "0" });
+        el(lg, "stop", { offset: "0%", "stop-color": baseCol, "stop-opacity": "0.52" });
+        el(lg, "stop", { offset: "100%", "stop-color": baseCol, "stop-opacity": "0.96" });
+
+        const w = (trackW * Math.max(0, Number(it.value || 0))) / maxV;
+        el(svg, "text", { x: pad.l - 10, y: cy + fontSize * 0.35, fill: it.highlight ? p.ok : p.text, "font-size": fontSize, "font-weight": it.highlight ? 700 : 500, "text-anchor": "end" }, it.label);
+        el(svg, "rect", { x: pad.l, y, width: trackW, height: bh, rx: bh / 2, fill: p.grid, "fill-opacity": 0.45 });
+        const bar = el(svg, "rect", { x: pad.l, y, width: Math.max(4, w), height: bh, rx: bh / 2, fill: `url(#${gid})` });
+        el(bar, "title", {}, `${it.label}: ${valTexts[idx]}`);
+        if (w > bh) {
+          el(svg, "circle", { cx: pad.l + w - bh / 2, cy, r: Math.max(1.8, bh * 0.28), fill: "#ffffff", "fill-opacity": 0.85 });
+        }
+        el(svg, "text", { x: width - 6, y: cy + fontSize * 0.35, fill: it.highlight ? p.ok : p.text, "font-size": fontSize, "font-weight": it.highlight ? 700 : 500, "text-anchor": "end", "font-family": "var(--font-mono)" }, valTexts[idx]);
+      });
+    };
+    const init = measureBox(svg, options.width || 520, options.height || 180);
+    draw(init.width, init.height);
+    bindAutoRedraw(svg, draw, init.width, init.height);
   }
 
   /**
-   * 渲染动态全息半圆弧形仪表盘（双轨雷达刻度 + 发光渐变弧 + 端点头灯）
+   * 渲染动态全息半圆弧形仪表盘（1:1 容器像素自适应：外圈雷达刻度 + 发光渐变弧 + 端点头灯）
    */
   function renderGauge(svg, value, options = {}) {
     if (!svg) return;
-    const p = palette();
-    const width = options.width || 180;
-    const height = options.height || 112;
-    const max = options.max || 100;
-    const numVal = Number.isFinite(Number(value)) ? Math.max(0, Math.min(max, Number(value))) : 0;
-    const ratio = numVal / max;
-    svg.replaceChildren();
-    svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
+    const draw = (forcedW, forcedH) => {
+      const p = palette();
+      const box = forcedW && forcedH ? { width: forcedW, height: forcedH } : measureBox(svg, options.width || 180, options.height || 92);
+      const width = box.width;
+      const height = box.height;
+      const max = options.max || 100;
+      const numVal = Number.isFinite(Number(value)) ? Math.max(0, Math.min(max, Number(value))) : 0;
+      const ratio = numVal / max;
+      svg.replaceChildren();
+      svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
 
-    const cx = width / 2;
-    const cy = height - 18;
-    const r = Math.min(width * 0.39, height - 30);
-    const outerR = r + 7;
-    const arcLen = Math.PI * r;
-    const d = `M ${(cx - r).toFixed(1)} ${cy} A ${r} ${r} 0 0 1 ${(cx + r).toFixed(1)} ${cy}`;
-    const dOuter = `M ${(cx - outerR).toFixed(1)} ${cy} A ${outerR} ${outerR} 0 0 1 ${(cx + outerR).toFixed(1)} ${cy}`;
-    const color = options.color || (ratio >= 0.85 ? p.ok : ratio >= 0.5 ? p.c1 : p.warn);
+      const cx = width / 2;
+      const hasLabel = Boolean(options.label);
+      const cy = height - (hasLabel ? 18 : 10);
+      const r = Math.max(24, Math.min(width * 0.38, cy - 12));
+      const outerR = r + 6;
+      const strokeW = Math.max(6, Math.min(9, r * 0.16));
+      const arcLen = Math.PI * r;
+      const d = `M ${(cx - r).toFixed(1)} ${cy} A ${r} ${r} 0 0 1 ${(cx + r).toFixed(1)} ${cy}`;
+      const dOuter = `M ${(cx - outerR).toFixed(1)} ${cy} A ${outerR} ${outerR} 0 0 1 ${(cx + outerR).toFixed(1)} ${cy}`;
+      const color = options.color || (ratio >= 0.85 ? p.ok : ratio >= 0.5 ? p.c1 : p.warn);
 
-    const defs = el(svg, "defs");
-    const gid = `gg-${Math.random().toString(36).slice(2, 7)}`;
-    const lg = el(defs, "linearGradient", { id: gid, x1: "0", y1: "0", x2: "1", y2: "0" });
-    el(lg, "stop", { offset: "0%", "stop-color": p.accent, "stop-opacity": "0.82" });
-    el(lg, "stop", { offset: "100%", "stop-color": color, "stop-opacity": "1" });
+      const defs = el(svg, "defs");
+      const gid = `gg-${Math.random().toString(36).slice(2, 7)}`;
+      const lg = el(defs, "linearGradient", { id: gid, x1: "0", y1: "0", x2: "1", y2: "0" });
+      el(lg, "stop", { offset: "0%", "stop-color": p.accent, "stop-opacity": "0.82" });
+      el(lg, "stop", { offset: "100%", "stop-color": color, "stop-opacity": "1" });
 
-    // 外圈科幻雷达细刻度弧
-    el(svg, "path", { d: dOuter, fill: "none", stroke: color, "stroke-width": 1.3, "stroke-dasharray": "4 5", opacity: 0.45 });
-    // 内轨底槽
-    el(svg, "path", { d, fill: "none", stroke: p.grid, "stroke-width": 9, "stroke-linecap": "round" });
-    // 发光弧晕
-    const glowNode = el(svg, "path", {
-      d, fill: "none", stroke: color, "stroke-width": 13, "stroke-linecap": "round", opacity: 0.16,
-      "stroke-dasharray": `0 ${arcLen.toFixed(1)}`, class: "chart-anim-gauge",
-    });
-    const arcNode = el(svg, "path", {
-      d, fill: "none", stroke: `url(#${gid})`, "stroke-width": 9, "stroke-linecap": "round",
-      "stroke-dasharray": `0 ${arcLen.toFixed(1)}`, class: "chart-anim-gauge",
-    });
-    requestAnimationFrame(() => {
-      const dash = `${(arcLen * ratio).toFixed(1)} ${arcLen.toFixed(1)}`;
-      glowNode.setAttribute("stroke-dasharray", dash);
-      arcNode.setAttribute("stroke-dasharray", dash);
-    });
-    // 末端指示光珠
-    const theta = Math.PI * (1 - ratio);
-    const tipX = cx + r * Math.cos(theta);
-    const tipY = cy - r * Math.sin(theta);
-    el(svg, "circle", { cx: tipX.toFixed(1), cy: tipY.toFixed(1), r: 3.3, fill: "#ffffff", stroke: color, "stroke-width": 1.8 });
+      el(svg, "path", { d: dOuter, fill: "none", stroke: color, "stroke-width": 1.2, "stroke-dasharray": "4 5", opacity: 0.45 });
+      el(svg, "path", { d, fill: "none", stroke: p.grid, "stroke-width": strokeW, "stroke-linecap": "round" });
+      const glowNode = el(svg, "path", {
+        d, fill: "none", stroke: color, "stroke-width": strokeW + 4, "stroke-linecap": "round", opacity: 0.16,
+        "stroke-dasharray": `0 ${arcLen.toFixed(1)}`, class: "chart-anim-gauge",
+      });
+      const arcNode = el(svg, "path", {
+        d, fill: "none", stroke: `url(#${gid})`, "stroke-width": strokeW, "stroke-linecap": "round",
+        "stroke-dasharray": `0 ${arcLen.toFixed(1)}`, class: "chart-anim-gauge",
+      });
+      requestAnimationFrame(() => {
+        const dash = `${(arcLen * ratio).toFixed(1)} ${arcLen.toFixed(1)}`;
+        glowNode.setAttribute("stroke-dasharray", dash);
+        arcNode.setAttribute("stroke-dasharray", dash);
+      });
+      const theta = Math.PI * (1 - ratio);
+      const tipX = cx + r * Math.cos(theta);
+      const tipY = cy - r * Math.sin(theta);
+      el(svg, "circle", { cx: tipX.toFixed(1), cy: tipY.toFixed(1), r: Math.max(2.6, strokeW * 0.36), fill: "#ffffff", stroke: color, "stroke-width": 1.6 });
 
-    el(svg, "text", { x: cx, y: cy - 16, fill: p.text, "font-size": 19.5, "font-weight": 800, "text-anchor": "middle", "font-family": "var(--font-mono)" },
-      value == null ? "—" : `${fmtNum(numVal, options.digits ?? 1)}${options.unit || "%"}`);
-    if (options.label) {
-      el(svg, "text", { x: cx, y: cy + 6, fill: p.axis, "font-size": 10.5, "text-anchor": "middle" }, options.label);
-    }
+      const valSize = Math.max(14, Math.min(18, Math.round(r * 0.34)));
+      el(svg, "text", { x: cx, y: cy - Math.max(8, r * 0.2), fill: p.text, "font-size": valSize, "font-weight": 800, "text-anchor": "middle", "font-family": "var(--font-mono)" },
+        value == null ? "—" : `${fmtNum(numVal, options.digits ?? 1)}${options.unit || "%"}`);
+      if (hasLabel) {
+        el(svg, "text", { x: cx, y: height - 4, fill: p.axis, "font-size": 11, "text-anchor": "middle" }, options.label);
+      }
+    };
+    const init = measureBox(svg, options.width || 180, options.height || 92);
+    draw(init.width, init.height);
+    bindAutoRedraw(svg, draw, init.width, init.height);
   }
 
   /**
-   * 渲染环形构成图（带外圈刻度雷达环与分段发光弧）
+   * 渲染环形构成图（1:1 容器像素自适应：带外圈刻度雷达环与右侧动态对齐图例）
    */
   function renderDonut(svg, segments, options = {}) {
     if (!svg) return;
-    const p = palette();
-    const width = options.width || 240;
-    const height = options.height || 136;
-    svg.replaceChildren();
-    svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
-    const total = (segments || []).reduce((s, it) => s + Math.max(0, Number(it.value || 0)), 0);
-    const cx = 66;
-    const cy = height / 2;
-    const r = Math.min(44, height / 2 - 14);
-    const circ = 2 * Math.PI * r;
-    const colors = [p.c1, p.c2, p.c3, p.c5, p.c4];
+    const draw = (forcedW, forcedH) => {
+      const p = palette();
+      const box = forcedW && forcedH ? { width: forcedW, height: forcedH } : measureBox(svg, options.width || 240, options.height || 136);
+      const width = box.width;
+      const height = box.height;
+      svg.replaceChildren();
+      svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
+      const total = (segments || []).reduce((s, it) => s + Math.max(0, Number(it.value || 0)), 0);
+      const r = Math.max(24, Math.min(44, height / 2 - 14, width * 0.19));
+      const cx = Math.max(r + 16, Math.min(width * 0.28, r + 26));
+      const cy = height / 2;
+      const ringW = Math.max(9, Math.min(13, r * 0.3));
+      const circ = 2 * Math.PI * r;
+      const colors = [p.c1, p.c2, p.c3, p.c5, p.c4];
 
-    el(svg, "circle", { cx, cy, r: r + 8, fill: "none", stroke: p.accent, "stroke-width": 1, "stroke-dasharray": "3 5", opacity: 0.4 });
-    el(svg, "circle", { cx, cy, r, fill: "none", stroke: p.grid, "stroke-width": 13 });
-    let offset = 0;
-    (segments || []).forEach((seg, idx) => {
-      const val = Math.max(0, Number(seg.value || 0));
-      const len = total > 0 ? (val / total) * circ : 0;
-      const color = seg.color || colors[idx % colors.length];
-      if (len > 0.5) {
-        const arc = el(svg, "circle", {
-          cx, cy, r, fill: "none", stroke: color, "stroke-width": 13,
-          "stroke-dasharray": `${Math.max(0.5, len - 1.2).toFixed(1)} ${(circ - Math.max(0.5, len - 1.2)).toFixed(1)}`,
-          "stroke-dashoffset": (-offset).toFixed(1),
-          transform: `rotate(-90 ${cx} ${cy})`,
-          class: "chart-anim-gauge",
-        });
-        el(arc, "title", {}, `${seg.label}: ${fmtNum(val, options.digits ?? 0)}${seg.unit ? " " + seg.unit : ""} (${total > 0 ? ((val / total) * 100).toFixed(1) : 0}%)`);
-      }
-      offset += len;
-      const ly = 24 + idx * 24;
-      el(svg, "rect", { x: 130, y: ly - 8, width: 9, height: 9, rx: 3, fill: color });
-      el(svg, "text", { x: 144, y: ly, fill: p.axis, "font-size": 10.5 }, seg.label);
-      el(svg, "text", { x: width - 6, y: ly, fill: p.text, "font-size": 10.5, "font-weight": 600, "text-anchor": "end", "font-family": "var(--font-mono)" },
-        `${fmtNum(val, options.digits ?? 0)}${seg.unit ? " " + seg.unit : ""}`);
-    });
-    el(svg, "text", { x: cx, y: cy - 2, fill: p.text, "font-size": 13.5, "font-weight": 800, "text-anchor": "middle", "font-family": "var(--font-mono)" },
-      total > 0 ? fmtNum(total, options.digits ?? 0) : "—");
-    el(svg, "text", { x: cx, y: cy + 12, fill: p.axis, "font-size": 9.5, "text-anchor": "middle" }, options.centerLabel || "kW");
+      el(svg, "circle", { cx, cy, r: r + 7, fill: "none", stroke: p.accent, "stroke-width": 1, "stroke-dasharray": "3 5", opacity: 0.4 });
+      el(svg, "circle", { cx, cy, r, fill: "none", stroke: p.grid, "stroke-width": ringW });
+      let offset = 0;
+      const segList = segments || [];
+      const rowStep = Math.max(18, Math.min(24, (height - 20) / Math.max(segList.length, 1)));
+      const startY = cy - ((segList.length - 1) * rowStep) / 2 + 4;
+      const legX = cx + r + 20;
+
+      segList.forEach((seg, idx) => {
+        const val = Math.max(0, Number(seg.value || 0));
+        const len = total > 0 ? (val / total) * circ : 0;
+        const color = seg.color || colors[idx % colors.length];
+        if (len > 0.5) {
+          const arc = el(svg, "circle", {
+            cx, cy, r, fill: "none", stroke: color, "stroke-width": ringW,
+            "stroke-dasharray": `${Math.max(0.5, len - 1.2).toFixed(1)} ${(circ - Math.max(0.5, len - 1.2)).toFixed(1)}`,
+            "stroke-dashoffset": (-offset).toFixed(1),
+            transform: `rotate(-90 ${cx} ${cy})`,
+            class: "chart-anim-gauge",
+          });
+          el(arc, "title", {}, `${seg.label}: ${fmtNum(val, options.digits ?? 0)}${seg.unit ? " " + seg.unit : ""} (${total > 0 ? ((val / total) * 100).toFixed(1) : 0}%)`);
+        }
+        offset += len;
+        const ly = startY + idx * rowStep;
+        el(svg, "rect", { x: legX, y: ly - 8, width: 9, height: 9, rx: 3, fill: color });
+        el(svg, "text", { x: legX + 14, y: ly, fill: p.axis, "font-size": 11.5 }, seg.label);
+        el(svg, "text", { x: width - 8, y: ly, fill: p.text, "font-size": 11.5, "font-weight": 600, "text-anchor": "end", "font-family": "var(--font-mono)" },
+          `${fmtNum(val, options.digits ?? 0)}${seg.unit ? " " + seg.unit : ""}`);
+      });
+      el(svg, "text", { x: cx, y: cy - 1, fill: p.text, "font-size": 14, "font-weight": 800, "text-anchor": "middle", "font-family": "var(--font-mono)" },
+        total > 0 ? fmtNum(total, options.digits ?? 0) : "—");
+      el(svg, "text", { x: cx, y: cy + 13, fill: p.axis, "font-size": 10.5, "text-anchor": "middle" }, options.centerLabel || "kW");
+    };
+    const init = measureBox(svg, options.width || 240, options.height || 136);
+    draw(init.width, init.height);
+    bindAutoRedraw(svg, draw, init.width, init.height);
   }
 
   /**
-   * 渲染分组/堆叠垂直柱状图（渐变柱体 + 顶端高光帽 + 悬停动态数值浮标）
+   * 渲染分组/堆叠垂直柱状图（1:1 容器像素自适应：渐变柱体 + 顶端高光帽 + 悬停数值）
    */
   function renderColumnChart(svg, categories, seriesList, options = {}) {
     if (!svg) return;
-    const p = palette();
-    const width = options.width || 480;
-    const height = options.height || 180;
-    const pad = { l: 46, r: 12, t: 22, b: 26 };
-    svg.replaceChildren();
-    svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
-    if (!categories || !categories.length || !seriesList || !seriesList.length) {
-      el(svg, "text", { x: width / 2, y: height / 2, fill: p.axis, "font-size": 12, "text-anchor": "middle" }, "—");
-      return;
-    }
-    const colors = [p.c1, p.c2, p.c3, p.c5, p.c4];
-    const stacked = Boolean(options.stacked);
-    let maxV = 1;
-    if (stacked) {
-      for (let i = 0; i < categories.length; i++) {
-        const sum = seriesList.reduce((acc, s) => acc + Math.max(0, Number(s.values[i] || 0)), 0);
-        if (sum > maxV) maxV = sum;
+    const draw = (forcedW, forcedH) => {
+      const p = palette();
+      const box = forcedW && forcedH ? { width: forcedW, height: forcedH } : measureBox(svg, options.width || 520, options.height || 180);
+      const width = box.width;
+      const height = box.height;
+      const pad = { l: 48, r: 14, t: 22, b: 26 };
+      svg.replaceChildren();
+      svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
+      if (!categories || !categories.length || !seriesList || !seriesList.length) {
+        el(svg, "text", { x: width / 2, y: height / 2, fill: p.axis, "font-size": 12, "text-anchor": "middle" }, "—");
+        return;
       }
-    } else {
-      for (const s of seriesList) {
-        for (const v of s.values) {
-          if (Number.isFinite(Number(v)) && Number(v) > maxV) maxV = Number(v);
+      const colors = [p.c1, p.c2, p.c3, p.c5, p.c4];
+      const stacked = Boolean(options.stacked);
+      let maxV = 1;
+      if (stacked) {
+        for (let i = 0; i < categories.length; i++) {
+          const sum = seriesList.reduce((acc, s) => acc + Math.max(0, Number(s.values[i] || 0)), 0);
+          if (sum > maxV) maxV = sum;
+        }
+      } else {
+        for (const s of seriesList) {
+          for (const v of s.values) {
+            if (Number.isFinite(Number(v)) && Number(v) > maxV) maxV = Number(v);
+          }
         }
       }
-    }
-    maxV *= 1.12;
-    const plotH = height - pad.t - pad.b;
-    const plotW = width - pad.l - pad.r;
-    const yOf = (v) => pad.t + plotH * (1 - Math.max(0, v) / maxV);
+      maxV *= 1.12;
+      const plotH = Math.max(24, height - pad.t - pad.b);
+      const plotW = Math.max(40, width - pad.l - pad.r);
+      const yOf = (v) => pad.t + plotH * (1 - Math.max(0, v) / maxV);
 
-    const defs = el(svg, "defs");
-    const gradIds = seriesList.map((s, si) => {
-      const col = s.color || colors[si % colors.length];
-      const gid = `col-${si}-${Math.random().toString(36).slice(2, 6)}`;
-      const lg = el(defs, "linearGradient", { id: gid, x1: "0", y1: "0", x2: "0", y2: "1" });
-      el(lg, "stop", { offset: "0%", "stop-color": col, "stop-opacity": "0.96" });
-      el(lg, "stop", { offset: "100%", "stop-color": col, "stop-opacity": "0.42" });
-      return { gid, col };
-    });
+      const defs = el(svg, "defs");
+      const gradIds = seriesList.map((s, si) => {
+        const col = s.color || colors[si % colors.length];
+        const gid = `col-${si}-${Math.random().toString(36).slice(2, 6)}`;
+        const lg = el(defs, "linearGradient", { id: gid, x1: "0", y1: "0", x2: "0", y2: "1" });
+        el(lg, "stop", { offset: "0%", "stop-color": col, "stop-opacity": "0.96" });
+        el(lg, "stop", { offset: "100%", "stop-color": col, "stop-opacity": "0.42" });
+        return { gid, col };
+      });
 
-    if (options.unit) el(svg, "text", { x: pad.l, y: 13, fill: p.axis, "font-size": 10.5 }, options.unit);
-    for (let i = 0; i <= 3; i++) {
-      const y = pad.t + (plotH * i) / 3;
-      const v = maxV * (1 - i / 3);
-      el(svg, "line", { x1: pad.l, x2: width - pad.r, y1: y, y2: y, stroke: p.grid, "stroke-dasharray": "3 4" });
-      el(svg, "text", { x: pad.l - 6, y: y + 3.5, fill: p.axis, "font-size": 10, "text-anchor": "end", "font-family": "var(--font-mono)" }, fmtNum(v, maxV < 10 ? 1 : 0));
-    }
-
-    const groupW = plotW / categories.length;
-    categories.forEach((cat, ci) => {
-      const gx = pad.l + ci * groupW;
-      el(svg, "text", { x: gx + groupW / 2, y: height - 8, fill: p.axis, "font-size": 10, "text-anchor": "middle" }, String(cat).slice(0, 10));
-      if (stacked) {
-        const bw = Math.min(28, Math.max(6, groupW * 0.54));
-        const bx = gx + (groupW - bw) / 2;
-        let acc = 0;
-        seriesList.forEach((s, si) => {
-          const val = Math.max(0, Number(s.values[ci] || 0));
-          const yTop = yOf(acc + val);
-          const yBot = yOf(acc);
-          acc += val;
-          const bar = el(svg, "rect", {
-            x: bx, y: yTop, width: bw, height: Math.max(1, yBot - yTop), rx: 2.5,
-            fill: `url(#${gradIds[si].gid})`, class: "chart-anim-bar",
-          });
-          el(bar, "title", {}, `${cat} · ${s.label}: ${fmtNum(val, 2)}${options.unit ? " " + options.unit : ""}`);
-        });
-      } else {
-        const n = seriesList.length;
-        const innerW = groupW * 0.74;
-        const bw = Math.min(22, Math.max(4, innerW / n - 2));
-        const startX = gx + (groupW - bw * n - (n - 1) * 2) / 2;
-        seriesList.forEach((s, si) => {
-          const val = Math.max(0, Number(s.values[ci] || 0));
-          const yTop = yOf(val);
-          const barH = Math.max(1.5, height - pad.b - yTop);
-          const bx = startX + si * (bw + 2);
-          const bar = el(svg, "rect", {
-            x: bx, y: yTop, width: bw, height: barH, rx: 2.5,
-            fill: `url(#${gradIds[si].gid})`, class: "chart-anim-bar",
-          });
-          el(bar, "title", {}, `${cat} · ${s.label}: ${fmtNum(val, 2)}${options.unit ? " " + options.unit : ""}`);
-          if (barH > 4) {
-            el(svg, "rect", { x: bx, y: yTop, width: bw, height: 2, rx: 1, fill: gradIds[si].col });
-          }
-        });
+      if (options.unit) el(svg, "text", { x: pad.l, y: 14, fill: p.axis, "font-size": 11 }, options.unit);
+      for (let i = 0; i <= 3; i++) {
+        const y = pad.t + (plotH * i) / 3;
+        const v = maxV * (1 - i / 3);
+        el(svg, "line", { x1: pad.l, x2: width - pad.r, y1: y, y2: y, stroke: p.grid, "stroke-dasharray": "3 4" });
+        el(svg, "text", { x: pad.l - 6, y: y + 4, fill: p.axis, "font-size": 11, "text-anchor": "end", "font-family": "var(--font-mono)" }, fmtNum(v, maxV < 10 ? 1 : 0));
       }
-    });
+
+      const groupW = plotW / categories.length;
+      const maxCatW = Math.max(...categories.map((c) => approxTextWidth(String(c).slice(0, 10), 11))) + 10;
+      const labelStep = groupW < maxCatW ? Math.ceil(maxCatW / groupW) : 1;
+      categories.forEach((cat, ci) => {
+        const gx = pad.l + ci * groupW;
+        if (ci % labelStep === 0 || ci === categories.length - 1) {
+          el(svg, "text", { x: gx + groupW / 2, y: height - 7, fill: p.axis, "font-size": 11, "text-anchor": "middle" }, String(cat).slice(0, 10));
+        }
+        if (stacked) {
+          const bw = Math.min(30, Math.max(6, groupW * 0.52));
+          const bx = gx + (groupW - bw) / 2;
+          let acc = 0;
+          seriesList.forEach((s, si) => {
+            const val = Math.max(0, Number(s.values[ci] || 0));
+            const yTop = yOf(acc + val);
+            const yBot = yOf(acc);
+            acc += val;
+            const bar = el(svg, "rect", {
+              x: bx, y: yTop, width: bw, height: Math.max(1, yBot - yTop), rx: 2.5,
+              fill: `url(#${gradIds[si].gid})`, class: "chart-anim-bar",
+            });
+            el(bar, "title", {}, `${cat} · ${s.label}: ${fmtNum(val, 2)}${options.unit ? " " + options.unit : ""}`);
+          });
+        } else {
+          const n = seriesList.length;
+          const innerW = groupW * 0.72;
+          const bw = Math.min(22, Math.max(4, innerW / n - 2));
+          const startX = gx + (groupW - bw * n - (n - 1) * 2) / 2;
+          seriesList.forEach((s, si) => {
+            const val = Math.max(0, Number(s.values[ci] || 0));
+            const yTop = yOf(val);
+            const barH = Math.max(1.5, height - pad.b - yTop);
+            const bx = startX + si * (bw + 2);
+            const bar = el(svg, "rect", {
+              x: bx, y: yTop, width: bw, height: barH, rx: 2.5,
+              fill: `url(#${gradIds[si].gid})`, class: "chart-anim-bar",
+            });
+            el(bar, "title", {}, `${cat} · ${s.label}: ${fmtNum(val, 2)}${options.unit ? " " + options.unit : ""}`);
+            if (barH > 4) {
+              el(svg, "rect", { x: bx, y: yTop, width: bw, height: 2, rx: 1, fill: gradIds[si].col });
+            }
+          });
+        }
+      });
+    };
+    const init = measureBox(svg, options.width || 520, options.height || 180);
+    draw(init.width, init.height);
+    bindAutoRedraw(svg, draw, init.width, init.height);
   }
 
   /**
@@ -595,9 +710,10 @@
   function renderEditableSeriesChart(svg, rows, options = {}) {
     if (!svg) return null;
     const p = palette();
-    const width = options.width || 760;
-    const height = options.height || 215;
-    const pad = { l: 54, r: 16, t: 24, b: 28 };
+    const box = measureBox(svg, options.width || 760, options.height || 215);
+    const width = box.width;
+    const height = box.height;
+    const pad = { l: 54, r: 16, t: 22, b: 26 };
     const valueKey = options.valueKey;
     const digits = options.digits ?? 2;
     const unit = options.unit || "";
@@ -901,100 +1017,102 @@
   }
 
   /**
-   * 渲染南极气象 ↔ 功率物理耦合特征散点图（独立 X/Y 物理轴 + 线性回归拟合线 + 相关系数 r）
+   * 渲染南极气象 ↔ 功率物理耦合特征散点图（1:1 容器像素自适应 + 拟合线 + 相关系数 r）
    */
   function renderCouplingScatter(svg, rows, options = {}) {
     if (!svg) return;
-    const p = palette();
-    const width = options.width || 460;
-    const height = options.height || 205;
-    const pad = { l: 48, r: 16, t: 24, b: 30 };
-    const xKey = options.xKey;
-    const yKey = options.yKey;
-    const xUnit = options.xUnit || "";
-    const yUnit = options.yUnit || "";
-    const color = options.color || p.c1;
+    const draw = (forcedW, forcedH) => {
+      const p = palette();
+      const box = forcedW && forcedH ? { width: forcedW, height: forcedH } : measureBox(svg, options.width || 460, options.height || 205);
+      const width = box.width;
+      const height = box.height;
+      const pad = { l: 48, r: 16, t: 24, b: 26 };
+      const xKey = options.xKey;
+      const yKey = options.yKey;
+      const xUnit = options.xUnit || "";
+      const yUnit = options.yUnit || "";
+      const color = options.color || p.c1;
 
-    svg.replaceChildren();
-    svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
+      svg.replaceChildren();
+      svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
 
-    const pts = (rows || [])
-      .map((r) => ({ x: Number(r[xKey]), y: Number(r[yKey]), ts: r.timestamp || r.timestamp_utc }))
-      .filter((pt) => Number.isFinite(pt.x) && Number.isFinite(pt.y));
+      const pts = (rows || [])
+        .map((r) => ({ x: Number(r[xKey]), y: Number(r[yKey]), ts: r.timestamp || r.timestamp_utc }))
+        .filter((pt) => Number.isFinite(pt.x) && Number.isFinite(pt.y));
 
-    if (pts.length < 2) {
-      el(svg, "text", { x: width / 2, y: height / 2, fill: p.axis, "font-size": 12, "text-anchor": "middle" }, "—");
-      return;
-    }
+      if (pts.length < 2) {
+        el(svg, "text", { x: width / 2, y: height / 2, fill: p.axis, "font-size": 12, "text-anchor": "middle" }, "—");
+        return;
+      }
 
-    let minX = Math.min(...pts.map((pt) => pt.x));
-    let maxX = Math.max(...pts.map((pt) => pt.x));
-    let minY = Math.min(...pts.map((pt) => pt.y));
-    let maxY = Math.max(...pts.map((pt) => pt.y));
-    if (minX > 0 && options.xZeroBase !== false) minX = 0;
-    if (minY > 0) minY = 0;
-    if (Math.abs(maxX - minX) < 1e-6) { minX -= 1; maxX += 1; } else { maxX += (maxX - minX) * 0.08; }
-    if (Math.abs(maxY - minY) < 1e-6) { minY -= 1; maxY += 1; } else { maxY += (maxY - minY) * 0.1; }
+      let minX = Math.min(...pts.map((pt) => pt.x));
+      let maxX = Math.max(...pts.map((pt) => pt.x));
+      let minY = Math.min(...pts.map((pt) => pt.y));
+      let maxY = Math.max(...pts.map((pt) => pt.y));
+      if (minX > 0 && options.xZeroBase !== false) minX = 0;
+      if (minY > 0) minY = 0;
+      if (Math.abs(maxX - minX) < 1e-6) { minX -= 1; maxX += 1; } else { maxX += (maxX - minX) * 0.08; }
+      if (Math.abs(maxY - minY) < 1e-6) { minY -= 1; maxY += 1; } else { maxY += (maxY - minY) * 0.1; }
 
-    const plotW = width - pad.l - pad.r;
-    const plotH = height - pad.t - pad.b;
-    const xOf = (v) => pad.l + (plotW * (v - minX)) / (maxX - minX);
-    const yOf = (v) => pad.t + plotH * (1 - (v - minY) / (maxY - minY));
+      const plotW = Math.max(40, width - pad.l - pad.r);
+      const plotH = Math.max(30, height - pad.t - pad.b);
+      const xOf = (v) => pad.l + (plotW * (v - minX)) / (maxX - minX);
+      const yOf = (v) => pad.t + plotH * (1 - (v - minY) / (maxY - minY));
 
-    // 网格与刻度
-    const ySpanS = maxY - minY;
-    const xSpanS = maxX - minX;
-    const yDigS = ySpanS < 3 ? 2 : ySpanS < 40 ? 1 : 0;
-    const xDigS = xSpanS < 3 ? 2 : xSpanS < 40 ? 1 : 0;
-    for (let i = 0; i <= 3; i++) {
-      const y = pad.t + (plotH * i) / 3;
-      const v = maxY - ((maxY - minY) * i) / 3;
-      el(svg, "line", { x1: pad.l, x2: width - pad.r, y1: y, y2: y, stroke: p.grid, "stroke-dasharray": "3 4" });
-      el(svg, "text", { x: pad.l - 6, y: y + 3.5, fill: p.axis, "font-size": 10, "text-anchor": "end", "font-family": "var(--font-mono)" }, fmtNum(v, yDigS));
-    }
-    for (let i = 0; i <= 3; i++) {
-      const x = pad.l + (plotW * i) / 3;
-      const v = minX + ((maxX - minX) * i) / 3;
-      el(svg, "line", { x1: x, x2: x, y1: pad.t, y2: height - pad.b, stroke: p.grid, "stroke-dasharray": "3 4", opacity: 0.65 });
-      el(svg, "text", { x, y: height - 8, fill: p.axis, "font-size": 10, "text-anchor": i === 0 ? "start" : i === 3 ? "end" : "middle", "font-family": "var(--font-mono)" }, fmtNum(v, xDigS));
-    }
+      const ySpanS = maxY - minY;
+      const xSpanS = maxX - minX;
+      const yDigS = ySpanS < 3 ? 2 : ySpanS < 40 ? 1 : 0;
+      const xDigS = xSpanS < 3 ? 2 : xSpanS < 40 ? 1 : 0;
+      for (let i = 0; i <= 3; i++) {
+        const y = pad.t + (plotH * i) / 3;
+        const v = maxY - ((maxY - minY) * i) / 3;
+        el(svg, "line", { x1: pad.l, x2: width - pad.r, y1: y, y2: y, stroke: p.grid, "stroke-dasharray": "3 4" });
+        el(svg, "text", { x: pad.l - 6, y: y + 4, fill: p.axis, "font-size": 11, "text-anchor": "end", "font-family": "var(--font-mono)" }, fmtNum(v, yDigS));
+      }
+      for (let i = 0; i <= 3; i++) {
+        const x = pad.l + (plotW * i) / 3;
+        const v = minX + ((maxX - minX) * i) / 3;
+        el(svg, "line", { x1: x, x2: x, y1: pad.t, y2: height - pad.b, stroke: p.grid, "stroke-dasharray": "3 4", opacity: 0.65 });
+        el(svg, "text", { x, y: height - 7, fill: p.axis, "font-size": 11, "text-anchor": i === 0 ? "start" : i === 3 ? "end" : "middle", "font-family": "var(--font-mono)" }, fmtNum(v, xDigS));
+      }
 
-    // 计算皮尔逊相关系数 r 与线性回归拟合线
-    const meanX = pts.reduce((a, b) => a + b.x, 0) / pts.length;
-    const meanY = pts.reduce((a, b) => a + b.y, 0) / pts.length;
-    let sxx = 0, syy = 0, sxy = 0;
-    pts.forEach((pt) => {
-      const dx = pt.x - meanX;
-      const dy = pt.y - meanY;
-      sxx += dx * dx;
-      syy += dy * dy;
-      sxy += dx * dy;
-    });
-    const rVal = sxx > 1e-9 && syy > 1e-9 ? sxy / Math.sqrt(sxx * syy) : 0;
-    const slope = sxx > 1e-9 ? sxy / sxx : 0;
-    const intercept = meanY - slope * meanX;
+      const meanX = pts.reduce((a, b) => a + b.x, 0) / pts.length;
+      const meanY = pts.reduce((a, b) => a + b.y, 0) / pts.length;
+      let sxx = 0, syy = 0, sxy = 0;
+      pts.forEach((pt) => {
+        const dx = pt.x - meanX;
+        const dy = pt.y - meanY;
+        sxx += dx * dx;
+        syy += dy * dy;
+        sxy += dx * dy;
+      });
+      const rVal = sxx > 1e-9 && syy > 1e-9 ? sxy / Math.sqrt(sxx * syy) : 0;
+      const slope = sxx > 1e-9 ? sxy / sxx : 0;
+      const intercept = meanY - slope * meanX;
 
-    // 绘制散点
-    pts.forEach((pt) => {
-      el(svg, "circle", { cx: xOf(pt.x).toFixed(1), cy: yOf(pt.y).toFixed(1), r: 3.1, fill: color, "fill-opacity": 0.68, stroke: p.labelBg, "stroke-width": 0.6 });
-    });
+      pts.forEach((pt) => {
+        const dot = el(svg, "circle", { cx: xOf(pt.x).toFixed(1), cy: yOf(pt.y).toFixed(1), r: 3.1, fill: color, "fill-opacity": 0.72, stroke: p.labelBg, "stroke-width": 0.6 });
+        el(dot, "title", {}, `${options.xLabel || xKey} ${fmtNum(pt.x, 2)} ${xUnit} → ${options.yLabel || yKey} ${fmtNum(pt.y, 2)} ${yUnit}`);
+      });
 
-    // 绘制拟合趋势线
-    const fx1 = minX;
-    const fx2 = maxX;
-    const fy1 = Math.max(minY, Math.min(maxY, slope * fx1 + intercept));
-    const fy2 = Math.max(minY, Math.min(maxY, slope * fx2 + intercept));
-    el(svg, "line", {
-      x1: xOf(fx1).toFixed(1), y1: yOf(fy1).toFixed(1),
-      x2: xOf(fx2).toFixed(1), y2: yOf(fy2).toFixed(1),
-      stroke: p.warn, "stroke-width": 2, "stroke-dasharray": "5 3",
-    });
+      const fx1 = minX;
+      const fx2 = maxX;
+      const fy1 = Math.max(minY, Math.min(maxY, slope * fx1 + intercept));
+      const fy2 = Math.max(minY, Math.min(maxY, slope * fx2 + intercept));
+      el(svg, "line", {
+        x1: xOf(fx1).toFixed(1), y1: yOf(fy1).toFixed(1),
+        x2: xOf(fx2).toFixed(1), y2: yOf(fy2).toFixed(1),
+        stroke: p.warn, "stroke-width": 2, "stroke-dasharray": "5 3",
+      });
 
-    // 轴标签与相关系数胶囊
-    el(svg, "text", { x: pad.l, y: 14, fill: p.axis, "font-size": 10.5 }, `${options.yLabel || yKey} (${yUnit}) vs ${options.xLabel || xKey} (${xUnit})`);
-    const badgeTxt = `r = ${rVal >= 0 ? "+" : ""}${rVal.toFixed(2)}`;
-    el(svg, "rect", { x: width - pad.r - 78, y: 4, width: 78, height: 17, rx: 4, fill: p.labelBg, stroke: p.labelBorder, "stroke-width": 0.9 });
-    el(svg, "text", { x: width - pad.r - 39, y: 15.5, fill: Math.abs(rVal) >= 0.5 ? p.ok : p.warn, "font-size": 10.5, "font-weight": 700, "text-anchor": "middle", "font-family": "var(--font-mono)" }, badgeTxt);
+      el(svg, "text", { x: pad.l, y: 14, fill: p.axis, "font-size": 11 }, `${options.yLabel || yKey} (${yUnit}) vs ${options.xLabel || xKey} (${xUnit})`);
+      const badgeTxt = `r = ${rVal >= 0 ? "+" : ""}${rVal.toFixed(2)}`;
+      el(svg, "rect", { x: width - pad.r - 78, y: 3, width: 78, height: 18, rx: 4, fill: p.labelBg, stroke: p.labelBorder, "stroke-width": 0.9 });
+      el(svg, "text", { x: width - pad.r - 39, y: 15.5, fill: Math.abs(rVal) >= 0.5 ? p.ok : p.warn, "font-size": 11, "font-weight": 700, "text-anchor": "middle", "font-family": "var(--font-mono)" }, badgeTxt);
+    };
+    const init = measureBox(svg, options.width || 460, options.height || 205);
+    draw(init.width, init.height);
+    bindAutoRedraw(svg, draw, init.width, init.height);
   }
 
   /**
@@ -1018,6 +1136,8 @@
 
   window.ForecastCharts = {
     palette,
+    measureBox,
+    bindAutoRedraw,
     renderLineChart,
     renderEditableSeriesChart,
     renderScatterChart,

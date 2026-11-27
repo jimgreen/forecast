@@ -64,96 +64,107 @@
     });
   }
 
-  function renderPointTopologySvg(svg, points) {
+  function renderPointTopologySvg(svg, points, onNodeClick) {
     if (!svg) return;
-    const p = C().palette();
-    const NS = "http://www.w3.org/2000/svg";
-    const W = 760, H = 250;
-    svg.replaceChildren();
-    svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
-    const add = (tag, attrs = {}, txt) => {
-      const n = document.createElementNS(NS, tag);
-      for (const [k, v] of Object.entries(attrs)) n.setAttribute(k, String(v));
-      if (txt !== undefined) n.textContent = String(txt);
-      svg.append(n);
-      return n;
+    const draw = (forcedW, forcedH) => {
+      const p = C().palette();
+      const NS = "http://www.w3.org/2000/svg";
+      const box = forcedW && forcedH ? { width: forcedW, height: forcedH } : C().measureBox(svg, 760, 260);
+      const W = box.width;
+      const H = box.height;
+      svg.replaceChildren();
+      svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
+      const add = (tag, attrs = {}, txt) => {
+        const n = document.createElementNS(NS, tag);
+        for (const [k, v] of Object.entries(attrs)) n.setAttribute(k, String(v));
+        if (txt !== undefined) n.textContent = String(txt);
+        svg.append(n);
+        return n;
+      };
+
+      const weatherPts = points.filter((x) => x.domain === "weather");
+      const renPts = points.filter((x) => x.domain === "renewable" || x.domain === "mixed");
+      const loadPts = points.filter((x) => x.domain === "load");
+      const colW = Math.max(118, Math.min(182, Math.round(W * 0.195)));
+
+      const cols = [
+        {
+          title: "多源公开 NWP", x: Math.round(W * 0.125), color: p.c5, w: Math.min(colW, 148),
+          items: [
+            { id: "NWP-OM", name: "Open-Meteo", enabled: true, scope_level: "grid", isNwp: true },
+            { id: "NWP-VC", name: "VisualCross", enabled: true, scope_level: "grid", isNwp: true },
+            { id: "NWP-SC", name: "Solcast", enabled: true, scope_level: "grid", isNwp: true },
+            { id: "NWP-MB", name: "Meteoblue", enabled: true, scope_level: "grid", isNwp: true },
+          ],
+        },
+        { title: "本地微气象站", x: Math.round(W * 0.365), items: weatherPts, color: p.c1, w: colW },
+        { title: "新能源预测点", x: Math.round(W * 0.625), items: renPts, color: p.c3, w: colW },
+        { title: "负荷预测点", x: Math.round(W * 0.875), items: loadPts, color: p.c2, w: colW },
+      ];
+
+      const posMap = new Map();
+      cols.forEach((col) => {
+        add("rect", { x: col.x - col.w / 2, y: 4, width: col.w, height: 22, rx: 11, fill: p.labelBg, stroke: col.color, "stroke-opacity": 0.45, "stroke-width": 1 });
+        add("text", { x: col.x, y: 18.5, fill: col.color, "font-size": 11, "font-weight": 700, "text-anchor": "middle" }, col.title);
+        const count = Math.max(col.items.length, 1);
+        const gap = (H - 36) / count;
+        col.items.forEach((pt, idx) => {
+          const y = 32 + gap * idx + gap / 2;
+          posMap.set(pt.id, { x: col.x, y, w: col.w, color: col.color, pt, boxH: Math.max(26, Math.min(34, gap - 6)) });
+        });
+      });
+
+      ["NWP-OM", "NWP-VC", "NWP-SC", "NWP-MB"].forEach((nid) => {
+        const from = posMap.get(nid);
+        if (!from) return;
+        weatherPts.forEach((wp) => {
+          const to = posMap.get(wp.id);
+          if (!to) return;
+          const mx = (from.x + from.w / 2 + to.x - to.w / 2) / 2;
+          const dPath = `M ${from.x + from.w / 2} ${from.y} C ${mx} ${from.y}, ${mx} ${to.y}, ${to.x - to.w / 2} ${to.y}`;
+          add("path", { d: dPath, fill: "none", stroke: p.c5, "stroke-width": 2.4, "stroke-opacity": 0.14 });
+          add("path", { d: dPath, fill: "none", stroke: p.c5, "stroke-width": 1.35, "stroke-opacity": 0.56, "stroke-dasharray": "5 5", class: "topo-flow-link" });
+        });
+      });
+
+      points.forEach((pt) => {
+        if (pt.weather_point_id && posMap.has(pt.weather_point_id) && posMap.has(pt.id)) {
+          const from = posMap.get(pt.weather_point_id);
+          const to = posMap.get(pt.id);
+          const mx = (from.x + from.w / 2 + to.x - to.w / 2) / 2;
+          const dPath = `M ${from.x + from.w / 2} ${from.y} C ${mx} ${from.y}, ${mx} ${to.y}, ${to.x - to.w / 2} ${to.y}`;
+          const linkCol = pt.domain === "load" ? p.c2 : p.ok;
+          add("path", { d: dPath, fill: "none", stroke: linkCol, "stroke-width": 3, "stroke-opacity": 0.14 });
+          add("path", { d: dPath, fill: "none", stroke: linkCol, "stroke-width": 1.6, "stroke-opacity": 0.72, "stroke-dasharray": "6 5", class: "topo-flow-link" });
+        }
+      });
+
+      posMap.forEach(({ x, y, w, color, pt, boxH }) => {
+        const g = add("g", { class: "topo-node", style: "cursor:pointer" });
+        g.dataset.topoPt = pt.isNwp ? "__NWP__" : pt.id;
+        if (typeof onNodeClick === "function") g.addEventListener("click", () => onNodeClick(g.dataset.topoPt));
+        const hw = w / 2;
+        const hh = boxH / 2;
+        const rect = document.createElementNS(NS, "rect");
+        Object.entries({ x: x - hw, y: y - hh, width: w, height: boxH, rx: 7, fill: p.labelBg, stroke: color, "stroke-width": 1.25 }).forEach(([k, v]) => rect.setAttribute(k, v));
+        g.append(rect);
+        const dot = document.createElementNS(NS, "circle");
+        Object.entries({ cx: x - hw + 10, cy: y, r: 3.5, fill: pt.enabled ? color : p.danger }).forEach(([k, v]) => dot.setAttribute(k, v));
+        g.append(dot);
+        const t1 = document.createElementNS(NS, "text");
+        Object.entries({ x: x - hw + 19, y: y - 1, fill: p.text, "font-size": 11, "font-weight": 600 }).forEach(([k, v]) => t1.setAttribute(k, v));
+        const maxChars = Math.max(6, Math.floor((w - 28) / 11));
+        t1.textContent = pt.isNwp ? pt.name : `${pt.id} ${pt.name.slice(0, maxChars)}`;
+        g.append(t1);
+        const t2 = document.createElementNS(NS, "text");
+        Object.entries({ x: x - hw + 19, y: y + 11, fill: p.axis, "font-size": 10 }).forEach(([k, v]) => t2.setAttribute(k, v));
+        t2.textContent = pt.isNwp ? "公开NWP源" : `${t(`scope.${pt.scope_level || "grid"}`)} · ${pt.active_model_count || 0}模`;
+        g.append(t2);
+      });
     };
-
-    const weatherPts = points.filter((x) => x.domain === "weather");
-    const renPts = points.filter((x) => x.domain === "renewable" || x.domain === "mixed");
-    const loadPts = points.filter((x) => x.domain === "load");
-
-    const cols = [
-      {
-        title: "多源公开 NWP", x: 76, color: p.c5, w: 122,
-        items: [
-          { id: "NWP-OM", name: "Open-Meteo", enabled: true, scope_level: "grid", isNwp: true },
-          { id: "NWP-VC", name: "VisualCross", enabled: true, scope_level: "grid", isNwp: true },
-          { id: "NWP-SC", name: "Solcast", enabled: true, scope_level: "grid", isNwp: true },
-          { id: "NWP-MB", name: "Meteoblue", enabled: true, scope_level: "grid", isNwp: true },
-        ],
-      },
-      { title: "本地微气象站", x: 248, items: weatherPts, color: p.c1, w: 146 },
-      { title: "新能源预测点", x: 454, items: renPts, color: p.c3, w: 156 },
-      { title: "负荷预测点", x: 656, items: loadPts, color: p.c2, w: 152 },
-    ];
-
-    const posMap = new Map();
-    cols.forEach((col) => {
-      add("rect", { x: col.x - col.w / 2, y: 4, width: col.w, height: 19, rx: 9.5, fill: p.labelBg, stroke: col.color, "stroke-opacity": 0.45, "stroke-width": 1 });
-      add("text", { x: col.x, y: 17, fill: col.color, "font-size": 10, "font-weight": 700, "text-anchor": "middle" }, col.title);
-      const count = Math.max(col.items.length, 1);
-      const gap = (H - 42) / count;
-      col.items.forEach((pt, idx) => {
-        const y = 34 + gap * idx + gap / 2;
-        posMap.set(pt.id, { x: col.x, y, w: col.w, color: col.color, pt });
-      });
-    });
-
-    ["NWP-OM", "NWP-VC", "NWP-SC", "NWP-MB"].forEach((nid) => {
-      const from = posMap.get(nid);
-      if (!from) return;
-      weatherPts.forEach((wp) => {
-        const to = posMap.get(wp.id);
-        if (!to) return;
-        const mx = (from.x + from.w / 2 + to.x - to.w / 2) / 2;
-        const dPath = `M ${from.x + from.w / 2} ${from.y} C ${mx} ${from.y}, ${mx} ${to.y}, ${to.x - to.w / 2} ${to.y}`;
-        add("path", { d: dPath, fill: "none", stroke: p.c5, "stroke-width": 2.4, "stroke-opacity": 0.14 });
-        add("path", { d: dPath, fill: "none", stroke: p.c5, "stroke-width": 1.35, "stroke-opacity": 0.56, "stroke-dasharray": "5 5", class: "topo-flow-link" });
-      });
-    });
-
-    points.forEach((pt) => {
-      if (pt.weather_point_id && posMap.has(pt.weather_point_id) && posMap.has(pt.id)) {
-        const from = posMap.get(pt.weather_point_id);
-        const to = posMap.get(pt.id);
-        const mx = (from.x + from.w / 2 + to.x - to.w / 2) / 2;
-        const dPath = `M ${from.x + from.w / 2} ${from.y} C ${mx} ${from.y}, ${mx} ${to.y}, ${to.x - to.w / 2} ${to.y}`;
-        const linkCol = pt.domain === "load" ? p.c2 : p.ok;
-        add("path", { d: dPath, fill: "none", stroke: linkCol, "stroke-width": 3, "stroke-opacity": 0.14 });
-        add("path", { d: dPath, fill: "none", stroke: linkCol, "stroke-width": 1.6, "stroke-opacity": 0.72, "stroke-dasharray": "6 5", class: "topo-flow-link" });
-      }
-    });
-
-    posMap.forEach(({ x, y, w, color, pt }) => {
-      const g = add("g", { class: "topo-node", style: "cursor:pointer" });
-      g.dataset.topoPt = pt.isNwp ? "__NWP__" : pt.id;
-      const hw = w / 2;
-      const rect = document.createElementNS(NS, "rect");
-      Object.entries({ x: x - hw, y: y - 15, width: w, height: 30, rx: 7, fill: p.labelBg, stroke: color, "stroke-width": 1.25 }).forEach(([k, v]) => rect.setAttribute(k, v));
-      g.append(rect);
-      const dot = document.createElementNS(NS, "circle");
-      Object.entries({ cx: x - hw + 10, cy: y, r: 3.5, fill: pt.enabled ? color : p.danger }).forEach(([k, v]) => dot.setAttribute(k, v));
-      g.append(dot);
-      const t1 = document.createElementNS(NS, "text");
-      Object.entries({ x: x - hw + 18, y: y - 1, fill: p.text, "font-size": 10, "font-weight": 600 }).forEach(([k, v]) => t1.setAttribute(k, v));
-      t1.textContent = pt.isNwp ? pt.name : `${pt.id} ${pt.name.slice(0, 7)}`;
-      g.append(t1);
-      const t2 = document.createElementNS(NS, "text");
-      Object.entries({ x: x - hw + 18, y: y + 10, fill: p.axis, "font-size": 8.5 }).forEach(([k, v]) => t2.setAttribute(k, v));
-      t2.textContent = pt.isNwp ? "公开NWP源" : `${t(`scope.${pt.scope_level || "grid"}`)} · ${pt.active_model_count || 0}模`;
-      g.append(t2);
-    });
+    const init = C().measureBox(svg, 760, 260);
+    draw(init.width, init.height);
+    C().bindAutoRedraw(svg, draw, init.width, init.height);
   }
 
   /* ==================== 1A. 预测点定义 · 大屏主页面 (/points/overview) ==================== */
@@ -248,7 +259,11 @@
     `;
 
     const p = C().palette();
-    renderPointTopologySvg(document.getElementById("ptScreenTopoSvg"), pts);
+    renderPointTopologySvg(document.getElementById("ptScreenTopoSvg"), pts, (topoPt) => {
+      if (topoPt === "__NWP__") { navigate("/data-sources/nwp/overview"); return; }
+      state.selectedPoint = topoPt;
+      navigate("/points");
+    });
     C().renderDonut(document.getElementById("ptScreenDomDonut"), [
       { label: "气象", value: pts.filter((x) => x.domain === "weather").length, unit: "点", color: p.c1 },
       { label: "新能源", value: pts.filter((x) => x.domain === "renewable" || x.domain === "mixed").length, unit: "点", color: p.c3 },
