@@ -70,10 +70,37 @@
   }
 
   /**
+   * 构造指定日期（本地 00:00 ~ 23:45）的 96 点 15 分钟空白录入草稿（仅前端草稿，点击保存入库才落盘）
+   */
+  function buildBlank96Rows(dateStr, valueKey, extra = {}) {
+    const m = String(dateStr || "").match(/^(\d{4})-(\d{2})-(\d{2})$/);
+    const base = m ? new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]), 0, 0, 0, 0) : (() => {
+      const now = new Date();
+      return new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0, 0);
+    })();
+    const rows = [];
+    for (let i = 0; i < 96; i++) {
+      const dt = new Date(base.getTime() + i * 15 * 60000);
+      rows.push({
+        timestamp: dt.toISOString(),
+        [valueKey]: 0,
+        ...extra,
+      });
+    }
+    return rows;
+  }
+
+  function todayLocalDateStr() {
+    const now = new Date();
+    const pad = (n) => String(n).padStart(2, "0");
+    return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
+  }
+
+  /**
    * 公共输入曲线连续拖拽编辑器 + 双向联动无框数据表（供 NWP / 微气象 / 历史实测复用）
    * 极简单行工具栏：由调用方传入左侧上下文控件，右侧固定保留改动状态与「保存入库」，最大化曲线与表格视口面积。
    */
-  function mountCurveEditor({ container, rows, valueKey, color, onSave, toast, height = 240, leftControlsHtml = "", rightControlsHtml = "", title = "", badge = "" }) {
+  function mountCurveEditor({ container, rows, valueKey, color, onSave, toast, height = 240, leftControlsHtml = "", rightControlsHtml = "", title = "", badge = "", emptyInfo = "", onCreateBlank = null, isNewDraft = false }) {
     if (!container) return;
     const meta = METRIC_BOUNDS[valueKey] || { label: valueKey, unit: "", digits: 2, min: 0, max: 1000, step: 0.5 };
     const draft = (rows || []).map((r) => ({ ...r }));
@@ -82,13 +109,29 @@
     const rightExtra = rightControlsHtml || (badge ? `<span class="pill accent curve-bar-badge">${esc(badge)}</span>` : "");
 
     if (!draft.length) {
+      const defDate = todayLocalDateStr();
+      const blankHtml = typeof onCreateBlank === "function"
+        ? `<div class="curve-empty-actions">
+            <input type="date" class="ctrl time-step-input" data-ce-blank-date value="${esc(defDate)}" aria-label="录入日期">
+            <button type="button" class="btn btn-primary" data-ce-blank-btn>＋ 新建 96 点录入表</button>
+          </div>`
+        : "";
       container.innerHTML = `<div class="curve-editor-shell">
         <div class="curve-editor-bar">
           <div class="curve-editor-bar-group curve-editor-bar-left">${leftHtml}</div>
           <div class="curve-editor-bar-group curve-editor-bar-right">${rightExtra}</div>
         </div>
-        <div style="display:grid;place-items:center;flex:1;color:var(--text-secondary)">—</div>
+        <div class="curve-empty-state">
+          <span class="curve-empty-msg">${esc(emptyInfo || "数据库暂无该点位记录")}</span>
+          ${blankHtml}
+        </div>
       </div>`;
+      if (typeof onCreateBlank === "function") {
+        container.querySelector("[data-ce-blank-btn]")?.addEventListener("click", () => {
+          const pickedDate = container.querySelector("[data-ce-blank-date]")?.value || defDate;
+          onCreateBlank(pickedDate);
+        });
+      }
       return;
     }
 
@@ -143,7 +186,7 @@
           <div class="curve-editor-bar-group curve-editor-bar-left">${leftHtml}</div>
           <div class="curve-editor-bar-group curve-editor-bar-right">
             ${rightExtra}
-            <span class="pill" data-ce-dirty>未改动</span>
+            <span class="pill ${isNewDraft ? "warn" : ""}" data-ce-dirty>${isNewDraft ? "新建待入库" : "未改动"}</span>
             <button type="button" class="btn btn-primary" data-ce-save>保存入库</button>
           </div>
         </div>
@@ -655,64 +698,77 @@
         </section>
       `;
 
-      mountCurveEditor({
-        container: host.querySelector("#embCurveEditorHost"),
-        rows,
-        valueKey: dsState.nwpMetric,
-        color: C().palette().c1,
-        leftControlsHtml: `
-          ${subTabsHtml}
-          <select id="embNwpSrcSel" class="ctrl" style="width:132px">
-            ${sources.map((s) => `<option value="${esc(s.source_id)}" ${s.source_id === dsState.nwpSource ? "selected" : ""}>${esc(s.name)}</option>`).join("")}
-          </select>
-          <div class="seg-group" id="embNwpMetricSeg">
-            <button type="button" class="seg-btn ${dsState.nwpMetric === "wind_speed_mps" ? "active" : ""}" data-em="wind_speed_mps">风速</button>
-            <button type="button" class="seg-btn ${dsState.nwpMetric === "temperature_c" ? "active" : ""}" data-em="temperature_c">气温</button>
-            <button type="button" class="seg-btn ${dsState.nwpMetric === "solar_radiation_wm2" ? "active" : ""}" data-em="solar_radiation_wm2">辐射</button>
-          </div>
-        `,
-        rightControlsHtml: `<button type="button" class="btn" id="embNwpFetchBtn">⚡ 拉取 NWP</button>`,
-        toast,
-        onSave: async (edited) => {
-          const issuedAt = new Date().toISOString();
-          const payloadRows = edited.map((r) => ({
-            source_id: dsState.nwpSource,
-            point_id: pointId,
-            issued_at_utc: issuedAt,
-            target_time_utc: r.timestamp,
-            horizon: dsState.horizon,
-            [dsState.nwpMetric]: Number(r[dsState.nwpMetric]),
-            quality_score: 0.96,
-          }));
-          await api.post("/api/nwp-forecasts", { rows: payloadRows });
-          toast(`已保存 ${payloadRows.length} 条 NWP 数据至 weather.db`, "ok");
-        },
-      });
-      bindTabs();
-
-      host.querySelector("#embNwpSrcSel")?.addEventListener("change", (e) => {
-        dsState.nwpSource = e.target.value;
-        renderEmbeddedPointDataPanel({ host, ctx, point, mode, subTabsHtml, onSwitchTab });
-      });
-      host.querySelectorAll("#embNwpMetricSeg [data-em]").forEach((btn) => {
-        btn.addEventListener("click", () => {
-          dsState.nwpMetric = btn.dataset.em;
+      const mountNwpEditor = (targetRows, isNewDraft = false) => {
+        mountCurveEditor({
+          container: host.querySelector("#embCurveEditorHost"),
+          rows: targetRows,
+          valueKey: dsState.nwpMetric,
+          color: C().palette().c1,
+          emptyInfo: `weather.db · nwp_forecasts 暂无 ${pointId} 预报记录`,
+          isNewDraft,
+          onCreateBlank: (dateStr) => {
+            mountNwpEditor(buildBlank96Rows(dateStr, dsState.nwpMetric), true);
+            bindTabs();
+            bindNwpBarEvents();
+          },
+          leftControlsHtml: `
+            ${subTabsHtml}
+            <select id="embNwpSrcSel" class="ctrl" style="width:132px">
+              ${sources.map((s) => `<option value="${esc(s.source_id)}" ${s.source_id === dsState.nwpSource ? "selected" : ""}>${esc(s.name)}</option>`).join("")}
+            </select>
+            <div class="seg-group" id="embNwpMetricSeg">
+              <button type="button" class="seg-btn ${dsState.nwpMetric === "wind_speed_mps" ? "active" : ""}" data-em="wind_speed_mps">风速</button>
+              <button type="button" class="seg-btn ${dsState.nwpMetric === "temperature_c" ? "active" : ""}" data-em="temperature_c">气温</button>
+              <button type="button" class="seg-btn ${dsState.nwpMetric === "solar_radiation_wm2" ? "active" : ""}" data-em="solar_radiation_wm2">辐射</button>
+            </div>
+          `,
+          rightControlsHtml: `<button type="button" class="btn" id="embNwpFetchBtn">⚡ 拉取 NWP</button>`,
+          toast,
+          onSave: async (edited) => {
+            const issuedAt = new Date().toISOString();
+            const payloadRows = edited.map((r) => ({
+              source_id: dsState.nwpSource,
+              point_id: pointId,
+              issued_at_utc: issuedAt,
+              target_time_utc: r.timestamp,
+              horizon: dsState.horizon,
+              [dsState.nwpMetric]: Number(r[dsState.nwpMetric]),
+              quality_score: 0.96,
+            }));
+            await api.post("/api/nwp-forecasts", { rows: payloadRows });
+            toast(`已保存 ${payloadRows.length} 条 NWP 数据至 weather.db`, "ok");
+            if (isNewDraft) renderEmbeddedPointDataPanel({ host, ctx, point, mode, subTabsHtml, onSwitchTab });
+          },
+        });
+      };
+      const bindNwpBarEvents = () => {
+        host.querySelector("#embNwpSrcSel")?.addEventListener("change", (e) => {
+          dsState.nwpSource = e.target.value;
           renderEmbeddedPointDataPanel({ host, ctx, point, mode, subTabsHtml, onSwitchTab });
         });
-      });
-      host.querySelector("#embNwpFetchBtn")?.addEventListener("click", async (e) => {
-        const btn = e.currentTarget;
-        if (btn) btn.disabled = true;
-        try {
-          await api.post("/api/nwp-fetch", { point_id: pointId, horizon: dsState.horizon });
-          toast("已拉取最新多源 NWP 并入库 weather.db", "ok");
-          renderEmbeddedPointDataPanel({ host, ctx, point, mode, subTabsHtml, onSwitchTab });
-        } catch (err) {
-          toast(err.message, "error");
-        } finally {
-          if (btn) btn.disabled = false;
-        }
-      });
+        host.querySelectorAll("#embNwpMetricSeg [data-em]").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            dsState.nwpMetric = btn.dataset.em;
+            renderEmbeddedPointDataPanel({ host, ctx, point, mode, subTabsHtml, onSwitchTab });
+          });
+        });
+        host.querySelector("#embNwpFetchBtn")?.addEventListener("click", async (e) => {
+          const btn = e.currentTarget;
+          if (btn) btn.disabled = true;
+          try {
+            await api.post("/api/nwp-fetch", { point_id: pointId, horizon: dsState.horizon });
+            toast("已拉取最新多源 NWP 并入库 weather.db", "ok");
+            renderEmbeddedPointDataPanel({ host, ctx, point, mode, subTabsHtml, onSwitchTab });
+          } catch (err) {
+            toast(err.message, "error");
+          } finally {
+            if (btn) btn.disabled = false;
+          }
+        });
+      };
+      mountNwpEditor(rows, false);
+      bindTabs();
+      bindNwpBarEvents();
       return;
     }
 
@@ -738,40 +794,53 @@
         </section>
       `;
 
-      mountCurveEditor({
-        container: host.querySelector("#embCurveEditorHost"),
-        rows,
-        valueKey: dsState.microMetric,
-        color: C().palette().ok,
-        leftControlsHtml: `
-          ${subTabsHtml}
-          <div class="seg-group" id="embMicroMetricSeg">
-            <button type="button" class="seg-btn ${dsState.microMetric === "wind_speed_mps" ? "active" : ""}" data-emm="wind_speed_mps">风速</button>
-            <button type="button" class="seg-btn ${dsState.microMetric === "temperature_c" ? "active" : ""}" data-emm="temperature_c">气温</button>
-            <button type="button" class="seg-btn ${dsState.microMetric === "solar_radiation_wm2" ? "active" : ""}" data-emm="solar_radiation_wm2">辐射</button>
-          </div>
-        `,
-        toast,
-        onSave: async (edited) => {
-          const payloadRows = edited.map((r) => ({
-            point_id: pointId,
-            timestamp_utc: r.timestamp,
-            [dsState.microMetric]: Number(r[dsState.microMetric]),
-            source: "manual_curve_edit",
-            is_realtime: 1,
-          }));
-          await api.post("/api/weather-observations", { rows: payloadRows });
-          toast(`已保存 ${payloadRows.length} 条气象实测至 weather.db`, "ok");
-        },
-      });
-      bindTabs();
-
-      host.querySelectorAll("#embMicroMetricSeg [data-emm]").forEach((btn) => {
-        btn.addEventListener("click", () => {
-          dsState.microMetric = btn.dataset.emm;
-          renderEmbeddedPointDataPanel({ host, ctx, point, mode, subTabsHtml, onSwitchTab });
+      const bindMicroBarEvents = () => {
+        host.querySelectorAll("#embMicroMetricSeg [data-emm]").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            dsState.microMetric = btn.dataset.emm;
+            renderEmbeddedPointDataPanel({ host, ctx, point, mode, subTabsHtml, onSwitchTab });
+          });
         });
-      });
+      };
+      const mountMicroEditor = (targetRows, isNewDraft = false) => {
+        mountCurveEditor({
+          container: host.querySelector("#embCurveEditorHost"),
+          rows: targetRows,
+          valueKey: dsState.microMetric,
+          color: C().palette().ok,
+          emptyInfo: `weather.db · weather_observations 暂无 ${pointId} 历史实测`,
+          isNewDraft,
+          onCreateBlank: (dateStr) => {
+            mountMicroEditor(buildBlank96Rows(dateStr, dsState.microMetric), true);
+            bindTabs();
+            bindMicroBarEvents();
+          },
+          leftControlsHtml: `
+            ${subTabsHtml}
+            <div class="seg-group" id="embMicroMetricSeg">
+              <button type="button" class="seg-btn ${dsState.microMetric === "wind_speed_mps" ? "active" : ""}" data-emm="wind_speed_mps">风速</button>
+              <button type="button" class="seg-btn ${dsState.microMetric === "temperature_c" ? "active" : ""}" data-emm="temperature_c">气温</button>
+              <button type="button" class="seg-btn ${dsState.microMetric === "solar_radiation_wm2" ? "active" : ""}" data-emm="solar_radiation_wm2">辐射</button>
+            </div>
+          `,
+          toast,
+          onSave: async (edited) => {
+            const payloadRows = edited.map((r) => ({
+              point_id: pointId,
+              timestamp_utc: r.timestamp,
+              [dsState.microMetric]: Number(r[dsState.microMetric]),
+              source: "manual_curve_edit",
+              is_realtime: 1,
+            }));
+            await api.post("/api/weather-observations", { rows: payloadRows });
+            toast(`已保存 ${payloadRows.length} 条气象实测至 weather.db`, "ok");
+            if (isNewDraft) renderEmbeddedPointDataPanel({ host, ctx, point, mode, subTabsHtml, onSwitchTab });
+          },
+        });
+      };
+      mountMicroEditor(rows, false);
+      bindTabs();
+      bindMicroBarEvents();
       return;
     }
 
@@ -801,19 +870,30 @@
       </section>
     `;
 
-    mountCurveEditor({
-      container: host.querySelector("#embCurveEditorHost"),
-      rows,
-      valueKey: editKey,
-      color: domain === "load" ? C().palette().warn : C().palette().ok,
-      leftControlsHtml: `${subTabsHtml}`,
-      toast,
-      onSave: async (edited) => {
-        const payloadRows = edited.map((r) => buildPowerSaveRow(pointId, r, domain, point));
-        await api.post("/api/energy-measurements", { rows: payloadRows });
-        toast(`已保存 ${payloadRows.length} 条${domainMeta.shortLabel}实测至 ${domainMeta.dbName}`, "ok");
-      },
-    });
+    const tblName = domain === "load" ? "load_measurements" : "renewgen_measurements";
+    const mountPowerEditor = (targetRows, isNewDraft = false) => {
+      mountCurveEditor({
+        container: host.querySelector("#embCurveEditorHost"),
+        rows: targetRows,
+        valueKey: editKey,
+        color: domain === "load" ? C().palette().warn : C().palette().ok,
+        emptyInfo: `${domainMeta.dbName} · ${tblName} 暂无 ${pointId} 历史实测`,
+        isNewDraft,
+        onCreateBlank: (dateStr) => {
+          mountPowerEditor(buildBlank96Rows(dateStr, editKey, { _orig_pv_kw: 0, _orig_wind_kw: 0 }), true);
+          bindTabs();
+        },
+        leftControlsHtml: `${subTabsHtml}`,
+        toast,
+        onSave: async (edited) => {
+          const payloadRows = edited.map((r) => buildPowerSaveRow(pointId, r, domain, point));
+          await api.post("/api/energy-measurements", { rows: payloadRows });
+          toast(`已保存 ${payloadRows.length} 条${domainMeta.shortLabel}实测至 ${domainMeta.dbName}`, "ok");
+          if (isNewDraft) renderEmbeddedPointDataPanel({ host, ctx, point, mode, subTabsHtml, onSwitchTab });
+        },
+      });
+    };
+    mountPowerEditor(rows, false);
     bindTabs();
   }
 

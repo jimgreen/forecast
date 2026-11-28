@@ -2837,6 +2837,26 @@ html[data-color-scheme="light"] .dom-tab.active {
   min-width: 0;
   width: 100%;
 }
+.curve-empty-state {
+  flex: 1 1 0;
+  min-height: 160px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  color: var(--text-secondary);
+}
+.curve-empty-msg {
+  font-family: var(--font-mono);
+  font-size: var(--fs-body, 13px);
+  color: var(--text-secondary);
+}
+.curve-empty-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
 .embedded-data-controls {
   display: flex;
   align-items: center;

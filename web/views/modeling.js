@@ -651,7 +651,6 @@
       if (!pt) return `<tr><td colspan="${domain === "weather" ? 7 : 9}" class="empty-cell">请在左侧点位树选择或新增点位</td></tr>`;
       const actions = `
         <button type="button" class="btn-link" data-edit-pt="${esc(pt.id)}">编辑</button>
-        <button type="button" class="btn-link danger" data-del-pt="${esc(pt.id)}">删除</button>
       `;
       const statusCell = `<span class="pill ${pt.enabled ? "ok" : "danger"}">${pt.enabled ? "启用" : "停用"}</span>`;
       const sampCell = pt.samp_point_id
