@@ -79,6 +79,8 @@ CREATE TABLE IF NOT EXISTS forecast_points (
     wind_capacity_kw REAL NOT NULL DEFAULT 0,
     load_capacity_kw REAL NOT NULL DEFAULT 0,
     objects_json TEXT NOT NULL DEFAULT '["pv", "wind", "load"]',
+    device_ids_json TEXT NOT NULL DEFAULT '[]',
+    samp_point_id TEXT NOT NULL DEFAULT '',
     enabled INTEGER NOT NULL DEFAULT 1 CHECK(enabled IN (0, 1)),
     model_name TEXT NOT NULL DEFAULT 'Ridge 15分钟基线',
     weather_source TEXT NOT NULL DEFAULT '本地采集 + Open-Meteo',
@@ -503,10 +505,27 @@ class ForecastDB:
             conn.close()
 
     def initialize(self) -> None:
-        """初始化三大专业 SQLite3 数据库，并同步各自 RTDB Native 目录。"""
+        """初始化三大专业 SQLite3 数据库，执行兼容列迁移，并同步各自 RTDB Native 目录。"""
         self._init_single_db(self.renewgen_path, RENEWGEN_SCHEMA_SQL, "renewgen", "新能源预测数据库")
         self._init_single_db(self.load_path, LOAD_SCHEMA_SQL, "load", "负荷预测数据库")
         self._init_single_db(self.weather_path, WEATHER_SCHEMA_SQL, "weather", "气象预测数据库")
+        # 兼容升级既有 renewgen.db：补齐预测点关联设备清单与 SAMP 历史点位列，并同步刷新 RTDB 目录
+        migrated = False
+        conn_rg = sqlite3.connect(self.renewgen_path, timeout=30)
+        try:
+            cols = {row[1] for row in conn_rg.execute("PRAGMA table_info(forecast_points)").fetchall()}
+            if "device_ids_json" not in cols:
+                conn_rg.execute("ALTER TABLE forecast_points ADD COLUMN device_ids_json TEXT NOT NULL DEFAULT '[]'")
+                migrated = True
+            if "samp_point_id" not in cols:
+                conn_rg.execute("ALTER TABLE forecast_points ADD COLUMN samp_point_id TEXT NOT NULL DEFAULT ''")
+                migrated = True
+            if migrated:
+                conn_rg.commit()
+                ensure_rtdb_catalog(conn_rg, "renewgen", "新能源预测数据库")
+                conn_rg.commit()
+        finally:
+            conn_rg.close()
         with self.connection() as conn:
             conn.execute(
                 "INSERT INTO schema_meta(key, value) VALUES('schema_version', ?) "
@@ -584,16 +603,36 @@ class ForecastDB:
             ("P008", "秦岭主站自动气象站", "气象地点", "grid", "weather", None, None, -74.9365, 163.7150, 0, 0, 0, 1, "NWP + 本地微气象融合", "本地采集 + Open-Meteo"),
             ("P009", "恩克斯堡北坡测风塔", "气象地点", "unit", "weather", None, None, -74.9310, 163.7225, 0, 0, 0, 1, "NWP + 本地微气象融合", "本地采集 + NOAA NWP"),
         ]
+        default_bindings: dict[str, tuple[list[str], str]] = {
+            "P001": ([f"ACWindGen:{i}" for i in range(1, 12)] + ["ACPVGen:1", "DCPVGen:1", "DCPVGen:2", "DCPVGen:3", "ACLoad:1", "DCLoad:1"], "samp_renewgen_p001"),
+            "P002": ([f"ACWindGen:{i}" for i in range(1, 12)], "samp_renewgen_p002"),
+            "P003": (["ACLoad:1", "ACLoad:2", "DCLoad:1", "HydroLoad:1"], "samp_load_p003"),
+            "P004": (["ACWindGen:1"], "samp_renewgen_p004"),
+            "P005": (["ACPVGen:1", "DCPVGen:1", "DCPVGen:2", "DCPVGen:3"], "samp_renewgen_p005"),
+            "P006": (["ACLoad:1", "DCLoad:1"], "samp_load_p006"),
+            "P007": (["ACLoad:2", "HydroLoad:1"], "samp_load_p007"),
+            "P008": ([], "samp_weather_p008"),
+            "P009": ([], "samp_weather_p009"),
+        }
         with self.connection() as conn:
             for row in points:
                 pid, name, ptype, scope_level, domain, parent_pid, weather_pid, lat, lon, pv, wind, load_cap, enabled, model_name, weather_src = row
                 objs = self._objects_for_point(ptype, pv, wind, domain)
+                def_devs, def_samp = default_bindings.get(pid, ([], f"samp_{domain}_{pid.lower()}"))
                 conn.execute(
                     """INSERT INTO forecast_points
-                    (point_id,name,point_type,scope_level,domain,parent_point_id,weather_point_id,latitude,longitude,pv_capacity_kw,wind_capacity_kw,load_capacity_kw,objects_json,enabled,model_name,weather_source,created_at,updated_at)
-                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    (point_id,name,point_type,scope_level,domain,parent_point_id,weather_point_id,latitude,longitude,pv_capacity_kw,wind_capacity_kw,load_capacity_kw,objects_json,device_ids_json,samp_point_id,enabled,model_name,weather_source,created_at,updated_at)
+                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                     ON CONFLICT(point_id) DO NOTHING""",
-                    (pid, name, ptype, scope_level, domain, parent_pid, weather_pid, lat, lon, pv, wind, load_cap, json.dumps(objs, ensure_ascii=False), enabled, model_name, weather_src, now, now),
+                    (pid, name, ptype, scope_level, domain, parent_pid, weather_pid, lat, lon, pv, wind, load_cap, json.dumps(objs, ensure_ascii=False), json.dumps(def_devs, ensure_ascii=False), def_samp, enabled, model_name, weather_src, now, now),
+                )
+                # 对已有老库记录中尚未绑定默认设备或 SAMP 点位的行做温和补齐
+                conn.execute(
+                    """UPDATE forecast_points
+                       SET device_ids_json = CASE WHEN COALESCE(TRIM(device_ids_json), '') IN ('', '[]') THEN ? ELSE device_ids_json END,
+                           samp_point_id = CASE WHEN COALESCE(TRIM(samp_point_id), '') = '' THEN ? ELSE samp_point_id END
+                       WHERE point_id = ?""",
+                    (json.dumps(def_devs, ensure_ascii=False), def_samp, pid),
                 )
             nwp = [
                 ("openmeteo-icon", "Open-Meteo", "open-meteo.com", "ICON / IFS (15min · 历史+预测)", "https://api.open-meteo.com/v1/forecast", 15, ["wind_speed_10m", "temperature_2m", "shortwave_radiation"]),
@@ -673,23 +712,43 @@ class ForecastDB:
         objects = point.get("objects")
         if not objects:
             objects = self._objects_for_point(ptype, pv_val, wind_val, domain)
+        raw_devices = point.get("device_ids")
+        if raw_devices is None:
+            # 未显式传入 device_ids 时保留库中已有绑定
+            with self.connection() as conn:
+                old_row = conn.execute("SELECT device_ids_json, samp_point_id FROM forecast_points WHERE point_id=?", (pid,)).fetchone()
+            device_ids = json.loads(old_row["device_ids_json"] or "[]") if old_row and old_row["device_ids_json"] else []
+            existing_samp = str(old_row["samp_point_id"] or "") if old_row else ""
+        else:
+            device_ids = [str(d).strip() for d in (raw_devices if isinstance(raw_devices, list) else []) if str(d).strip()]
+            existing_samp = ""
+        if "samp_point_id" in point:
+            samp_point_id = str(point.get("samp_point_id") or "").strip()
+        else:
+            if raw_devices is not None:
+                with self.connection() as conn:
+                    old_row = conn.execute("SELECT samp_point_id FROM forecast_points WHERE point_id=?", (pid,)).fetchone()
+                existing_samp = str(old_row["samp_point_id"] or "") if old_row else ""
+            samp_point_id = existing_samp
         enabled_int = int(bool(point.get("enabled", True)))
         with self.connection() as conn:
             conn.execute(
                 """INSERT INTO forecast_points
-                (point_id,name,point_type,scope_level,domain,parent_point_id,weather_point_id,latitude,longitude,pv_capacity_kw,wind_capacity_kw,load_capacity_kw,objects_json,enabled,model_name,weather_source,created_at,updated_at)
-                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                (point_id,name,point_type,scope_level,domain,parent_point_id,weather_point_id,latitude,longitude,pv_capacity_kw,wind_capacity_kw,load_capacity_kw,objects_json,device_ids_json,samp_point_id,enabled,model_name,weather_source,created_at,updated_at)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 ON CONFLICT(point_id) DO UPDATE SET name=excluded.name, point_type=excluded.point_type,
                 scope_level=excluded.scope_level, domain=excluded.domain, parent_point_id=excluded.parent_point_id,
                 weather_point_id=excluded.weather_point_id,
                 latitude=excluded.latitude, longitude=excluded.longitude, pv_capacity_kw=excluded.pv_capacity_kw,
                 wind_capacity_kw=excluded.wind_capacity_kw, load_capacity_kw=excluded.load_capacity_kw,
-                objects_json=excluded.objects_json, enabled=excluded.enabled, model_name=excluded.model_name,
+                objects_json=excluded.objects_json, device_ids_json=excluded.device_ids_json,
+                samp_point_id=excluded.samp_point_id, enabled=excluded.enabled, model_name=excluded.model_name,
                 weather_source=excluded.weather_source, updated_at=excluded.updated_at""",
                 (
                     pid, point["name"], ptype, scope_level, domain, parent_pid, weather_pid,
                     point.get("lat"), point.get("lon"), pv_val, wind_val, load_val,
-                    json.dumps(objects, ensure_ascii=False), enabled_int,
+                    json.dumps(objects, ensure_ascii=False), json.dumps(device_ids, ensure_ascii=False), samp_point_id,
+                    enabled_int,
                     point.get("model", "Ridge 15分钟基线"), point.get("source", "本地采集 + Open-Meteo"), now, now,
                 ),
             )
@@ -752,6 +811,8 @@ class ForecastDB:
                     "wind": row["wind_capacity_kw"],
                     "load_capacity_kw": row["load_capacity_kw"] if "load_capacity_kw" in row_keys else 0.0,
                     "objects": json.loads(row["objects_json"] or "[]"),
+                    "device_ids": json.loads(row["device_ids_json"] or "[]") if "device_ids_json" in row_keys else [],
+                    "samp_point_id": str(row["samp_point_id"] or "") if "samp_point_id" in row_keys else "",
                     "enabled": bool(row["enabled"]), "model": row["model_name"], "source": row["weather_source"],
                     "quality": quality, "lastRun": row["last_run_at"] or "未运行",
                     "run_count": int(row["run_count"] or 0),

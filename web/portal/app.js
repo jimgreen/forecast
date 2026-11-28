@@ -39,6 +39,8 @@
   const state = {
     points: [],
     objects: [],
+    sampPoints: [],
+    sampDbPath: "",
     activeDomain: savedDomain,
     selectedPointByDomain: { weather: "P008", renewable: "P001", load: "P001" },
     selectedPoint: savedDomain === "weather" ? "P008" : "P001",
@@ -167,10 +169,26 @@
     const defaultId = existing?.id || `P${String(state.points.length + 1).padStart(3, "0")}`;
     const initLat = coordOverride?.lat ?? existing?.lat ?? -74.9369;
     const initLon = coordOverride?.lon ?? existing?.lon ?? 163.7145;
+    const sampPrefix = dom === "weather" ? "weather" : dom === "load" ? "load" : "renewgen";
+    const defaultSamp = existing?.samp_point_id || `samp_${sampPrefix}_${defaultId.toLowerCase()}`;
+    const sampCandidates = (() => {
+      const seen = new Set();
+      const out = [];
+      for (const sp of state.sampPoints || []) {
+        const sid = sp.samp_point_id || sp.name;
+        if (sid && !seen.has(sid)) { seen.add(sid); out.push({ id: sid, desc: sp.source_table ? `${sp.source_table}.${sp.field_name || ""}` : "samp_define" }); }
+      }
+      for (const pt of state.points || []) {
+        if (pt.samp_point_id && !seen.has(pt.samp_point_id)) { seen.add(pt.samp_point_id); out.push({ id: pt.samp_point_id, desc: pt.name }); }
+      }
+      if (!seen.has(defaultSamp)) out.push({ id: defaultSamp, desc: "建议点位" });
+      return out;
+    })();
 
     let domainFieldsHtml = "";
     if (dom === "weather") {
       domainFieldsHtml = `
+        <label class="field"><span>SAMP 历史点位</span><input id="mPtSamp" list="mPtSampList" class="ctrl" value="${esc(defaultSamp)}" required placeholder="关联 SAMP 历史点位"></label>
         <label class="field"><span>纬度</span><input id="mPtLat" type="number" step="0.0001" class="ctrl" value="${Number(initLat).toFixed(4)}"></label>
         <label class="field"><span>经度</span><input id="mPtLon" type="number" step="0.0001" class="ctrl" value="${Number(initLon).toFixed(4)}"></label>
       `;
@@ -189,6 +207,7 @@
             ${weatherPts.map((w) => `<option value="${esc(w.id)}" ${existing?.weather_point_id === w.id ? "selected" : ""}>${esc(w.id)} · ${esc(w.name)}</option>`).join("")}
           </select>
         </label>
+        <label class="field"><span>SAMP 历史点位</span><input id="mPtSamp" list="mPtSampList" class="ctrl" value="${esc(defaultSamp)}" required placeholder="关联 SAMP 历史点位"></label>
         <label class="field"><span>光伏装机 (kW)</span><input id="mPtPv" type="number" min="0" class="ctrl" value="${existing?.pv ?? 120}"></label>
         <label class="field"><span>风电装机 (kW)</span><input id="mPtWind" type="number" min="0" class="ctrl" value="${existing?.wind ?? 140}"></label>
         <label class="field"><span>纬度</span><input id="mPtLat" type="number" step="0.0001" class="ctrl" value="${Number(initLat).toFixed(4)}"></label>
@@ -209,6 +228,7 @@
             ${weatherPts.map((w) => `<option value="${esc(w.id)}" ${existing?.weather_point_id === w.id ? "selected" : ""}>${esc(w.id)} · ${esc(w.name)}</option>`).join("")}
           </select>
         </label>
+        <label class="field"><span>SAMP 历史点位</span><input id="mPtSamp" list="mPtSampList" class="ctrl" value="${esc(defaultSamp)}" required placeholder="关联 SAMP 历史点位"></label>
         <label class="field"><span>额定负荷 (kW)</span><input id="mPtLoad" type="number" min="0" class="ctrl" value="${existing?.load_capacity_kw ?? 150}"></label>
         <label class="field"><span>纬度</span><input id="mPtLat" type="number" step="0.0001" class="ctrl" value="${Number(initLat).toFixed(4)}"></label>
         <label class="field"><span>经度</span><input id="mPtLon" type="number" step="0.0001" class="ctrl" value="${Number(initLon).toFixed(4)}"></label>
@@ -228,6 +248,9 @@
               <option value="0" ${existing?.enabled === false ? "selected" : ""}>停用</option>
             </select>
           </label>
+          <datalist id="mPtSampList">
+            ${sampCandidates.map((s) => `<option value="${esc(s.id)}">${esc(s.desc)}</option>`).join("")}
+          </datalist>
         </form>
       `,
       footHtml: `<button type="button" class="btn" id="mPtCancel">${esc(t("action.cancel"))}</button><button type="button" class="btn btn-primary" id="mPtSave">${esc(t("action.save"))}</button>`,
@@ -237,7 +260,9 @@
     document.getElementById("mPtSave").addEventListener("click", async () => {
       const name = document.getElementById("mPtName").value.trim();
       const id = document.getElementById("mPtId").value.trim();
+      const sampPointId = (document.getElementById("mPtSamp")?.value || "").trim();
       if (!id || !name) { toast("点位编号与名称不能为空", "error"); return; }
+      if (!sampPointId) { toast("请关联 SAMP 历史数据点位", "error"); return; }
       const targetDomain = existing?.domain === "mixed" ? "mixed" : dom;
       const scope_level = dom === "weather" ? "grid" : (document.getElementById("mPtScope")?.value || existing?.scope_level || "grid");
       const weatherPt = dom === "weather" ? null : (document.getElementById("mPtWeather")?.value || null);
@@ -250,6 +275,7 @@
           scope_level,
           weather_point_id: weatherPt,
           parent_point_id: existing?.parent_point_id || null,
+          samp_point_id: sampPointId,
           lat: Number(document.getElementById("mPtLat")?.value ?? initLat),
           lon: Number(document.getElementById("mPtLon")?.value ?? initLon),
           pv: dom === "renewable" ? Number(document.getElementById("mPtPv").value || 0) : (existing?.pv ?? 0),
@@ -427,9 +453,15 @@
   }
 
   async function reloadMeta() {
-    const [pRes, oRes] = await Promise.all([api.get("/api/points"), api.get("/api/objects")]);
+    const [pRes, oRes, sRes] = await Promise.all([
+      api.get("/api/points"),
+      api.get("/api/objects"),
+      api.get("/api/samp-points").catch(() => ({ points: [], db_path: "" })),
+    ]);
     state.points = pRes.points || [];
     state.objects = oRes.objects || [];
+    state.sampPoints = sRes.points || [];
+    state.sampDbPath = sRes.db_path || "";
     state.ensureDomainPoint();
   }
 

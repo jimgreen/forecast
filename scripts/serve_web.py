@@ -38,6 +38,7 @@ from forecast_pipeline.fusion import fuse_weather  # noqa: E402
 from forecast_pipeline.providers import MultiSourceNWPProvider, OpenMeteoProvider  # noqa: E402
 from forecast_pipeline.schema import WEATHER_COLUMNS, make_future_index  # noqa: E402
 from forecast_pipeline.storage import ForecastDB, seed_from_demo_csv, seed_multi_source_nwp_forecasts  # noqa: E402
+from forecast_pipeline.device_catalog import load_model_devices, load_samp_points  # noqa: E402
 from forecast_pipeline.analytics import (  # noqa: E402
     AnalyticsService,
     DOMAIN_TO_KIND,
@@ -826,6 +827,10 @@ def point_payload(payload: dict[str, object]) -> dict[str, object]:
         raise ValueError("domain must be weather, renewable, load, or mixed")
     if "objects" in point and not isinstance(point["objects"], list):
         raise ValueError("objects must be an array")
+    if "device_ids" in point and not isinstance(point["device_ids"], list):
+        raise ValueError("device_ids must be an array")
+    if "samp_point_id" in point and point["samp_point_id"] is not None:
+        point["samp_point_id"] = str(point["samp_point_id"]).strip()
     return point
 
 
@@ -1456,6 +1461,11 @@ class Handler(BaseHTTPRequestHandler):
                     domain=query.get("domain", [None])[0],
                     scope_level=query.get("scope_level", [None])[0],
                 )})
+            elif parsed.path == "/api/model-devices":
+                dom = query.get("domain", [None])[0]
+                self.json_response(load_model_devices(domain=dom))
+            elif parsed.path == "/api/samp-points":
+                self.json_response(load_samp_points())
             elif parsed.path == "/api/objects":
                 self.json_response({"objects": DB.list_objects(enabled_only=False)})
             elif parsed.path in {"/api/forecast", "/api/curves"}:

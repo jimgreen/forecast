@@ -362,7 +362,7 @@
 
   /* ==================== 1. 预测点定义 (/points) ==================== */
   async function renderDomainPoints(ctx) {
-    const { state, domain, domainMeta } = ctx;
+    const { state, api, domain, domainMeta } = ctx;
     const domainPoints = state.pointsForDomain(domain);
     const scopeFilter = domain === "weather" ? "all" : (state.pointScopeFilter || "all");
     const visiblePoints = scopeFilter === "all" ? domainPoints : domainPoints.filter((p) => (p.scope_level || "grid") === scopeFilter);
@@ -372,6 +372,28 @@
       state.selectedPointByDomain[domain] = activePt.id;
     }
 
+    const [devCatalog, sampRes, settingsRes] = await Promise.all([
+      domain === "weather"
+        ? Promise.resolve({ status: "ok", db_path: "", groups: [], devices: [] })
+        : api.get(`/api/model-devices?domain=${encodeURIComponent(domain)}`).catch(() => ({ status: "error", db_path: "", groups: [], devices: [] })),
+      api.get("/api/samp-points").catch(() => ({ status: "error", db_path: "", points: [] })),
+      domain === "weather"
+        ? Promise.resolve({ settings: {} })
+        : api.get("/api/settings").catch(() => ({ settings: {} })),
+    ]);
+    if (ctx.isStale?.()) return;
+
+    const allDevices = devCatalog.devices || [];
+    const deviceGroups = devCatalog.groups || [];
+    const deviceById = new Map(allDevices.map((d) => [d.device_id, d]));
+    const sampList = sampRes.points || state.sampPoints || [];
+    const settingsObj = settingsRes.settings || {};
+    const pointModelsMap = settingsObj.pointModels || {};
+    const weatherPts = state.points.filter((p) => p.domain === "weather");
+
+    const domainDeviceSet = new Set(allDevices.map((d) => d.device_id));
+    const countDomainDevices = (pt) => (Array.isArray(pt.device_ids) ? pt.device_ids.filter((id) => domainDeviceSet.has(id)).length : 0);
+
     const kpis = [
       { label: "库", value: domainMeta.dbName, tone: "accent" },
       { label: `${domainMeta.shortLabel}点位`, value: `${domainPoints.filter((p) => p.enabled).length}/${domainPoints.length}`, tone: "ok" },
@@ -379,20 +401,25 @@
     if (domain === "renewable") {
       const totalPv = domainPoints.reduce((s, p) => s + Number(p.pv || 0), 0);
       const totalWind = domainPoints.reduce((s, p) => s + Number(p.wind || 0), 0);
-      kpis.push({ label: "风电总装机", value: num(totalWind, 0), unit: "kW", tone: "ok" });
-      kpis.push({ label: "光伏总装机", value: num(totalPv, 0), unit: "kW" });
+      kpis.push({ label: "模型设备", value: String(allDevices.length), unit: "台", tone: "accent" });
+      kpis.push({ label: "风电装机", value: num(totalWind, 0), unit: "kW", tone: "ok" });
+      kpis.push({ label: "光伏装机", value: num(totalPv, 0), unit: "kW" });
     } else if (domain === "load") {
       const totalLoad = domainPoints.reduce((s, p) => s + Number(p.load_capacity_kw || 0), 0);
-      kpis.push({ label: "额定负荷合计", value: num(totalLoad, 0), unit: "kW", tone: "warn" });
+      kpis.push({ label: "负荷设备", value: String(allDevices.length), unit: "台", tone: "accent" });
+      kpis.push({ label: "额定负荷", value: num(totalLoad, 0), unit: "kW", tone: "warn" });
+    } else {
+      const sampBound = domainPoints.filter((p) => Boolean(p.samp_point_id)).length;
+      kpis.push({ label: "SAMP 关联", value: `${sampBound}/${domainPoints.length}`, tone: sampBound === domainPoints.length ? "ok" : "warn" });
     }
     U().renderKpiStrip(kpis);
 
     const headCols =
       domain === "weather"
-        ? `<th>点位编号</th><th>气象站名称</th><th class="num">纬度</th><th class="num">经度</th><th>状态</th><th>操作</th>`
+        ? `<th>点位编号</th><th>气象站名称</th><th>SAMP 历史点位</th><th class="num">纬度</th><th class="num">经度</th><th>状态</th><th>操作</th>`
         : domain === "renewable"
-        ? `<th>点位编号</th><th>名称</th><th>粒度</th><th>气象输入</th><th class="num">风电 / 光伏装机 (kW)</th><th>状态</th><th>操作</th>`
-        : `<th>点位编号</th><th>名称</th><th>粒度</th><th>气象输入</th><th class="num">额定负荷 (kW)</th><th>状态</th><th>操作</th>`;
+        ? `<th>点位编号</th><th>名称</th><th>粒度</th><th>气象输入</th><th>关联设备</th><th>SAMP 历史点位</th><th class="num">风 / 光 (kW)</th><th>状态</th><th>操作</th>`
+        : `<th>点位编号</th><th>名称</th><th>粒度</th><th>气象输入</th><th>关联设备</th><th>SAMP 历史点位</th><th class="num">额定负荷 (kW)</th><th>状态</th><th>操作</th>`;
 
     const bodyRows = visiblePoints
       .map((pt) => {
@@ -402,22 +429,30 @@
           <button type="button" class="btn-link danger" data-del-pt="${esc(pt.id)}">删除</button>
         `;
         const statusCell = `<span class="pill ${pt.enabled ? "ok" : "danger"}">${pt.enabled ? "启用" : "停用"}</span>`;
+        const sampCell = pt.samp_point_id
+          ? `<span class="pill mono">${esc(pt.samp_point_id)}</span>`
+          : `<span class="pill warn">未绑定</span>`;
         if (domain === "weather") {
           return `<tr class="${isSel ? "selected" : ""}" data-select-pt="${esc(pt.id)}" style="cursor:pointer">
             <td><b>${esc(pt.id)}</b></td>
             <td>${esc(pt.name)}</td>
+            <td>${sampCell}</td>
             <td class="num">${num(pt.lat, 4)}</td>
             <td class="num">${num(pt.lon, 4)}</td>
             <td>${statusCell}</td>
             <td>${actions}</td>
           </tr>`;
         }
+        const devCount = countDomainDevices(pt);
+        const devBadge = `<span class="pill ${devCount > 0 ? "accent" : "warn"}" data-row-dev-cnt="${esc(pt.id)}">${devCount} 台</span>`;
         if (domain === "renewable") {
           return `<tr class="${isSel ? "selected" : ""}" data-select-pt="${esc(pt.id)}" style="cursor:pointer">
             <td><b>${esc(pt.id)}</b></td>
             <td>${esc(pt.name)}</td>
             <td><span class="pill accent">${esc(t(`scope.${pt.scope_level || "grid"}`))}</span></td>
             <td>${pt.weather_point_id ? `<span class="pill">${esc(pt.weather_point_id)}</span>` : "自动"}</td>
+            <td>${devBadge}</td>
+            <td>${sampCell}</td>
             <td class="num">${num(pt.wind, 0)} / ${num(pt.pv, 0)}</td>
             <td>${statusCell}</td>
             <td>${actions}</td>
@@ -428,6 +463,8 @@
           <td>${esc(pt.name)}</td>
           <td><span class="pill accent">${esc(t(`scope.${pt.scope_level || "grid"}`))}</span></td>
           <td>${pt.weather_point_id ? `<span class="pill">${esc(pt.weather_point_id)}</span>` : "自动"}</td>
+          <td>${devBadge}</td>
+          <td>${sampCell}</td>
           <td class="num">${num(pt.load_capacity_kw, 0)}</td>
           <td>${statusCell}</td>
           <td>${actions}</td>
@@ -435,7 +472,57 @@
       })
       .join("");
 
+    const colSpan = domain === "weather" ? 7 : 9;
     const distToBase = activePt ? Math.round(geoDistanceMeters(-74.9369, 163.7145, Number(activePt.lat || -74.9369), Number(activePt.lon || 163.7145))) : 0;
+
+    // 底部主工作区：气象域展示极地坐标交互地图；新能源/负荷域展示左设备树 + 右参数配置双栏
+    const bottomSectionHtml =
+      domain === "weather"
+        ? `
+          <section class="panel points-map-panel">
+            <div class="panel-head">
+              <h2>南极秦岭站 · 恩克斯堡岛 气象点位分布图</h2>
+              <div class="panel-head-actions">
+                <span class="pill accent" id="ptMapActiveInfo">${activePt ? `${esc(activePt.id)} · ${esc(activePt.name)} (${Math.abs(Number(activePt.lat)).toFixed(4)}°S, ${Number(activePt.lon).toFixed(4)}°E · 距主站 ${distToBase}m)` : "点击地图空白处可取坐标新建"}</span>
+                <span class="chart-readout" id="ptMapCursorReadout">74.9369°S, 163.7145°E</span>
+              </div>
+            </div>
+            <div class="polar-map-wrap">
+              <svg class="chart-svg polar-map-svg" id="ptPolarMapSvg"></svg>
+            </div>
+          </section>
+        `
+        : `
+          <div class="points-device-split">
+            <section class="panel device-tree-panel">
+              <div class="panel-head">
+                <h2>${domain === "renewable" ? "新能源设备树" : "负荷设备列表"} (${allDevices.length})</h2>
+                <div class="panel-head-actions">
+                  <span class="pill mono" title="${esc(devCatalog.db_path || "")}">devices.db</span>
+                  <button type="button" class="btn-link" id="devSelectAllBtn">全选</button>
+                  <button type="button" class="btn-link" id="devClearAllBtn">清空</button>
+                </div>
+              </div>
+              <div class="device-tree-toolbar">
+                <input id="devTreeSearch" class="ctrl" type="search" placeholder="筛选设备名 / 编号 / 节点">
+                <span class="pill accent" id="devPickedBadge">已选 0 台</span>
+              </div>
+              <div class="device-tree-body" id="devTreeBody"></div>
+            </section>
+
+            <section class="panel point-config-panel">
+              <div class="panel-head">
+                <h2 id="ptCfgTitle">${activePt ? `${esc(activePt.id)} · ${esc(activePt.name)} 参数配置` : "点位参数配置"}</h2>
+                <div class="panel-head-actions">
+                  <button type="button" class="btn" id="ptSyncCapBtn">${domain === "renewable" ? "按设备同步装机" : "按设备同步负荷"}</button>
+                  <button type="button" class="btn btn-primary" id="ptSaveCfgBtn">保存配置与关联</button>
+                </div>
+              </div>
+              <div class="point-config-body" id="ptConfigBody"></div>
+            </section>
+          </div>
+        `;
+
     const stage = document.getElementById("viewStage");
     stage.innerHTML = `
       <div class="points-layout">
@@ -454,65 +541,392 @@
           <div class="table-wrap">
             <table class="data-table">
               <thead><tr>${headCols}</tr></thead>
-              <tbody>${bodyRows || `<tr><td colspan="7" class="empty-cell">暂无点位</td></tr>`}</tbody>
+              <tbody>${bodyRows || `<tr><td colspan="${colSpan}" class="empty-cell">暂无点位</td></tr>`}</tbody>
             </table>
           </div>
         </section>
-
-        <section class="panel points-map-panel">
-          <div class="panel-head">
-            <h2>南极秦岭站 · 恩克斯堡岛 ${esc(domainMeta.shortLabel)}点位分布图</h2>
-            <div class="panel-head-actions">
-              <span class="pill accent" id="ptMapActiveInfo">${activePt ? `${esc(activePt.id)} · ${esc(activePt.name)} (${Math.abs(Number(activePt.lat)).toFixed(4)}°S, ${Number(activePt.lon).toFixed(4)}°E · 距主站 ${distToBase}m)` : "点击地图空白处可取坐标新建"}</span>
-              <span class="chart-readout" id="ptMapCursorReadout">74.9369°S, 163.7145°E</span>
-            </div>
-          </div>
-          <div class="polar-map-wrap">
-            <svg class="chart-svg polar-map-svg" id="ptPolarMapSvg"></svg>
-          </div>
-        </section>
+        ${bottomSectionHtml}
       </div>
     `;
 
-    const renderMap = (selId) => {
-      const selPt = visiblePoints.find((p) => p.id === selId) || visiblePoints[0];
-      const infoEl = document.getElementById("ptMapActiveInfo");
-      if (infoEl && selPt) {
-        const dM = Math.round(geoDistanceMeters(-74.9369, 163.7145, Number(selPt.lat || -74.9369), Number(selPt.lon || 163.7145)));
-        infoEl.textContent = `${selPt.id} · ${selPt.name} (${Math.abs(Number(selPt.lat)).toFixed(4)}°S, ${Number(selPt.lon).toFixed(4)}°E · 距主站 ${dM}m)`;
-      }
+    /* ---------- 气象域：上方台账 ↔ 下方极地地图双向联动 ---------- */
+    if (domain === "weather") {
+      const renderMap = (selId) => {
+        const selPt = visiblePoints.find((p) => p.id === selId) || visiblePoints[0];
+        const infoEl = document.getElementById("ptMapActiveInfo");
+        if (infoEl && selPt) {
+          const dM = Math.round(geoDistanceMeters(-74.9369, 163.7145, Number(selPt.lat || -74.9369), Number(selPt.lon || 163.7145)));
+          infoEl.textContent = `${selPt.id} · ${selPt.name} (${Math.abs(Number(selPt.lat)).toFixed(4)}°S, ${Number(selPt.lon).toFixed(4)}°E · 距主站 ${dM}m)`;
+        }
+        stage.querySelectorAll("tr[data-select-pt]").forEach((tr) => {
+          tr.classList.toggle("selected", tr.dataset.selectPt === selId);
+        });
+        renderPolarPointsMap(document.getElementById("ptPolarMapSvg"), visiblePoints, {
+          domain,
+          selectedId: selId,
+          coordReadoutEl: document.getElementById("ptMapCursorReadout"),
+          onSelectPoint: (pid) => {
+            state.selectedPoint = pid;
+            state.selectedPointByDomain[domain] = pid;
+            renderMap(pid);
+          },
+          onPickCoord: (coord) => {
+            ctx.openPointModal(null, domain, async () => {
+              await ctx.reloadMeta();
+              renderDomainPoints(ctx);
+            }, coord);
+          },
+        });
+      };
+
+      renderMap(activePt?.id || null);
       stage.querySelectorAll("tr[data-select-pt]").forEach((tr) => {
-        tr.classList.toggle("selected", tr.dataset.selectPt === selId);
-      });
-      renderPolarPointsMap(document.getElementById("ptPolarMapSvg"), visiblePoints, {
-        domain,
-        selectedId: selId,
-        coordReadoutEl: document.getElementById("ptMapCursorReadout"),
-        onSelectPoint: (pid) => {
+        tr.addEventListener("click", (e) => {
+          if (e.target.closest("button")) return;
+          const pid = tr.dataset.selectPt;
           state.selectedPoint = pid;
           state.selectedPointByDomain[domain] = pid;
           renderMap(pid);
-        },
-        onPickCoord: (coord) => {
-          ctx.openPointModal(null, domain, async () => {
-            await ctx.reloadMeta();
-            renderDomainPoints(ctx);
-          }, coord);
-        },
+        });
       });
-    };
+    } else {
+      /* ---------- 新能源 / 负荷域：左设备树多选 ↔ 右参数配置双栏 ---------- */
+      let currentPtId = activePt?.id || null;
+      let selectedDevSet = new Set();
+      let searchKw = "";
 
-    renderMap(activePt?.id || null);
+      const getCurrentPt = () => visiblePoints.find((p) => p.id === currentPtId) || visiblePoints[0] || null;
 
-    stage.querySelectorAll("tr[data-select-pt]").forEach((tr) => {
-      tr.addEventListener("click", (e) => {
-        if (e.target.closest("button")) return;
-        const pid = tr.dataset.selectPt;
+      const summarizePicked = () => {
+        const pickedDevs = [...selectedDevSet].map((id) => deviceById.get(id)).filter(Boolean);
+        let windCnt = 0, pvCnt = 0, windKw = 0, pvKw = 0, loadKw = 0;
+        for (const d of pickedDevs) {
+          const kw = Number(d.rated_kw || 0);
+          if (d.category === "wind") { windCnt++; windKw += kw; }
+          else if (d.category === "pv") { pvCnt++; pvKw += kw; }
+          else { loadKw += kw; }
+        }
+        return { pickedDevs, windCnt, pvCnt, windKw: Math.round(windKw * 10) / 10, pvKw: Math.round(pvKw * 10) / 10, loadKw: Math.round(loadKw * 10) / 10 };
+      };
+
+      const refreshPickedSummaryUI = () => {
+        const s = summarizePicked();
+        const badge = document.getElementById("devPickedBadge");
+        if (badge) badge.textContent = `已选 ${s.pickedDevs.length} 台`;
+
+        const summaryEl = document.getElementById("ptDevSummaryBar");
+        if (summaryEl) {
+          summaryEl.innerHTML =
+            domain === "renewable"
+              ? `<span class="pill ok">风电 ${s.windCnt} 台 · ${num(s.windKw, 1)} kW</span>
+                 <span class="pill accent">光伏 ${s.pvCnt} 台 · ${num(s.pvKw, 1)} kW</span>
+                 <span class="pill">合计 ${num(s.windKw + s.pvKw, 1)} kW</span>`
+              : `<span class="pill warn">负荷设备 ${s.pickedDevs.length} 台</span>
+                 <span class="pill accent">额定合计 ${num(s.loadKw, 1)} kW</span>`;
+        }
+
+        const chipsEl = document.getElementById("ptDevChips");
+        if (chipsEl) {
+          chipsEl.innerHTML = s.pickedDevs.length
+            ? s.pickedDevs
+                .map((d) => `<span class="dev-chip" title="${esc(d.device_id)}">${esc(d.name)}<em>${num(d.rated_kw, 1)} kW</em></span>`)
+                .join("")
+            : `<span class="empty-inline">请在左侧勾选 1 台或多台${domain === "renewable" ? "风电/光伏" : "负荷"}设备</span>`;
+        }
+
+        // 同步各分组复选框勾选/半选状态与计数
+        deviceGroups.forEach((grp) => {
+          const gIds = (grp.devices || []).map((d) => d.device_id);
+          const pickedInGrp = gIds.filter((id) => selectedDevSet.has(id)).length;
+          const gCb = document.querySelector(`[data-grp-cb="${CSS.escape(grp.group_id)}"]`);
+          if (gCb) {
+            gCb.checked = gIds.length > 0 && pickedInGrp === gIds.length;
+            gCb.indeterminate = pickedInGrp > 0 && pickedInGrp < gIds.length;
+          }
+          const gCnt = document.querySelector(`[data-grp-cnt="${CSS.escape(grp.group_id)}"]`);
+          if (gCnt) gCnt.textContent = `${pickedInGrp}/${gIds.length}`;
+        });
+      };
+
+      const renderDeviceTree = () => {
+        const host = document.getElementById("devTreeBody");
+        if (!host) return;
+        const kw = searchKw.trim().toLowerCase();
+        if (!deviceGroups.length) {
+          host.innerHTML = `<div class="empty-cell">未从 devices.db 检测到${domain === "renewable" ? "新能源" : "负荷"}设备</div>`;
+          refreshPickedSummaryUI();
+          return;
+        }
+        host.innerHTML = deviceGroups
+          .map((grp) => {
+            const devs = (grp.devices || []).filter((d) => {
+              if (!kw) return true;
+              return (
+                String(d.name || "").toLowerCase().includes(kw) ||
+                String(d.device_id || "").toLowerCase().includes(kw) ||
+                String(d.node ?? "").toLowerCase().includes(kw)
+              );
+            });
+            const gTotalKw = (grp.devices || []).reduce((acc, d) => acc + Number(d.rated_kw || 0), 0);
+            const pickedInGrp = (grp.devices || []).filter((d) => selectedDevSet.has(d.device_id)).length;
+            return `
+              <details class="dev-tree-group" open>
+                <summary class="dev-tree-head">
+                  <input type="checkbox" class="dev-cb" data-grp-cb="${esc(grp.group_id)}" ${grp.devices.length && pickedInGrp === grp.devices.length ? "checked" : ""}>
+                  <span class="dev-grp-title">${esc(grp.label)}</span>
+                  <span class="dev-grp-meta" data-grp-cnt="${esc(grp.group_id)}">${pickedInGrp}/${grp.devices.length}</span>
+                  <span class="dev-grp-kw">${num(gTotalKw, 1)} kW</span>
+                </summary>
+                <div class="dev-tree-items">
+                  ${devs
+                    .map((d) => {
+                      const checked = selectedDevSet.has(d.device_id);
+                      const specTxt =
+                        d.category === "wind"
+                          ? `切入 ${num(d.specs?.cut_in_mps, 1)} / 额定 ${num(d.specs?.rated_mps, 0)} m/s`
+                          : d.category === "pv"
+                          ? `效率 ${num((d.specs?.efficiency || 0) * 100, 0)}%`
+                          : d.category === "hydro_load"
+                          ? `氢流 ${num(d.specs?.flow_set, 2)}`
+                          : `节点 ${d.node ?? "—"}`;
+                      return `
+                        <label class="dev-tree-item ${checked ? "is-checked" : ""}" data-dev-row="${esc(d.device_id)}">
+                          <input type="checkbox" class="dev-cb" data-dev-cb="${esc(d.device_id)}" ${checked ? "checked" : ""}>
+                          <span class="dev-item-main">
+                            <b>${esc(d.name)}</b>
+                            <small>${esc(d.device_id)} · ${esc(specTxt)}</small>
+                          </span>
+                          <span class="dev-item-kw">${num(d.rated_kw, 1)} kW</span>
+                        </label>
+                      `;
+                    })
+                    .join("") || `<div class="dev-empty-row">无匹配设备</div>`}
+                </div>
+              </details>
+            `;
+          })
+          .join("");
+
+        // 绑定分组全选/取消
+        host.querySelectorAll("[data-grp-cb]").forEach((cb) => {
+          cb.addEventListener("click", (e) => e.stopPropagation());
+          cb.addEventListener("change", () => {
+            const grp = deviceGroups.find((g) => g.group_id === cb.dataset.grpCb);
+            if (!grp) return;
+            (grp.devices || []).forEach((d) => {
+              if (cb.checked) selectedDevSet.add(d.device_id);
+              else selectedDevSet.delete(d.device_id);
+            });
+            renderDeviceTree();
+          });
+        });
+
+        // 绑定单台设备勾选
+        host.querySelectorAll("[data-dev-cb]").forEach((cb) => {
+          cb.addEventListener("change", () => {
+            const did = cb.dataset.devCb;
+            if (cb.checked) selectedDevSet.add(did);
+            else selectedDevSet.delete(did);
+            cb.closest(".dev-tree-item")?.classList.toggle("is-checked", cb.checked);
+            refreshPickedSummaryUI();
+          });
+        });
+
+        refreshPickedSummaryUI();
+      };
+
+      const renderConfigForm = () => {
+        const pt = getCurrentPt();
+        const titleEl = document.getElementById("ptCfgTitle");
+        const bodyEl = document.getElementById("ptConfigBody");
+        if (!bodyEl) return;
+        if (!pt) {
+          if (titleEl) titleEl.textContent = "点位参数配置";
+          bodyEl.innerHTML = `<div class="empty-cell">请先新增或选择一个预测点</div>`;
+          return;
+        }
+        if (titleEl) titleEl.textContent = `${pt.id} · ${pt.name} 参数配置`;
+
+        const sampPrefix = domain === "load" ? "load" : "renewgen";
+        const curSamp = pt.samp_point_id || `samp_${sampPrefix}_${pt.id.toLowerCase()}`;
+        const sampOptions = (() => {
+          const seen = new Set();
+          const arr = [];
+          for (const sp of sampList) {
+            const sid = sp.samp_point_id || sp.name;
+            if (sid && !seen.has(sid)) { seen.add(sid); arr.push({ id: sid, label: sp.source_table ? `${sp.source_table}.${sp.field_name || ""}` : "samp_define" }); }
+          }
+          for (const p of state.points) {
+            if (p.samp_point_id && !seen.has(p.samp_point_id)) { seen.add(p.samp_point_id); arr.push({ id: p.samp_point_id, label: p.name }); }
+          }
+          if (!seen.has(curSamp)) arr.push({ id: curSamp, label: "当前绑定" });
+          return arr;
+        })();
+
+        const pm = pointModelsMap[pt.id] || {};
+        const wkModel = pm.week_ahead || "weighted_ensemble";
+        const daModel = pm.day_ahead || "weighted_ensemble";
+        const usModel = pm.ultrashort || "hybrid_ridge";
+
+        const scopeOpts =
+          domain === "renewable"
+            ? `<option value="grid" ${(pt.scope_level || "grid") === "grid" ? "selected" : ""}>全网预测</option>
+               <option value="group" ${pt.scope_level === "group" ? "selected" : ""}>场群预测</option>
+               <option value="unit" ${pt.scope_level === "unit" ? "selected" : ""}>单机预测</option>`
+            : `<option value="grid" ${(pt.scope_level || "grid") === "grid" ? "selected" : ""}>全站负荷</option>
+               <option value="group" ${pt.scope_level === "group" ? "selected" : ""}>分区负荷</option>
+               <option value="unit" ${pt.scope_level === "unit" ? "selected" : ""}>单体负荷</option>`;
+
+        const capFields =
+          domain === "renewable"
+            ? `<label class="field"><span>风电装机 (kW)</span><input id="cfgWindKw" type="number" min="0" step="0.1" class="ctrl" value="${Number(pt.wind ?? 0)}"></label>
+               <label class="field"><span>光伏装机 (kW)</span><input id="cfgPvKw" type="number" min="0" step="0.1" class="ctrl" value="${Number(pt.pv ?? 0)}"></label>`
+            : `<label class="field"><span>额定负荷 (kW)</span><input id="cfgLoadKw" type="number" min="0" step="0.1" class="ctrl" value="${Number(pt.load_capacity_kw ?? 0)}"></label>
+               <label class="field"><span>坐标 (纬 / 经)</span><input id="cfgCoordRo" class="ctrl" value="${num(pt.lat, 4)}, ${num(pt.lon, 4)}" readonly></label>`;
+
+        const stratOpts = (val) => STRATEGIES.map((s) => `<option value="${esc(s.id)}" ${val === s.id ? "selected" : ""}>${esc(s.name)}</option>`).join("");
+
+        bodyEl.innerHTML = `
+          <div class="pt-dev-summary" id="ptDevSummaryBar"></div>
+          <div class="pt-cfg-grid">
+            <label class="field"><span>点位名称</span><input id="cfgPtName" class="ctrl" value="${esc(pt.name)}"></label>
+            <label class="field"><span>预测粒度</span><select id="cfgPtScope" class="ctrl">${scopeOpts}</select></label>
+            <label class="field"><span>气象输入点</span>
+              <select id="cfgPtWeather" class="ctrl">
+                <option value="">自动匹配</option>
+                ${weatherPts.map((w) => `<option value="${esc(w.id)}" ${pt.weather_point_id === w.id ? "selected" : ""}>${esc(w.id)} · ${esc(w.name)}</option>`).join("")}
+              </select>
+            </label>
+            <label class="field"><span>SAMP 历史点位</span>
+              <input id="cfgPtSamp" list="cfgSampList" class="ctrl mono" value="${esc(curSamp)}" placeholder="关联 SAMP 历史点位">
+              <datalist id="cfgSampList">${sampOptions.map((o) => `<option value="${esc(o.id)}">${esc(o.label)}</option>`).join("")}</datalist>
+            </label>
+            ${capFields}
+            <label class="field"><span>启用状态</span>
+              <select id="cfgPtEnabled" class="ctrl">
+                <option value="1" ${pt.enabled !== false ? "selected" : ""}>启用</option>
+                <option value="0" ${pt.enabled === false ? "selected" : ""}>停用</option>
+              </select>
+            </label>
+            <label class="field"><span>周前 7d 默认模型</span><select id="cfgModWk" class="ctrl">${stratOpts(wkModel)}</select></label>
+            <label class="field"><span>日前 24h 默认模型</span><select id="cfgModDa" class="ctrl">${stratOpts(daModel)}</select></label>
+            <label class="field"><span>日内 4h 默认模型</span><select id="cfgModUs" class="ctrl">${stratOpts(usModel)}</select></label>
+          </div>
+          <div class="pt-dev-chips-wrap">
+            <div class="pt-chips-label">已关联模型设备</div>
+            <div class="pt-dev-chips" id="ptDevChips"></div>
+          </div>
+        `;
+        refreshPickedSummaryUI();
+      };
+
+      const selectPoint = (pid) => {
+        currentPtId = pid;
         state.selectedPoint = pid;
         state.selectedPointByDomain[domain] = pid;
-        renderMap(pid);
+        stage.querySelectorAll("tr[data-select-pt]").forEach((tr) => {
+          tr.classList.toggle("selected", tr.dataset.selectPt === pid);
+        });
+        const pt = getCurrentPt();
+        const rawIds = Array.isArray(pt?.device_ids) ? pt.device_ids : [];
+        // 仅加载属于当前业务域的设备勾选（避免 mixed 点位 P001 在新能源/负荷两页互相串扰）
+        selectedDevSet = new Set(rawIds.filter((id) => domainDeviceSet.has(id)));
+        renderConfigForm();
+        renderDeviceTree();
+      };
+
+      selectPoint(activePt?.id || null);
+
+      stage.querySelectorAll("tr[data-select-pt]").forEach((tr) => {
+        tr.addEventListener("click", (e) => {
+          if (e.target.closest("button")) return;
+          selectPoint(tr.dataset.selectPt);
+        });
       });
-    });
+
+      document.getElementById("devTreeSearch")?.addEventListener("input", (e) => {
+        searchKw = e.target.value || "";
+        renderDeviceTree();
+      });
+      document.getElementById("devSelectAllBtn")?.addEventListener("click", () => {
+        allDevices.forEach((d) => selectedDevSet.add(d.device_id));
+        renderDeviceTree();
+      });
+      document.getElementById("devClearAllBtn")?.addEventListener("click", () => {
+        selectedDevSet.clear();
+        renderDeviceTree();
+      });
+      document.getElementById("ptSyncCapBtn")?.addEventListener("click", () => {
+        const s = summarizePicked();
+        if (!s.pickedDevs.length) { ctx.toast("请先在左侧勾选至少 1 台设备", "warn"); return; }
+        if (domain === "renewable") {
+          const wEl = document.getElementById("cfgWindKw");
+          const pEl = document.getElementById("cfgPvKw");
+          if (wEl) wEl.value = String(s.windKw);
+          if (pEl) pEl.value = String(s.pvKw);
+          ctx.toast(`已同步装机：风电 ${s.windKw} kW / 光伏 ${s.pvKw} kW`, "ok");
+        } else {
+          const lEl = document.getElementById("cfgLoadKw");
+          if (lEl) lEl.value = String(s.loadKw);
+          ctx.toast(`已同步额定负荷：${s.loadKw} kW`, "ok");
+        }
+      });
+
+      document.getElementById("ptSaveCfgBtn")?.addEventListener("click", async (e) => {
+        const pt = getCurrentPt();
+        if (!pt) return;
+        const name = (document.getElementById("cfgPtName")?.value || "").trim();
+        const sampPointId = (document.getElementById("cfgPtSamp")?.value || "").trim();
+        if (!name) { ctx.toast("点位名称不能为空", "error"); return; }
+        if (!sampPointId) { ctx.toast("必须关联 SAMP 历史数据点位", "error"); return; }
+        if (!selectedDevSet.size) { ctx.toast(`请至少在左侧关联 1 台${domain === "renewable" ? "风电或光伏" : "负荷"}设备`, "warn"); return; }
+
+        // 若该点位为 mixed（如 P001），保留另一个业务域已绑定的设备，仅替换当前业务域设备集合
+        const otherDomainIds = (Array.isArray(pt.device_ids) ? pt.device_ids : []).filter((id) => !domainDeviceSet.has(id));
+        const mergedDeviceIds = [...otherDomainIds, ...selectedDevSet];
+        const weatherPt = document.getElementById("cfgPtWeather")?.value || null;
+        const btn = e.currentTarget;
+        btn.disabled = true;
+        try {
+          await api.post("/api/points", {
+            id: pt.id,
+            name,
+            type: pt.type || `${domainMeta.label}点位`,
+            domain: pt.domain || domain,
+            scope_level: document.getElementById("cfgPtScope")?.value || pt.scope_level || "grid",
+            weather_point_id: weatherPt,
+            parent_point_id: pt.parent_point_id || null,
+            samp_point_id: sampPointId,
+            device_ids: mergedDeviceIds,
+            lat: Number(pt.lat ?? -74.9369),
+            lon: Number(pt.lon ?? 163.7145),
+            pv: domain === "renewable" ? Number(document.getElementById("cfgPvKw")?.value ?? pt.pv ?? 0) : Number(pt.pv ?? 0),
+            wind: domain === "renewable" ? Number(document.getElementById("cfgWindKw")?.value ?? pt.wind ?? 0) : Number(pt.wind ?? 0),
+            load_capacity_kw: domain === "load" ? Number(document.getElementById("cfgLoadKw")?.value ?? pt.load_capacity_kw ?? 0) : Number(pt.load_capacity_kw ?? 0),
+            enabled: document.getElementById("cfgPtEnabled")?.value === "1",
+            model: pt.model || "多模型加权平均集成",
+            source: `气象预测输入 (${weatherPt || "自动"})`,
+          });
+
+          const nextPointModels = {
+            ...pointModelsMap,
+            [pt.id]: {
+              week_ahead: document.getElementById("cfgModWk")?.value || "weighted_ensemble",
+              day_ahead: document.getElementById("cfgModDa")?.value || "weighted_ensemble",
+              ultrashort: document.getElementById("cfgModUs")?.value || "hybrid_ridge",
+            },
+          };
+          await api.post("/api/settings", { ...settingsObj, pointModels: nextPointModels });
+          ctx.toast(`已保存 ${pt.id} 参数、${selectedDevSet.size} 台设备及 SAMP 点位`, "ok");
+          await ctx.reloadMeta();
+          renderDomainPoints(ctx);
+        } catch (err) {
+          ctx.toast(err.message, "error");
+        } finally {
+          btn.disabled = false;
+        }
+      });
+    }
 
     stage.querySelectorAll("#ptScopeSeg [data-scope]").forEach((btn) => {
       btn.addEventListener("click", () => {

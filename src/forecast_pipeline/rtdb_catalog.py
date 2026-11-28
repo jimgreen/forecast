@@ -77,6 +77,8 @@ COLUMN_LABELS: dict[str, str] = {
     "quality_code": "质量码",
     "is_realtime": "实时标记",
     "received_at": "入库时间",
+    "device_ids_json": "关联设备清单",
+    "samp_point_id": "SAMP历史点位",
 }
 
 
