@@ -46,8 +46,6 @@
     } else if (domain === "load") {
       const totalLoad = domainPoints.reduce((s, p) => s + Number(p.load_capacity_kw || 0), 0);
       kpis.push({ label: "额定负荷合计", value: num(totalLoad, 0), unit: "kW", tone: "warn" });
-    } else {
-      kpis.push({ label: "存储库", value: "weather.db" });
     }
     U().renderKpiStrip(kpis);
 
@@ -170,9 +168,8 @@
     const runs = (trRes.training_runs || []).filter((r) => !r.target_kind || r.target_kind === backendKind || r.target_kind === "combined");
 
     U().renderKpiStrip([
-      { label: "训练点位", value: `${pointId} · ${state.pointName(pointId)}`, tone: "accent" },
-      { label: "训练目标", value: TARGETS_BY_DOMAIN[domain].join(", ") },
-      { label: "当前周期", value: t(`horizon.${horizon}`) },
+      { label: "库", value: domainMeta.dbName, tone: "accent" },
+      { label: "训练目标", value: TARGETS_BY_DOMAIN[domain].join(" / ") },
       { label: "已注册模型", value: String(models.length), tone: "ok" },
     ]);
 

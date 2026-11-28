@@ -194,13 +194,11 @@
     const primaryTarget = ensembleData.primary_target || (domain === "weather" ? "wind_speed_mps" : domain === "load" ? "load_kw" : "renewable_power_kw");
 
     U().renderKpiStrip([
-      { label: "评价点位", value: pt?.name || pointId, tone: "accent" },
-      { label: "加权集成 MAE", value: num(em.mae, 3), tone: "ok" },
-      { label: "加权集成 RMSE", value: num(em.rmse, 3) },
-      { label: "偏差 BIAS", value: num(em.bias, 3) },
-      { label: "nMAE", value: em.nmae != null ? `${num(em.nmae, 2)}%` : "—" },
-      { label: "决定系数 R²", value: em.r2 != null ? num(em.r2, 3) : "—", tone: "ok" },
-      { label: "调度合格率", value: em.pass_rate != null ? `${num(em.pass_rate, 1)}%` : "—", tone: "ok" },
+      { label: "MAE", value: num(em.mae, 3), tone: "ok" },
+      { label: "RMSE", value: num(em.rmse, 3) },
+      { label: "BIAS", value: num(em.bias, 3) },
+      { label: "R²", value: em.r2 != null ? num(em.r2, 3) : "—", tone: "ok" },
+      { label: "合格率", value: em.pass_rate != null ? `${num(em.pass_rate, 1)}%` : "—", tone: "ok" },
     ]);
 
     const stage = document.getElementById("viewStage");
@@ -442,18 +440,6 @@
     const stage = document.getElementById("viewStage");
     stage.innerHTML = `
       <div class="stack-top-bottom">
-        <section class="panel compact-form-panel" style="padding:6px 10px">
-          <div class="panel-head" style="margin:0;flex-wrap:wrap;gap:8px">
-            <strong style="font-size:13px">系统全局默认算法策略与数据仓状态</strong>
-            <div class="panel-head-actions">
-              <button type="button" class="btn" data-go="/data-sources/nwp">多源 NWP 配置 →</button>
-              <button type="button" class="btn" data-go="/data-sources/micro">本地微气象配置 →</button>
-              <button type="button" class="btn" data-go="/data-sources/history">历史数据配置 →</button>
-              <button type="button" class="btn btn-primary" data-go="/data-sources/overview">三中心总大屏 →</button>
-            </div>
-          </div>
-        </section>
-
         <div class="split-main-side" style="flex:1 1 0">
           <section class="panel">
             <div class="panel-head">

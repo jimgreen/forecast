@@ -304,9 +304,7 @@
     const shortGran = gran === "day" ? `日 · ${data.target}` : gran === "month" ? `月 · ${data.target}` : `年 · ${data.target}`;
 
     U().renderKpiStrip([
-      { label: "统计周期", value: shortGran, tone: "accent" },
-      { label: "实时/预测均值", value: `${num(sum.actual_avg, 1)}/${num(sum.pred_avg, 1)}`, unit, tone: "ok" },
-      { label: "实时/预测峰", value: `${num(sum.actual_max, 1)}/${num(sum.pred_max, 1)}`, unit },
+      { label: "实/预均值", value: `${num(sum.actual_avg, 1)}/${num(sum.pred_avg, 1)}`, unit, tone: "ok" },
       { label: "MAE", value: num(om.mae, 2), unit, tone: "accent" },
       { label: "RMSE", value: num(om.rmse, 2), unit },
       { label: "合格率", value: `${num(om.pass_rate, 1)}%`, tone: "ok" },

@@ -303,12 +303,10 @@
     const unit = data.unit || "";
 
     U().renderKpiStrip([
-      { label: "监视点位", value: data.point_name, tone: "accent" },
       { label: "实时值", value: num(latest.actual, 2), unit, tone: "ok" },
-      { label: "日内 / 日前 / 周前", value: `${num(latest.intraday, 1)} / ${num(latest.day_ahead, 1)} / ${num(latest.week_ahead, 1)}`, unit },
+      { label: "日内/日前/周前", value: `${num(latest.intraday, 1)}/${num(latest.day_ahead, 1)}/${num(latest.week_ahead, 1)}`, unit },
       { label: "日内 MAE", value: num(mI.mae, 2), unit, tone: "ok" },
       { label: "日前 MAE", value: num(mD.mae, 2), unit },
-      { label: "周前 MAE", value: num(mW.mae, 2), unit, tone: "warn" },
       { label: "合格率", value: `${num(mI.pass_rate, 1)}%`, tone: "ok" },
     ]);
 
