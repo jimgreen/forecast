@@ -2887,7 +2887,7 @@ html[data-color-scheme="light"] .dom-tab.active {
   flex: 1 1 0;
   min-height: 280px;
   display: grid;
-  grid-template-columns: minmax(430px, 1.18fr) minmax(0, 1fr);
+  grid-template-columns: minmax(290px, 0.86fr) minmax(0, 1.34fr);
   gap: 8px;
 }
 .device-tree-panel,
@@ -2924,8 +2924,8 @@ html[data-color-scheme="light"] .dom-tab.active {
   background: color-mix(in srgb, var(--bg-subtle) 42%, transparent);
 }
 .tree-list-wrap.is-compact {
-  flex: 0 1 auto;
-  max-height: 210px;
+  flex: 1 1 0;
+  min-height: 0;
 }
 .tree-list-table {
   width: 100%;
@@ -3119,11 +3119,10 @@ html[data-color-scheme="light"] .dom-tab.active {
 .point-config-body {
   flex: 1 1 0;
   min-height: 0;
-  overflow-y: auto;
+  overflow: hidden;
   display: flex;
   flex-direction: column;
   gap: 8px;
-  padding-right: 2px;
 }
 .pt-dev-summary {
   display: flex;
@@ -3140,6 +3139,11 @@ html[data-color-scheme="light"] .dom-tab.active {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 7px 10px;
+  flex-shrink: 0;
+}
+.pt-cfg-grid.pt-cfg-grid-3 {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px 8px;
 }
 .pt-cfg-grid .field {
   display: flex;
@@ -3152,6 +3156,8 @@ html[data-color-scheme="light"] .dom-tab.active {
   font-weight: 500;
 }
 .pt-dev-chips-wrap {
+  flex: 1 1 0;
+  min-height: 0;
   display: flex;
   flex-direction: column;
   gap: 5px;
@@ -3162,8 +3168,11 @@ html[data-color-scheme="light"] .dom-tab.active {
   font-size: var(--fs-sm, 12px);
   font-weight: 500;
   color: var(--text-secondary);
+  flex-shrink: 0;
 }
 .pt-dev-chips {
+  flex: 1 1 0;
+  min-height: 0;
   display: flex;
   flex-direction: column;
   width: 100%;

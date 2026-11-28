@@ -981,6 +981,7 @@
 
       let currentPtId = initialPid;
       let selectedDevSet = new Set();
+      let syncedCapDraft = null;
 
       const getCurrentPt = () => visiblePoints.find((p) => p.id === currentPtId) || visiblePoints[0] || null;
 
@@ -1035,19 +1036,17 @@
                   <span class="tl-grp-name">${esc(grp.label)}</span>
                   <span class="tl-grp-cnt">${devs.length} 台</span>
                 </td>
-                <td class="mono tl-sub-cell">—</td>
                 <td class="num mono tl-kw-cell">${num(sumKw, 1)}</td>
                 <td class="tl-act-cell"></td>
               </tr>
               ${devs
                 .map((d, idx) => {
                   const isLast = idx === devs.length - 1;
-                  return `<tr class="tl-leaf-row ${isLast ? "is-last" : ""}">
+                  return `<tr class="tl-leaf-row ${isLast ? "is-last" : ""}" title="${esc(d.device_id)} · ${esc(devSpecText(d))}">
                     <td class="tl-tree-cell tl-leaf-indent">
                       <span class="tl-branch ${isLast ? "is-last" : ""}" aria-hidden="true"></span>
-                      <span class="tl-dev-name" title="${esc(d.name)}">${esc(d.name)}</span>
+                      <span class="tl-dev-name">${esc(d.name)}</span>
                     </td>
-                    <td class="mono tl-sub-cell" title="${esc(d.device_id)}">${esc(d.device_id)}</td>
                     <td class="num mono tl-kw-cell">${num(d.rated_kw, 1)}</td>
                     <td class="tl-act-cell"><button type="button" class="pt-tree-op danger" data-unpick-dev="${esc(d.device_id)}" title="取消关联 ${esc(d.name)}">×</button></td>
                   </tr>`;
@@ -1060,12 +1059,11 @@
           <div class="tree-list-wrap is-compact">
             <table class="data-table tree-list-table is-compact">
               <colgroup>
-                <col style="width:48%">
-                <col style="width:24%">
-                <col style="width:21%">
-                <col style="width:26px">
+                <col>
+                <col style="width:86px">
+                <col style="width:28px">
               </colgroup>
-              <thead><tr><th>已选设备</th><th>设备编号</th><th class="num">${kwHead}</th><th></th></tr></thead>
+              <thead><tr><th>已选设备</th><th class="num">${kwHead}</th><th></th></tr></thead>
               <tbody>${rowsHtml}</tbody>
             </table>
           </div>
@@ -1117,7 +1115,6 @@
           return;
         }
         const kwHeader = domain === "renewable" ? "容量 (kW)" : "负荷 (kW)";
-        const paramHeader = domain === "renewable" ? "运行参数" : "节点 / 参数";
         const bodyRows = deviceGroups
           .map((grp) => {
             const devs = (grp.devices || []).filter((d) => {
@@ -1142,8 +1139,6 @@
                   <span class="tl-grp-name">${esc(grp.label)}</span>
                   <span class="tl-grp-cnt" data-grp-cnt="${esc(grp.group_id)}">${pickedInGrp}/${grp.devices.length}</span>
                 </td>
-                <td class="mono tl-sub-cell">—</td>
-                <td class="tl-sub-cell">—</td>
                 <td class="num mono tl-kw-cell">${num(gTotalKw, 1)}</td>
               </tr>
             `;
@@ -1155,20 +1150,18 @@
                     const isLast = idx === devs.length - 1;
                     const specTxt = devSpecText(d);
                     return `
-                      <tr class="tl-leaf-row ${checked ? "is-checked" : ""} ${isLast ? "is-last" : ""}" data-dev-row="${esc(d.device_id)}">
+                      <tr class="tl-leaf-row ${checked ? "is-checked" : ""} ${isLast ? "is-last" : ""}" data-dev-row="${esc(d.device_id)}" title="${esc(d.device_id)} · ${esc(specTxt)}">
                         <td class="tl-tree-cell tl-leaf-indent">
                           <span class="tl-branch ${isLast ? "is-last" : ""}" aria-hidden="true"></span>
                           <input type="checkbox" class="dev-cb" data-dev-cb="${esc(d.device_id)}" ${checked ? "checked" : ""}>
-                          <span class="tl-dev-name" title="${esc(d.name)}">${esc(d.name)}</span>
+                          <span class="tl-dev-name">${esc(d.name)}</span>
                         </td>
-                        <td class="mono tl-sub-cell" title="${esc(d.device_id)}">${esc(d.device_id)}</td>
-                        <td class="tl-sub-cell" title="${esc(specTxt)}">${esc(specTxt)}</td>
                         <td class="num mono tl-kw-cell">${num(d.rated_kw, 1)}</td>
                       </tr>
                     `;
                   })
                   .join("")
-              : `<tr class="tl-empty-row"><td colspan="4" class="empty-cell">无匹配设备</td></tr>`;
+              : `<tr class="tl-empty-row"><td colspan="2" class="empty-cell">无匹配设备</td></tr>`;
             return groupRow + leafRows;
           })
           .join("");
@@ -1177,20 +1170,16 @@
           <div class="tree-list-wrap">
             <table class="data-table tree-list-table">
               <colgroup>
-                <col style="width:39%">
-                <col style="width:21%">
-                <col style="width:25%">
-                <col style="width:15%">
+                <col>
+                <col style="width:92px">
               </colgroup>
               <thead>
                 <tr>
                   <th>设备列表树</th>
-                  <th>编号</th>
-                  <th>${paramHeader}</th>
                   <th class="num">${kwHeader}</th>
                 </tr>
               </thead>
-              <tbody>${bodyRows || `<tr><td colspan="4" class="empty-cell">无匹配设备</td></tr>`}</tbody>
+              <tbody>${bodyRows || `<tr><td colspan="2" class="empty-cell">无匹配设备</td></tr>`}</tbody>
             </table>
           </div>
         `;
@@ -1248,75 +1237,20 @@
         const bodyEl = document.getElementById("ptConfigBody");
         if (!bodyEl) return;
         if (!pt) {
-          if (titleEl) titleEl.textContent = "点位参数配置";
+          if (titleEl) titleEl.textContent = "默认模型与已关联设备";
           bodyEl.innerHTML = `<div class="empty-cell">请先新增或选择一个预测点</div>`;
           return;
         }
-        if (titleEl) titleEl.textContent = `${pt.id} · ${pt.name} 参数配置`;
-
-        const sampPrefix = domain === "load" ? "load" : "renewgen";
-        const curSamp = pt.samp_point_id || `samp_${sampPrefix}_${pt.id.toLowerCase()}`;
-        const sampOptions = (() => {
-          const seen = new Set();
-          const arr = [];
-          for (const sp of sampList) {
-            const sid = sp.samp_point_id || sp.name;
-            if (sid && !seen.has(sid)) { seen.add(sid); arr.push({ id: sid, label: sp.source_table ? `${sp.source_table}.${sp.field_name || ""}` : "samp_define" }); }
-          }
-          for (const p of state.points) {
-            if (p.samp_point_id && !seen.has(p.samp_point_id)) { seen.add(p.samp_point_id); arr.push({ id: p.samp_point_id, label: p.name }); }
-          }
-          if (!seen.has(curSamp)) arr.push({ id: curSamp, label: "当前绑定" });
-          return arr;
-        })();
+        if (titleEl) titleEl.textContent = `${pt.id} · 默认模型与已关联设备`;
 
         const pm = pointModelsMap[pt.id] || {};
         const wkModel = pm.week_ahead || "weighted_ensemble";
         const daModel = pm.day_ahead || "weighted_ensemble";
         const usModel = pm.ultrashort || "hybrid_ridge";
-
-        const scopeOpts =
-          domain === "renewable"
-            ? `<option value="grid" ${(pt.scope_level || "grid") === "grid" ? "selected" : ""}>全网预测</option>
-               <option value="group" ${pt.scope_level === "group" ? "selected" : ""}>场群预测</option>
-               <option value="unit" ${pt.scope_level === "unit" ? "selected" : ""}>单机预测</option>`
-            : `<option value="grid" ${(pt.scope_level || "grid") === "grid" ? "selected" : ""}>全站负荷</option>
-               <option value="group" ${pt.scope_level === "group" ? "selected" : ""}>分区负荷</option>
-               <option value="unit" ${pt.scope_level === "unit" ? "selected" : ""}>单体负荷</option>`;
-
-        const capFields =
-          domain === "renewable"
-            ? `<label class="field"><span>风电装机 (kW)</span><input id="cfgWindKw" type="number" min="0" step="0.1" class="ctrl" value="${Number(pt.wind ?? 0)}"></label>
-               <label class="field"><span>光伏装机 (kW)</span><input id="cfgPvKw" type="number" min="0" step="0.1" class="ctrl" value="${Number(pt.pv ?? 0)}"></label>
-               <label class="field"><span>纬度</span><input id="cfgLat" type="number" step="0.0001" class="ctrl" value="${Number(pt.lat ?? -74.9369).toFixed(4)}"></label>
-               <label class="field"><span>经度</span><input id="cfgLon" type="number" step="0.0001" class="ctrl" value="${Number(pt.lon ?? 163.7145).toFixed(4)}"></label>`
-            : `<label class="field"><span>额定负荷 (kW)</span><input id="cfgLoadKw" type="number" min="0" step="0.1" class="ctrl" value="${Number(pt.load_capacity_kw ?? 0)}"></label>
-               <label class="field"><span>纬度</span><input id="cfgLat" type="number" step="0.0001" class="ctrl" value="${Number(pt.lat ?? -74.9369).toFixed(4)}"></label>
-               <label class="field"><span>经度</span><input id="cfgLon" type="number" step="0.0001" class="ctrl" value="${Number(pt.lon ?? 163.7145).toFixed(4)}"></label>`;
-
         const stratOpts = (val) => STRATEGIES.map((s) => `<option value="${esc(s.id)}" ${val === s.id ? "selected" : ""}>${esc(s.name)}</option>`).join("");
 
         bodyEl.innerHTML = `
-          <div class="pt-cfg-grid">
-            <label class="field"><span>点位名称</span><input id="cfgPtName" class="ctrl" value="${esc(pt.name)}"></label>
-            <label class="field"><span>预测粒度</span><select id="cfgPtScope" class="ctrl">${scopeOpts}</select></label>
-            <label class="field"><span>气象输入点</span>
-              <select id="cfgPtWeather" class="ctrl">
-                <option value="">自动匹配</option>
-                ${weatherPts.map((w) => `<option value="${esc(w.id)}" ${pt.weather_point_id === w.id ? "selected" : ""}>${esc(w.id)} · ${esc(w.name)}</option>`).join("")}
-              </select>
-            </label>
-            <label class="field"><span>SAMP 历史点位</span>
-              <input id="cfgPtSamp" list="cfgSampList" class="ctrl mono" value="${esc(curSamp)}" placeholder="关联 SAMP 历史点位">
-              <datalist id="cfgSampList">${sampOptions.map((o) => `<option value="${esc(o.id)}">${esc(o.label)}</option>`).join("")}</datalist>
-            </label>
-            ${capFields}
-            <label class="field"><span>启用状态</span>
-              <select id="cfgPtEnabled" class="ctrl">
-                <option value="1" ${pt.enabled !== false ? "selected" : ""}>启用</option>
-                <option value="0" ${pt.enabled === false ? "selected" : ""}>停用</option>
-              </select>
-            </label>
+          <div class="pt-cfg-grid pt-cfg-grid-3">
             <label class="field"><span>周前 7d 默认模型</span><select id="cfgModWk" class="ctrl">${stratOpts(wkModel)}</select></label>
             <label class="field"><span>日前 24h 默认模型</span><select id="cfgModDa" class="ctrl">${stratOpts(daModel)}</select></label>
             <label class="field"><span>日内 4h 默认模型</span><select id="cfgModUs" class="ctrl">${stratOpts(usModel)}</select></label>
@@ -1331,6 +1265,7 @@
 
       const selectPoint = (pid) => {
         currentPtId = pid;
+        syncedCapDraft = null;
         state.selectedPoint = pid;
         state.selectedPointByDomain[domain] = pid;
         const pt = syncSelectedSummaryTable(pid);
@@ -1356,53 +1291,57 @@
         renderDeviceTree();
       });
       document.getElementById("ptSyncCapBtn")?.addEventListener("click", () => {
+        const pt = getCurrentPt();
         const s = summarizePicked();
-        if (!s.pickedDevs.length) { ctx.toast("请先在左侧勾选至少 1 台设备", "warn"); return; }
+        if (!pt || !s.pickedDevs.length) { ctx.toast("请先在左侧勾选至少 1 台设备", "warn"); return; }
         if (domain === "renewable") {
-          const wEl = document.getElementById("cfgWindKw");
-          const pEl = document.getElementById("cfgPvKw");
-          if (wEl) wEl.value = String(s.windKw);
-          if (pEl) pEl.value = String(s.pvKw);
-          ctx.toast(`已同步装机：风电 ${s.windKw} kW / 光伏 ${s.pvKw} kW`, "ok");
+          syncedCapDraft = { wind: s.windKw, pv: s.pvKw };
+          const previewPt = { ...pt, wind: s.windKw, pv: s.pvKw, device_ids: [...selectedDevSet] };
+          const tbodyEl = document.getElementById("ptSelectedRowBody");
+          if (tbodyEl) { tbodyEl.innerHTML = buildSelectedRowHtml(previewPt); bindRowActionButtons(tbodyEl); }
+          ctx.toast(`已同步装机：风电 ${s.windKw} kW / 光伏 ${s.pvKw} kW（点击“保存配置”落库）`, "ok");
         } else {
-          const lEl = document.getElementById("cfgLoadKw");
-          if (lEl) lEl.value = String(s.loadKw);
-          ctx.toast(`已同步额定负荷：${s.loadKw} kW`, "ok");
+          syncedCapDraft = { load_capacity_kw: s.loadKw };
+          const previewPt = { ...pt, load_capacity_kw: s.loadKw, device_ids: [...selectedDevSet] };
+          const tbodyEl = document.getElementById("ptSelectedRowBody");
+          if (tbodyEl) { tbodyEl.innerHTML = buildSelectedRowHtml(previewPt); bindRowActionButtons(tbodyEl); }
+          ctx.toast(`已同步额定负荷：${s.loadKw} kW（点击“保存配置”落库）`, "ok");
         }
       });
 
       document.getElementById("ptSaveCfgBtn")?.addEventListener("click", async (e) => {
         const pt = getCurrentPt();
         if (!pt) return;
-        const name = (document.getElementById("cfgPtName")?.value || "").trim();
-        const sampPointId = (document.getElementById("cfgPtSamp")?.value || "").trim();
-        if (!name) { ctx.toast("点位名称不能为空", "error"); return; }
-        if (!sampPointId) { ctx.toast("必须关联 SAMP 历史数据点位", "error"); return; }
+        const sampPrefix = domain === "load" ? "load" : "renewgen";
+        const sampPointId = String(pt.samp_point_id || `samp_${sampPrefix}_${pt.id.toLowerCase()}`).trim();
         if (!selectedDevSet.size) { ctx.toast(`请至少在左侧关联 1 台${domain === "renewable" ? "风电或光伏" : "负荷"}设备`, "warn"); return; }
 
         const otherDomainIds = (Array.isArray(pt.device_ids) ? pt.device_ids : []).filter((id) => !domainDeviceSet.has(id));
         const mergedDeviceIds = [...otherDomainIds, ...selectedDevSet];
-        const weatherPt = document.getElementById("cfgPtWeather")?.value || null;
+        const weatherPt = pt.weather_point_id || null;
+        const nextWind = domain === "renewable" ? Number(syncedCapDraft?.wind ?? pt.wind ?? 0) : Number(pt.wind ?? 0);
+        const nextPv = domain === "renewable" ? Number(syncedCapDraft?.pv ?? pt.pv ?? 0) : Number(pt.pv ?? 0);
+        const nextLoad = domain === "load" ? Number(syncedCapDraft?.load_capacity_kw ?? pt.load_capacity_kw ?? 0) : Number(pt.load_capacity_kw ?? 0);
         const btn = e.currentTarget;
         if (btn) btn.disabled = true;
         try {
           await api.post("/api/points", {
             id: pt.id,
-            name,
+            name: pt.name,
             type: pt.type || `${domainMeta.label}点位`,
             domain: pt.domain || domain,
-            scope_level: document.getElementById("cfgPtScope")?.value || pt.scope_level || "grid",
+            scope_level: pt.scope_level || "grid",
             weather_point_id: weatherPt,
             parent_point_id: pt.parent_point_id || null,
             samp_point_id: sampPointId,
             device_ids: mergedDeviceIds,
-            lat: Number(document.getElementById("cfgLat")?.value ?? pt.lat ?? -74.9369),
-            lon: Number(document.getElementById("cfgLon")?.value ?? pt.lon ?? 163.7145),
+            lat: Number(pt.lat ?? -74.9369),
+            lon: Number(pt.lon ?? 163.7145),
             update_only: true,
-            pv: domain === "renewable" ? Number(document.getElementById("cfgPvKw")?.value ?? pt.pv ?? 0) : Number(pt.pv ?? 0),
-            wind: domain === "renewable" ? Number(document.getElementById("cfgWindKw")?.value ?? pt.wind ?? 0) : Number(pt.wind ?? 0),
-            load_capacity_kw: domain === "load" ? Number(document.getElementById("cfgLoadKw")?.value ?? pt.load_capacity_kw ?? 0) : Number(pt.load_capacity_kw ?? 0),
-            enabled: document.getElementById("cfgPtEnabled")?.value === "1",
+            pv: nextPv,
+            wind: nextWind,
+            load_capacity_kw: nextLoad,
+            enabled: pt.enabled !== false,
             model: pt.model || "多模型加权平均集成",
             source: `气象预测输入 (${weatherPt || "自动"})`,
           });
@@ -1416,9 +1355,15 @@
             },
           };
           await api.post("/api/settings", { ...settingsObj, pointModels: nextPointModels });
-          ctx.toast(`已保存 ${pt.id} 参数、${selectedDevSet.size} 台设备及 SAMP 点位`, "ok");
+          pointModelsMap[pt.id] = nextPointModels[pt.id];
+          pt.device_ids = mergedDeviceIds;
+          pt.wind = nextWind;
+          pt.pv = nextPv;
+          pt.load_capacity_kw = nextLoad;
+          syncedCapDraft = null;
+          syncSelectedSummaryTable(pt.id);
           await ctx.reloadMeta();
-          renderDomainPoints(ctx);
+          ctx.toast(`已保存 ${pt.id} 关联设备（${selectedDevSet.size} 台）与默认模型`, "ok");
         } catch (err) {
           ctx.toast(err.message, "error");
         } finally {
