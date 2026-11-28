@@ -532,8 +532,16 @@
 
           <section class="panel">
             <div class="panel-head">
-              <h2>SQLite 本地数据仓表规模监控</h2>
-              <span class="pill accent">Schema v${healthRes.schema_version ?? 7}</span>
+              <h2>SQLite3 三库分仓 & RTDB Native 数据仓监控</h2>
+              <div class="panel-head-actions">
+                <span class="pill ok">RTDB Native 可读写</span>
+                <span class="pill accent">Schema v${healthRes.schema_version ?? 8}</span>
+              </div>
+            </div>
+            <div class="kv-list" style="grid-template-columns:1fr;margin-bottom:6px;flex:0 0 auto">
+              <div class="kv-item"><span>新能源预测库 (renewgen.db)</span><strong class="num" title="${esc(healthRes.databases?.renewgen || healthRes.path || "")}">${esc(healthRes.databases?.renewgen || healthRes.path || "—")}</strong></div>
+              <div class="kv-item"><span>负荷预测库 (load.db)</span><strong class="num" title="${esc(healthRes.databases?.load || "")}">${esc(healthRes.databases?.load || "—")}</strong></div>
+              <div class="kv-item"><span>气象预测库 (weather.db)</span><strong class="num" title="${esc(healthRes.databases?.weather || "")}">${esc(healthRes.databases?.weather || "—")}</strong></div>
             </div>
             <svg class="chart-svg" id="settingsDbBars"></svg>
           </section>
@@ -544,15 +552,15 @@
     C().renderCompareBars(
       document.getElementById("settingsDbBars"),
       [
-        { label: "能源预测表", value: tables.energy_forecasts || 0, highlight: true },
-        { label: "气象预测表", value: tables.weather_forecasts || 0 },
-        { label: "NWP 多源表", value: tables.nwp_forecasts || 0 },
-        { label: "微气象观测", value: tables.weather_observations || 0 },
-        { label: "功率实测表", value: tables.energy_measurements || 0 },
-        { label: "运行记录表", value: tables.forecast_runs || 0 },
-        { label: "模型注册表", value: tables.model_registry || 0 },
+        { label: "新能源预测 (renewgen)", value: tables.renewgen_forecasts ?? tables.energy_forecasts ?? 0, highlight: true },
+        { label: "负荷预测 (load)", value: tables.load_forecasts ?? 0, highlight: true },
+        { label: "气象预测 (weather)", value: tables.weather_forecasts ?? 0, highlight: true },
+        { label: "NWP 多源 (weather)", value: tables.nwp_forecasts ?? 0 },
+        { label: "微气象实测 (weather)", value: tables.weather_observations ?? 0 },
+        { label: "新能源实测 (renewgen)", value: tables.renewgen_measurements ?? 0 },
+        { label: "负荷实测 (load)", value: tables.load_measurements ?? 0 },
       ],
-      { width: 520, height: 260, digits: 0, unit: "行" }
+      { width: 520, height: 220, digits: 0, unit: "行" }
     );
 
     stage.querySelectorAll("[data-go]").forEach((b) => b.addEventListener("click", () => navigate(b.dataset.go)));

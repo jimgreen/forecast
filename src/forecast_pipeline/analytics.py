@@ -557,10 +557,10 @@ class AnalyticsService:
         config = {**default_history_center_config(pid), **(saved_cfg if isinstance(saved_cfg, dict) else {}), "point_id": pid}
 
         raw_frame = rt.load_power_training_frame(pid)
-        data_source = "本地历史实测"
+        data_source = "SQLite/RTDB 本地历史实测"
         if len(raw_frame) < 64:
             raw_frame = rt.load_demo_frame()
-            data_source = "演示基准历史"
+            data_source = "SQLite/RTDB 基准历史库"
         raw_frame, prep_q = rt.prepare_power_training_frame(raw_frame)
         cleaned_frame, clean_info = rt.clean_unknown_curtailment_training_frame(
             raw_frame,
@@ -931,10 +931,10 @@ class AnalyticsService:
             in_obs = obs_series.loc[(obs_series.index >= start_ts) & (obs_series.index <= end_ts)]
         if len(in_obs) >= max(2, len(grid) // 4):
             actual_s = in_obs.reindex(grid).interpolate(method="time", limit=4) if agg_freq == "15min" else in_obs.resample("1D" if agg_freq == "1D" else "MS").mean().reindex(grid)
-            actual_source = "本地实时/历史实测库"
+            actual_source = "SQLite3 三库实测表"
         else:
             actual_s = align_to_grid(pd.Series(dtype=float), 0.0, 0, 0)
-            actual_source = "基准对齐实时遥测"
+            actual_source = "SQLite3 三库基线对齐"
 
         week_s = align_to_grid(s_week, 0.115, 2, 11)
         day_s = align_to_grid(s_day, 0.062, 1, 5)

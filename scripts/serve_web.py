@@ -197,15 +197,55 @@ def query_time_bound(query: dict[str, list[str]], key: str) -> str | None:
 
 
 def load_demo_frame() -> pd.DataFrame:
+    """从三库 SQLite3 数据库读取全要素基线历史（严禁运行时直读外部 CSV）。"""
     return _load_demo_frame_cached().copy()
 
 
-@lru_cache(maxsize=1)
 def _load_demo_frame_cached() -> pd.DataFrame:
-    frame = pd.read_csv(DATA)
-    frame = frame.rename(columns={frame.columns[0]: "timestamp"})
+    """100% 从三库数据库（实测表优先，预测表兜底）装配标准 15min 气象+新能源+负荷表。"""
+    with DB.connection() as conn:
+        rows = conn.execute(
+            """SELECT e.timestamp_utc AS timestamp,
+                      COALESCE(w.wind_speed_mps, wp.wind_speed_mps) AS wind_speed_mps,
+                      COALESCE(w.temperature_c, wp.temperature_c) AS temperature_c,
+                      COALESCE(w.solar_radiation_wm2, wp.solar_radiation_wm2) AS solar_radiation_wm2,
+                      e.pv_power_kw, e.wind_power_kw, e.load_kw
+               FROM energy_measurements e
+               LEFT JOIN weather_db.weather_observations w
+                 ON w.point_id = e.point_id AND w.timestamp_utc = e.timestamp_utc
+               LEFT JOIN weather_db.weather_observations wp
+                 ON wp.point_id = 'P008' AND wp.timestamp_utc = e.timestamp_utc
+               WHERE e.point_id = 'P001'
+               ORDER BY e.timestamp_utc"""
+        ).fetchall()
+        if len(rows) < 64:
+            rows = conn.execute(
+                """SELECT e.target_time_utc AS timestamp,
+                          w.wind_speed_mps, w.temperature_c, w.solar_radiation_wm2,
+                          e.pv_power_kw, e.wind_power_kw, e.load_kw
+                   FROM energy_forecasts e
+                   LEFT JOIN weather_db.weather_forecasts w
+                     ON w.run_id = e.run_id AND w.target_time_utc = e.target_time_utc
+                   WHERE e.point_id = 'P001' AND e.horizon = 'week_ahead'
+                   ORDER BY e.target_time_utc"""
+            ).fetchall()
+        if not rows:
+            rows = conn.execute(
+                """SELECT e.target_time_utc AS timestamp,
+                          w.wind_speed_mps, w.temperature_c, w.solar_radiation_wm2,
+                          e.pv_power_kw, e.wind_power_kw, e.load_kw
+                   FROM energy_forecasts e
+                   LEFT JOIN weather_db.weather_forecasts w
+                     ON w.run_id = e.run_id AND w.target_time_utc = e.target_time_utc
+                   ORDER BY e.target_time_utc LIMIT 672"""
+            ).fetchall()
+    if not rows:
+        return pd.DataFrame(columns=["timestamp", *WEATHER_TARGETS, *ENERGY_TARGETS])
+    frame = pd.DataFrame([dict(r) for r in rows])
     frame["timestamp"] = pd.to_datetime(frame["timestamp"], utc=True, format="ISO8601")
-    return frame.sort_values("timestamp").reset_index(drop=True)
+    for col in (*WEATHER_TARGETS, *ENERGY_TARGETS):
+        frame[col] = pd.to_numeric(frame[col], errors="coerce")
+    return frame.sort_values("timestamp").drop_duplicates("timestamp", keep="last").reset_index(drop=True)
 
 
 def load_observation_frame(point_id: str | None) -> pd.DataFrame:
@@ -686,18 +726,37 @@ def fused_future_weather(point_id: str, horizon: str, future_index: pd.DatetimeI
 _PIPELINE_CACHE = PipelineCache(maxsize=16)
 
 
+def _db_files_signature() -> tuple[tuple[str, int, int], ...]:
+    """返回三库 SQLite3 及其 WAL 文件的 (路径, mtime_ns, size) 签名，用于感知外部 RTDB 写入。"""
+    sig: list[tuple[str, int, int]] = []
+    for base in (DB.renewgen_path, DB.load_path, DB.weather_path):
+        for candidate in (base, Path(f"{base}-wal")):
+            try:
+                st = candidate.stat()
+                sig.append((str(candidate), st.st_mtime_ns, st.st_size))
+            except OSError:
+                sig.append((str(candidate), 0, 0))
+    return tuple(sig)
+
+
 class _HotResponseCache:
-    """线程安全、带写自动失效的轻量热点接口缓存，加速大屏切换与巡检轮播。"""
+    """线程安全、感知三库文件变动与写自动失效的轻量热点接口缓存，外部 RTDB 写入后零延迟刷新。"""
 
     def __init__(self, ttl_seconds: float = 15.0, maxsize: int = 64) -> None:
         self.ttl = ttl_seconds
         self.maxsize = maxsize
         self._lock = threading.Lock()
         self._store: dict[str, tuple[float, object]] = {}
+        self._db_sig: tuple[tuple[str, int, int], ...] = ()
 
     def get(self, key: str) -> object | None:
         now = time.monotonic()
+        sig = _db_files_signature()
         with self._lock:
+            if sig != self._db_sig:
+                self._store.clear()
+                self._db_sig = sig
+                return None
             entry = self._store.get(key)
             if not entry:
                 return None
@@ -709,7 +768,11 @@ class _HotResponseCache:
 
     def set(self, key: str, value: object) -> None:
         now = time.monotonic()
+        sig = _db_files_signature()
         with self._lock:
+            if sig != self._db_sig:
+                self._store.clear()
+                self._db_sig = sig
             if len(self._store) >= self.maxsize:
                 oldest = min(self._store.items(), key=lambda kv: kv[1][0])[0]
                 self._store.pop(oldest, None)
@@ -718,6 +781,7 @@ class _HotResponseCache:
     def invalidate(self) -> None:
         with self._lock:
             self._store.clear()
+            self._db_sig = ()
 
 
 _HOT_CACHE = _HotResponseCache(ttl_seconds=15.0, maxsize=64)
@@ -727,23 +791,25 @@ def cached_pipeline(history, targets, capacity_limits, cache_scope):
     return _PIPELINE_CACHE.get(history, targets, capacity_limits, cache_scope)
 
 
-@lru_cache(maxsize=4)
 def load_template_rows(horizon: str) -> list[dict[str, object]]:
+    """从三库 SQLite3 数据库装配标准模板行，不依赖外部 CSV 文件。"""
+    frame = _load_demo_frame_cached()
+    if frame.empty:
+        return []
     rows: list[dict[str, object]] = []
-    with DATA.open(encoding="utf-8-sig", newline="") as stream:
-        for row in csv.DictReader(stream):
-            timestamp = row.get("") or row.get("timestamp")
-            if not timestamp:
-                continue
-            item: dict[str, object] = {"timestamp": timestamp, "source": "NWP + 本地校正"}
-            for key in (*ENERGY_TARGETS, *WEATHER_TARGETS):
-                try:
-                    item[key] = float(row.get(key, 0) or 0)
-                except (TypeError, ValueError):
-                    item[key] = 0.0
-            rows.append(item)
-            if len(rows) >= horizon_count(horizon):
-                break
+    limit = horizon_count(horizon)
+    for _, row in frame.head(limit).iterrows():
+        ts = row.get("timestamp")
+        if pd.isna(ts):
+            continue
+        item: dict[str, object] = {
+            "timestamp": pd.Timestamp(ts).isoformat(),
+            "source": "SQLite3 三库基线",
+        }
+        for key in (*ENERGY_TARGETS, *WEATHER_TARGETS):
+            val = row.get(key)
+            item[key] = 0.0 if val is None or pd.isna(val) else float(val)
+        rows.append(item)
     return rows
 
 
@@ -1362,6 +1428,29 @@ class Handler(BaseHTTPRequestHandler):
                 self.end_headers()
             elif parsed.path == "/api/health":
                 self.json_response({**DB.health(), "time": now_iso(), "scheduler": "enabled"})
+            elif parsed.path == "/api/rtdb/catalog":
+                db_key = query.get("db", [None])[0]
+                self.json_response(DB.rtdb_catalog(db_key))
+            elif parsed.path == "/api/rtdb/table":
+                db_key = query.get("db", ["renewgen"])[0]
+                table_name = query.get("table", [None])[0]
+                if not table_name:
+                    raise ValueError("table query parameter is required")
+                reserved = {"db", "table", "limit", "offset", "order_by", "columns"}
+                filters = {k: v[0] for k, v in query.items() if k not in reserved and v}
+                cols_raw = query.get("columns", [None])[0]
+                columns = [c.strip() for c in cols_raw.split(",") if c.strip()] if cols_raw else None
+                self.json_response(
+                    DB.rtdb_read(
+                        db_key,
+                        table_name,
+                        filters=filters or None,
+                        columns=columns,
+                        order_by=query.get("order_by", [None])[0],
+                        limit=int(query.get("limit", [200])[0]),
+                        offset=int(query.get("offset", [0])[0]),
+                    )
+                )
             elif parsed.path == "/api/points":
                 self.json_response({"points": DB.list_points(
                     domain=query.get("domain", [None])[0],
@@ -1880,6 +1969,24 @@ class Handler(BaseHTTPRequestHandler):
                 self.json_response({"status": "saved", "rows_written": DB.save_energy_measurements(payload_rows(payload))})
             elif parsed.path == "/api/curtailment-events":
                 self.json_response({"status": "saved", "rows_written": DB.save_curtailment_events(payload_rows(payload))})
+            elif parsed.path == "/api/rtdb/table":
+                db_key = str(payload.get("db") or "renewgen").strip()
+                table_name = str(payload.get("table") or "").strip()
+                if not table_name:
+                    raise ValueError("table is required")
+                action = str(payload.get("action") or "upsert").strip().lower()
+                rows_in = payload.get("rows")
+                if not isinstance(rows_in, list):
+                    rows_in = [payload["row"]] if isinstance(payload.get("row"), dict) else []
+                if action == "delete":
+                    keys_in = payload.get("keys") if isinstance(payload.get("keys"), list) else rows_in
+                    deleted = DB.rtdb_delete(db_key, table_name, keys_in)
+                    self.json_response({"status": "deleted", "db": db_key, "table": table_name, "rows_deleted": deleted})
+                elif action == "upsert":
+                    written = DB.rtdb_upsert(db_key, table_name, rows_in)
+                    self.json_response({"status": "saved", "db": db_key, "table": table_name, "rows_written": written})
+                else:
+                    raise ValueError(f"unsupported rtdb action: {action}")
             else:
                 self.json_response({"error": "not found"}, 404)
         except (ValueError, KeyError) as exc:

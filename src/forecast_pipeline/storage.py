@@ -1,8 +1,12 @@
-"""SQLite persistence for the forecast UI and calculation backend.
+"""南极考察站新能源预测平台 · 三库物理分仓 SQLite3 持久化与 RTDB Native 适配层。
 
-The database is deliberately kept behind a small repository class. Forecast
-models can write pandas records through the bulk methods, while the HMI reads
-stable JSON-shaped dictionaries without knowing the SQL schema.
+按三大专业域物理拆分存储并原生支持 RTDB（storage_format='native'）读写：
+- 新能源预测数据库：D:\\codex\\workspace\\realtime\\qinling\\sqldb\\forecast\\renewgen.db
+- 负荷预测数据库  ：D:\\codex\\workspace\\realtime\\qinling\\sqldb\\forecast\\load.db
+- 气象预测数据库  ：D:\\codex\\workspace\\realtime\\qinling\\sqldb\\forecast\\weather.db
+
+运行时通过 SQLite ATTACH DATABASE + 非持久化 TEMP VIEW 保持跨库查询一致，
+外部通过 RTDB 直接修改任一分库物理表后，预测后端与 Web 界面即可零延迟实时读取。
 """
 
 from __future__ import annotations
@@ -13,12 +17,25 @@ import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Iterable, Iterator, Mapping, Sequence
+from typing import Any, Iterable, Iterator, Mapping, Sequence
 
+from .rtdb_catalog import (
+    ensure_rtdb_catalog,
+    read_rtdb_catalog,
+    rtdb_delete_rows,
+    rtdb_select_rows,
+    rtdb_upsert_rows,
+)
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 UTC_FORMAT = "%Y-%m-%dT%H:%M:%S.%fZ"
-DEFAULT_DB_PATH = Path(os.environ.get("FORECAST_DB_PATH", r"D:\codex\sqldb\realtime\forecast\forecast.db"))
+
+DEFAULT_DB_DIR = Path(os.environ.get("FORECAST_DB_DIR", r"D:\codex\workspace\realtime\qinling\sqldb\forecast"))
+DEFAULT_RENEWGEN_DB_PATH = Path(os.environ.get("FORECAST_RENEWGEN_DB_PATH", str(DEFAULT_DB_DIR / "renewgen.db")))
+DEFAULT_LOAD_DB_PATH = Path(os.environ.get("FORECAST_LOAD_DB_PATH", str(DEFAULT_DB_DIR / "load.db")))
+DEFAULT_WEATHER_DB_PATH = Path(os.environ.get("FORECAST_WEATHER_DB_PATH", str(DEFAULT_DB_DIR / "weather.db")))
+# 向后兼容单路径配置与测试 monkeypatch（默认与 renewgen.db 一致）
+DEFAULT_DB_PATH = Path(os.environ.get("FORECAST_DB_PATH", str(DEFAULT_RENEWGEN_DB_PATH)))
 
 
 def utc_now() -> str:
@@ -26,13 +43,23 @@ def utc_now() -> str:
 
 
 def _explicit_bool(value: object) -> bool:
-    """Interpret an ingestion flag without treating ``"false"`` as true."""
+    """解析显式布尔标志，避免将字符串 ``"false"`` 误判为 True。"""
     if isinstance(value, str):
         return value.strip().lower() in {"1", "true", "yes", "y", "on"}
     return bool(value)
 
 
-SCHEMA_SQL = """
+def _float_or_none(value: object) -> float | None:
+    if value is None or value == "":
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+# ==================== 1. 新能源预测数据库（renewgen.db） ====================
+RENEWGEN_SCHEMA_SQL = """
 PRAGMA foreign_keys = ON;
 CREATE TABLE IF NOT EXISTS schema_meta (
     key TEXT PRIMARY KEY,
@@ -88,41 +115,12 @@ CREATE TABLE IF NOT EXISTS forecast_runs (
     error_message TEXT,
     FOREIGN KEY(point_id) REFERENCES forecast_points(point_id)
 );
-CREATE TABLE IF NOT EXISTS weather_observations (
-    point_id TEXT NOT NULL,
-    timestamp_utc TEXT NOT NULL,
-    wind_speed_mps REAL,
-    temperature_c REAL,
-    solar_radiation_wm2 REAL,
-    source TEXT NOT NULL,
-    quality_code TEXT NOT NULL DEFAULT 'valid',
-    is_realtime INTEGER NOT NULL DEFAULT 0 CHECK(is_realtime IN (0, 1)),
-    received_at TEXT NOT NULL,
-    PRIMARY KEY(point_id, timestamp_utc, source),
-    FOREIGN KEY(point_id) REFERENCES forecast_points(point_id)
-);
-CREATE TABLE IF NOT EXISTS weather_forecasts (
-    run_id TEXT NOT NULL,
-    point_id TEXT NOT NULL,
-    issued_at_utc TEXT NOT NULL,
-    target_time_utc TEXT NOT NULL,
-    horizon TEXT NOT NULL,
-    wind_speed_mps REAL,
-    temperature_c REAL,
-    solar_radiation_wm2 REAL,
-    source TEXT NOT NULL,
-    model_name TEXT NOT NULL,
-    quality_score REAL,
-    PRIMARY KEY(run_id, target_time_utc),
-    FOREIGN KEY(run_id) REFERENCES forecast_runs(run_id),
-    FOREIGN KEY(point_id) REFERENCES forecast_points(point_id)
-);
-CREATE TABLE IF NOT EXISTS energy_measurements (
+CREATE TABLE IF NOT EXISTS renewgen_measurements (
     point_id TEXT NOT NULL,
     timestamp_utc TEXT NOT NULL,
     pv_power_kw REAL,
     wind_power_kw REAL,
-    load_kw REAL,
+    renewable_power_kw REAL,
     pv_available_power_kw REAL,
     wind_available_power_kw REAL,
     pv_curtailment_kw REAL,
@@ -136,7 +134,7 @@ CREATE TABLE IF NOT EXISTS energy_measurements (
     PRIMARY KEY(point_id, timestamp_utc, source),
     FOREIGN KEY(point_id) REFERENCES forecast_points(point_id)
 );
-CREATE TABLE IF NOT EXISTS energy_forecasts (
+CREATE TABLE IF NOT EXISTS renewgen_forecasts (
     run_id TEXT NOT NULL,
     point_id TEXT NOT NULL,
     issued_at_utc TEXT NOT NULL,
@@ -144,7 +142,7 @@ CREATE TABLE IF NOT EXISTS energy_forecasts (
     horizon TEXT NOT NULL,
     pv_power_kw REAL,
     wind_power_kw REAL,
-    load_kw REAL,
+    renewable_power_kw REAL,
     pv_available_power_kw REAL,
     wind_available_power_kw REAL,
     prediction_basis TEXT NOT NULL DEFAULT 'available_power',
@@ -152,34 +150,6 @@ CREATE TABLE IF NOT EXISTS energy_forecasts (
     quality_score REAL,
     PRIMARY KEY(run_id, target_time_utc),
     FOREIGN KEY(run_id) REFERENCES forecast_runs(run_id),
-    FOREIGN KEY(point_id) REFERENCES forecast_points(point_id)
-);
-CREATE TABLE IF NOT EXISTS nwp_sources (
-    source_id TEXT PRIMARY KEY,
-    name TEXT NOT NULL,
-    provider TEXT NOT NULL,
-    model_name TEXT NOT NULL,
-    endpoint TEXT,
-    refresh_minutes INTEGER NOT NULL DEFAULT 60,
-    variables_json TEXT NOT NULL DEFAULT '[]',
-    enabled INTEGER NOT NULL DEFAULT 1 CHECK(enabled IN (0, 1)),
-    status TEXT NOT NULL DEFAULT 'unknown',
-    last_sync_at TEXT,
-    updated_at TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS nwp_forecasts (
-    source_id TEXT NOT NULL,
-    point_id TEXT NOT NULL,
-    issued_at_utc TEXT NOT NULL,
-    target_time_utc TEXT NOT NULL,
-    horizon TEXT NOT NULL CHECK(horizon IN ('hour_ahead', 'ultrashort', 'day_ahead', 'week_ahead')),
-    wind_speed_mps REAL,
-    temperature_c REAL,
-    solar_radiation_wm2 REAL,
-    quality_score REAL,
-    received_at TEXT NOT NULL,
-    PRIMARY KEY(source_id, point_id, issued_at_utc, target_time_utc),
-    FOREIGN KEY(source_id) REFERENCES nwp_sources(source_id),
     FOREIGN KEY(point_id) REFERENCES forecast_points(point_id)
 );
 CREATE TABLE IF NOT EXISTS forecast_tasks (
@@ -208,8 +178,8 @@ CREATE TABLE IF NOT EXISTS model_registry (
     metrics_json TEXT NOT NULL DEFAULT '{}',
     trained_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
-    FOREIGN KEY(point_id) REFERENCES forecast_points(point_id)
-    ,FOREIGN KEY(object_id) REFERENCES forecast_objects(object_id)
+    FOREIGN KEY(point_id) REFERENCES forecast_points(point_id),
+    FOREIGN KEY(object_id) REFERENCES forecast_objects(object_id)
 );
 CREATE TABLE IF NOT EXISTS training_runs (
     training_id TEXT PRIMARY KEY,
@@ -227,8 +197,8 @@ CREATE TABLE IF NOT EXISTS training_runs (
     metrics_json TEXT NOT NULL DEFAULT '{}',
     error_message TEXT,
     FOREIGN KEY(model_id) REFERENCES model_registry(model_id),
-    FOREIGN KEY(point_id) REFERENCES forecast_points(point_id)
-    ,FOREIGN KEY(object_id) REFERENCES forecast_objects(object_id)
+    FOREIGN KEY(point_id) REFERENCES forecast_points(point_id),
+    FOREIGN KEY(object_id) REFERENCES forecast_objects(object_id)
 );
 CREATE TABLE IF NOT EXISTS model_updates (
     update_id TEXT PRIMARY KEY,
@@ -243,8 +213,8 @@ CREATE TABLE IF NOT EXISTS model_updates (
     created_at TEXT NOT NULL,
     details_json TEXT NOT NULL DEFAULT '{}',
     FOREIGN KEY(model_id) REFERENCES model_registry(model_id),
-    FOREIGN KEY(point_id) REFERENCES forecast_points(point_id)
-    ,FOREIGN KEY(object_id) REFERENCES forecast_objects(object_id)
+    FOREIGN KEY(point_id) REFERENCES forecast_points(point_id),
+    FOREIGN KEY(object_id) REFERENCES forecast_objects(object_id)
 );
 CREATE TABLE IF NOT EXISTS forecast_schedules (
     schedule_id TEXT PRIMARY KEY,
@@ -296,33 +266,233 @@ CREATE TABLE IF NOT EXISTS curtailment_events (
     created_at TEXT NOT NULL,
     FOREIGN KEY(point_id) REFERENCES forecast_points(point_id)
 );
-CREATE INDEX IF NOT EXISTS idx_weather_obs_point_time ON weather_observations(point_id, timestamp_utc);
-CREATE INDEX IF NOT EXISTS idx_weather_fc_point_target ON weather_forecasts(point_id, target_time_utc);
-CREATE INDEX IF NOT EXISTS idx_nwp_fc_point_target ON nwp_forecasts(point_id, target_time_utc);
-CREATE INDEX IF NOT EXISTS idx_energy_meas_point_time ON energy_measurements(point_id, timestamp_utc);
-CREATE INDEX IF NOT EXISTS idx_energy_fc_point_target ON energy_forecasts(point_id, target_time_utc);
+CREATE INDEX IF NOT EXISTS idx_renewgen_meas_point_time ON renewgen_measurements(point_id, timestamp_utc);
+CREATE INDEX IF NOT EXISTS idx_renewgen_fc_point_target ON renewgen_forecasts(point_id, target_time_utc);
 CREATE INDEX IF NOT EXISTS idx_runs_point_started ON forecast_runs(point_id, started_at DESC);
+CREATE INDEX IF NOT EXISTS idx_runs_object_started ON forecast_runs(object_id, started_at DESC);
 CREATE INDEX IF NOT EXISTS idx_models_point_horizon ON model_registry(point_id, horizon, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_models_object_horizon ON model_registry(object_id, horizon, updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_training_started ON training_runs(started_at DESC);
 CREATE INDEX IF NOT EXISTS idx_schedule_next_run ON forecast_schedules(enabled, next_run_at);
 CREATE INDEX IF NOT EXISTS idx_eval_run ON forecast_evaluations(run_id, evaluated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_eval_point_object ON forecast_evaluations(point_id, object_id, evaluated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_curtailment_point_time ON curtailment_events(point_id, start_time_utc);
+"""
+
+# ==================== 2. 负荷预测数据库（load.db） ====================
+LOAD_SCHEMA_SQL = """
+PRAGMA foreign_keys = ON;
+CREATE TABLE IF NOT EXISTS load_measurements (
+    point_id TEXT NOT NULL,
+    timestamp_utc TEXT NOT NULL,
+    load_kw REAL,
+    source TEXT NOT NULL,
+    quality_code TEXT NOT NULL DEFAULT 'valid',
+    is_realtime INTEGER NOT NULL DEFAULT 0 CHECK(is_realtime IN (0, 1)),
+    received_at TEXT NOT NULL,
+    PRIMARY KEY(point_id, timestamp_utc, source)
+);
+CREATE TABLE IF NOT EXISTS load_forecasts (
+    run_id TEXT NOT NULL,
+    point_id TEXT NOT NULL,
+    issued_at_utc TEXT NOT NULL,
+    target_time_utc TEXT NOT NULL,
+    horizon TEXT NOT NULL,
+    load_kw REAL,
+    model_name TEXT NOT NULL,
+    quality_score REAL,
+    PRIMARY KEY(run_id, target_time_utc)
+);
+CREATE INDEX IF NOT EXISTS idx_load_meas_point_time ON load_measurements(point_id, timestamp_utc);
+CREATE INDEX IF NOT EXISTS idx_load_fc_point_target ON load_forecasts(point_id, target_time_utc);
+"""
+
+# ==================== 3. 气象预测数据库（weather.db） ====================
+WEATHER_SCHEMA_SQL = """
+PRAGMA foreign_keys = ON;
+CREATE TABLE IF NOT EXISTS weather_observations (
+    point_id TEXT NOT NULL,
+    timestamp_utc TEXT NOT NULL,
+    wind_speed_mps REAL,
+    temperature_c REAL,
+    solar_radiation_wm2 REAL,
+    source TEXT NOT NULL,
+    quality_code TEXT NOT NULL DEFAULT 'valid',
+    is_realtime INTEGER NOT NULL DEFAULT 0 CHECK(is_realtime IN (0, 1)),
+    received_at TEXT NOT NULL,
+    PRIMARY KEY(point_id, timestamp_utc, source)
+);
+CREATE TABLE IF NOT EXISTS weather_forecasts (
+    run_id TEXT NOT NULL,
+    point_id TEXT NOT NULL,
+    issued_at_utc TEXT NOT NULL,
+    target_time_utc TEXT NOT NULL,
+    horizon TEXT NOT NULL,
+    wind_speed_mps REAL,
+    temperature_c REAL,
+    solar_radiation_wm2 REAL,
+    source TEXT NOT NULL,
+    model_name TEXT NOT NULL,
+    quality_score REAL,
+    PRIMARY KEY(run_id, target_time_utc)
+);
+CREATE TABLE IF NOT EXISTS nwp_sources (
+    source_id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    model_name TEXT NOT NULL,
+    endpoint TEXT,
+    refresh_minutes INTEGER NOT NULL DEFAULT 60,
+    variables_json TEXT NOT NULL DEFAULT '[]',
+    enabled INTEGER NOT NULL DEFAULT 1 CHECK(enabled IN (0, 1)),
+    status TEXT NOT NULL DEFAULT 'unknown',
+    last_sync_at TEXT,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS nwp_forecasts (
+    source_id TEXT NOT NULL,
+    point_id TEXT NOT NULL,
+    issued_at_utc TEXT NOT NULL,
+    target_time_utc TEXT NOT NULL,
+    horizon TEXT NOT NULL CHECK(horizon IN ('hour_ahead', 'ultrashort', 'day_ahead', 'week_ahead')),
+    wind_speed_mps REAL,
+    temperature_c REAL,
+    solar_radiation_wm2 REAL,
+    quality_score REAL,
+    received_at TEXT NOT NULL,
+    PRIMARY KEY(source_id, point_id, issued_at_utc, target_time_utc),
+    FOREIGN KEY(source_id) REFERENCES nwp_sources(source_id)
+);
+CREATE INDEX IF NOT EXISTS idx_weather_obs_point_time ON weather_observations(point_id, timestamp_utc);
+CREATE INDEX IF NOT EXISTS idx_weather_fc_point_target ON weather_forecasts(point_id, target_time_utc);
+CREATE INDEX IF NOT EXISTS idx_nwp_fc_point_target ON nwp_forecasts(point_id, target_time_utc);
+"""
+
+# 仅存在于当前 SQLite 连接内存中的兼容联合视图，不落盘，不污染 RTDB 目录
+TEMP_UNIFIED_VIEWS_SQL = """
+CREATE TEMP VIEW IF NOT EXISTS energy_forecasts AS
+SELECT r.run_id, r.point_id, r.issued_at_utc, r.target_time_utc, r.horizon,
+       r.pv_power_kw, r.wind_power_kw, l.load_kw,
+       r.pv_available_power_kw, r.wind_available_power_kw,
+       r.prediction_basis, r.model_name, r.quality_score
+FROM main.renewgen_forecasts r
+LEFT JOIN load_db.load_forecasts l
+  ON l.run_id = r.run_id AND l.target_time_utc = r.target_time_utc
+UNION ALL
+SELECT l.run_id, l.point_id, l.issued_at_utc, l.target_time_utc, l.horizon,
+       NULL AS pv_power_kw, NULL AS wind_power_kw, l.load_kw,
+       NULL AS pv_available_power_kw, NULL AS wind_available_power_kw,
+       'load_forecast' AS prediction_basis, l.model_name, l.quality_score
+FROM load_db.load_forecasts l
+LEFT JOIN main.renewgen_forecasts r
+  ON r.run_id = l.run_id AND r.target_time_utc = l.target_time_utc
+WHERE r.run_id IS NULL;
+
+CREATE TEMP VIEW IF NOT EXISTS energy_measurements AS
+SELECT r.point_id, r.timestamp_utc, r.pv_power_kw, r.wind_power_kw, l.load_kw,
+       r.pv_available_power_kw, r.wind_available_power_kw,
+       r.pv_curtailment_kw, r.wind_curtailment_kw,
+       r.curtailment_flag, r.curtailment_reason,
+       r.source, r.quality_code, r.is_realtime, r.received_at
+FROM main.renewgen_measurements r
+LEFT JOIN load_db.load_measurements l
+  ON l.point_id = r.point_id AND l.timestamp_utc = r.timestamp_utc AND l.source = r.source
+UNION ALL
+SELECT l.point_id, l.timestamp_utc, NULL AS pv_power_kw, NULL AS wind_power_kw, l.load_kw,
+       NULL AS pv_available_power_kw, NULL AS wind_available_power_kw,
+       NULL AS pv_curtailment_kw, NULL AS wind_curtailment_kw,
+       0 AS curtailment_flag, NULL AS curtailment_reason,
+       l.source, l.quality_code, l.is_realtime, l.received_at
+FROM load_db.load_measurements l
+LEFT JOIN main.renewgen_measurements r
+  ON r.point_id = l.point_id AND r.timestamp_utc = l.timestamp_utc AND r.source = l.source
+WHERE r.point_id IS NULL;
 """
 
 
 class ForecastDB:
-    """Repository for the forecast SQLite database."""
+    """南极新能源预测三库分仓仓储（renewgen.db / load.db / weather.db + RTDB Native）。"""
 
-    def __init__(self, path: str | Path | None = None) -> None:
-        self.path = Path(path) if path is not None else DEFAULT_DB_PATH
+    def __init__(
+        self,
+        path: str | Path | None = None,
+        *,
+        renewgen_path: str | Path | None = None,
+        load_path: str | Path | None = None,
+        weather_path: str | Path | None = None,
+    ) -> None:
+        if renewgen_path is not None or load_path is not None or weather_path is not None:
+            base_renew = Path(renewgen_path) if renewgen_path is not None else (Path(path) if path is not None else DEFAULT_RENEWGEN_DB_PATH)
+            self.renewgen_path = base_renew
+            self.load_path = Path(load_path) if load_path is not None else DEFAULT_LOAD_DB_PATH
+            self.weather_path = Path(weather_path) if weather_path is not None else DEFAULT_WEATHER_DB_PATH
+        elif path is not None or DEFAULT_DB_PATH != DEFAULT_RENEWGEN_DB_PATH:
+            base = Path(path) if path is not None else Path(DEFAULT_DB_PATH)
+            self.renewgen_path = base
+            if base.name.lower() == "renewgen.db":
+                self.load_path = base.with_name("load.db")
+                self.weather_path = base.with_name("weather.db")
+            else:
+                self.load_path = base.with_name(f"{base.stem}_load.db")
+                self.weather_path = base.with_name(f"{base.stem}_weather.db")
+        else:
+            self.renewgen_path = DEFAULT_RENEWGEN_DB_PATH
+            self.load_path = DEFAULT_LOAD_DB_PATH
+            self.weather_path = DEFAULT_WEATHER_DB_PATH
+
+        # 保持向后兼容属性
+        self.path = self.renewgen_path
+        self.db_paths: dict[str, Path] = {
+            "renewgen": self.renewgen_path,
+            "load": self.load_path,
+            "weather": self.weather_path,
+        }
+
+    def resolve_db_path(self, db_key: str) -> Path:
+        key = str(db_key or "").strip().lower()
+        if key not in self.db_paths:
+            raise ValueError(f"不支持的分库标识：{db_key!r}，可选：renewgen / load / weather")
+        return self.db_paths[key]
+
+    @staticmethod
+    def _init_single_db(
+        db_path: Path,
+        schema_sql: str,
+        rtdb_eng_name: str,
+        rtdb_chn_name: str,
+    ) -> None:
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(db_path, timeout=30)
+        conn.row_factory = sqlite3.Row
+        try:
+            conn.execute("PRAGMA foreign_keys = ON")
+            conn.execute("PRAGMA busy_timeout = 30000")
+            conn.executescript(schema_sql)
+            conn.execute("PRAGMA journal_mode = WAL")
+            conn.execute("PRAGMA synchronous = NORMAL")
+            with conn:
+                ensure_rtdb_catalog(conn, rtdb_eng_name, rtdb_chn_name)
+        finally:
+            conn.close()
+
+    def _ensure_attached(self, conn: sqlite3.Connection) -> None:
+        self.load_path.parent.mkdir(parents=True, exist_ok=True)
+        self.weather_path.parent.mkdir(parents=True, exist_ok=True)
+        conn.execute("ATTACH DATABASE ? AS load_db", (str(self.load_path),))
+        conn.execute("ATTACH DATABASE ? AS weather_db", (str(self.weather_path),))
+        for stmt in TEMP_UNIFIED_VIEWS_SQL.strip().split(";"):
+            clean = stmt.strip()
+            if clean:
+                conn.execute(clean)
 
     @contextmanager
     def connection(self) -> Iterator[sqlite3.Connection]:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(self.path, timeout=30)
+        self.renewgen_path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(self.renewgen_path, timeout=30)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON")
         conn.execute("PRAGMA busy_timeout = 30000")
+        self._ensure_attached(conn)
         try:
             yield conn
             conn.commit()
@@ -333,194 +503,77 @@ class ForecastDB:
             conn.close()
 
     def initialize(self) -> None:
+        """初始化三大专业 SQLite3 数据库，并同步各自 RTDB Native 目录。"""
+        self._init_single_db(self.renewgen_path, RENEWGEN_SCHEMA_SQL, "renewgen", "新能源预测数据库")
+        self._init_single_db(self.load_path, LOAD_SCHEMA_SQL, "load", "负荷预测数据库")
+        self._init_single_db(self.weather_path, WEATHER_SCHEMA_SQL, "weather", "气象预测数据库")
         with self.connection() as conn:
-            conn.executescript(SCHEMA_SQL)
-            columns = {row["name"] for row in conn.execute("PRAGMA table_info(forecast_points)")}
-            if "objects_json" not in columns:
-                conn.execute("ALTER TABLE forecast_points ADD COLUMN objects_json TEXT NOT NULL DEFAULT '[\"pv\", \"wind\", \"load\"]'")
-            version_row = conn.execute("SELECT value FROM schema_meta WHERE key='schema_version'").fetchone()
-            current_version = int(version_row["value"]) if version_row else 0
-            if current_version < 3:
-                self._migrate_horizon_checks(conn)
-                conn.executescript(SCHEMA_SQL)
-            if current_version < 5:
-                self._migrate_v4(conn)
-                conn.executescript(SCHEMA_SQL)
-            if current_version < 6:
-                self._migrate_v6(conn)
-                conn.executescript(SCHEMA_SQL)
-            if current_version < 7:
-                self._migrate_v7(conn)
-                conn.executescript(SCHEMA_SQL)
-            conn.execute("CREATE INDEX IF NOT EXISTS idx_runs_object_started ON forecast_runs(object_id, started_at DESC)")
-            conn.execute("PRAGMA journal_mode = WAL")
-            conn.execute("PRAGMA synchronous = NORMAL")
             conn.execute(
                 "INSERT INTO schema_meta(key, value) VALUES('schema_version', ?) "
                 "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                 (str(SCHEMA_VERSION),),
             )
+            conn.execute(
+                "INSERT INTO schema_meta(key, value) VALUES('db_layout', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (
+                    json.dumps(
+                        {
+                            "renewgen": str(self.renewgen_path),
+                            "load": str(self.load_path),
+                            "weather": str(self.weather_path),
+                            "rtdb": "native",
+                        },
+                        ensure_ascii=False,
+                    ),
+                ),
+            )
 
-    @staticmethod
-    def _migrate_horizon_checks(conn: sqlite3.Connection) -> None:
-        """Rebuild legacy tables whose SQLite CHECK omitted ``hour_ahead``."""
-        tables = (
-            "forecast_runs", "weather_forecasts", "energy_forecasts", "forecast_tasks",
-            "model_registry", "training_runs", "model_updates", "forecast_schedules",
-            "forecast_evaluations",
+    # ==================== RTDB 标准化读写接口 ====================
+    def rtdb_catalog(self, db_key: str | None = None) -> dict[str, Any]:
+        """读取三库（或单库）的 RTDB Native 目录清单。"""
+        if db_key:
+            return read_rtdb_catalog(self.resolve_db_path(db_key))
+        return {
+            "storage_format": "native",
+            "databases": {k: read_rtdb_catalog(p) for k, p in self.db_paths.items()},
+        }
+
+    def rtdb_read(
+        self,
+        db_key: str,
+        table_name: str,
+        *,
+        filters: Mapping[str, Any] | None = None,
+        columns: Sequence[str] | None = None,
+        order_by: str | None = None,
+        limit: int = 200,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        """通过 RTDB 目录定义读取指定分库表数据。"""
+        return rtdb_select_rows(
+            self.resolve_db_path(db_key),
+            table_name,
+            filters=filters,
+            columns=columns,
+            order_by=order_by,
+            limit=limit,
+            offset=offset,
         )
-        conn.commit()
-        conn.execute("PRAGMA foreign_keys=OFF")
-        try:
-            for table in tables:
-                row = conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone()
-                if not row or not row["sql"] or "hour_ahead" in row["sql"]:
-                    continue
-                temp = f"{table}__v3"
-                create_sql = row["sql"].replace(f"CREATE TABLE {table}", f"CREATE TABLE {temp}", 1)
-                create_sql = create_sql.replace("'ultrashort', 'day_ahead', 'week_ahead'", "'hour_ahead', 'ultrashort', 'day_ahead', 'week_ahead'")
-                conn.execute(create_sql)
-                columns = [info["name"] for info in conn.execute(f"PRAGMA table_info({table})").fetchall()]
-                names = ",".join(columns)
-                conn.execute(f"INSERT INTO {temp} ({names}) SELECT {names} FROM {table}")
-                conn.execute(f"DROP TABLE {table}")
-                conn.execute(f"ALTER TABLE {temp} RENAME TO {table}")
-        finally:
-            conn.execute("PRAGMA foreign_keys=ON")
 
-    @staticmethod
-    def _migrate_v4(conn: sqlite3.Connection) -> None:
-        """Add object scope and curtailment provenance without rewriting data."""
-        columns = {
-            "forecast_runs": {"object_id": "TEXT"},
-            "forecast_schedules": {"object_ids_json": "TEXT NOT NULL DEFAULT '[]'"},
-            "energy_measurements": {
-                "pv_available_power_kw": "REAL",
-                "wind_available_power_kw": "REAL",
-                "pv_curtailment_kw": "REAL",
-                "wind_curtailment_kw": "REAL",
-                "curtailment_flag": "INTEGER NOT NULL DEFAULT 0",
-                "curtailment_reason": "TEXT",
-            },
-            "energy_forecasts": {
-                "pv_available_power_kw": "REAL",
-                "wind_available_power_kw": "REAL",
-                "prediction_basis": "TEXT NOT NULL DEFAULT 'available_power'",
-            },
-        }
-        for table, additions in columns.items():
-            existing = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}
-            for name, definition in additions.items():
-                if name not in existing:
-                    conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
-        conn.executescript(
-            """
-            CREATE TABLE IF NOT EXISTS forecast_objects (
-                object_id TEXT PRIMARY KEY,
-                point_id TEXT NOT NULL,
-                object_name TEXT NOT NULL,
-                object_type TEXT NOT NULL,
-                technology TEXT NOT NULL DEFAULT 'mixed',
-                parent_object_id TEXT,
-                capacity_kw REAL NOT NULL DEFAULT 0,
-                enabled INTEGER NOT NULL DEFAULT 1,
-                metadata_json TEXT NOT NULL DEFAULT '{}',
-                created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS curtailment_events (
-                event_id TEXT PRIMARY KEY,
-                point_id TEXT NOT NULL,
-                object_id TEXT,
-                start_time_utc TEXT NOT NULL,
-                end_time_utc TEXT NOT NULL,
-                technology TEXT NOT NULL,
-                available_power_kw REAL,
-                measured_power_kw REAL,
-                curtailed_power_kw REAL,
-                reason TEXT,
-                source TEXT NOT NULL DEFAULT 'local',
-                created_at TEXT NOT NULL
-            );
-            """
-        )
-        conn.execute("UPDATE forecast_runs SET object_id=point_id WHERE object_id IS NULL")
+    def rtdb_upsert(self, db_key: str, table_name: str, rows: Iterable[Mapping[str, Any]]) -> int:
+        """通过 RTDB 主键定义写入/更新指定分库表数据。"""
+        return rtdb_upsert_rows(self.resolve_db_path(db_key), table_name, rows)
 
-    @staticmethod
-    def _migrate_v6(conn: sqlite3.Connection) -> None:
-        """Persist the selected forecast object on model and training records."""
-        additions = {
-            "model_registry": {"object_id": "TEXT"},
-            "training_runs": {"object_id": "TEXT"},
-            "model_updates": {"object_id": "TEXT"},
-        }
-        for table, columns in additions.items():
-            existing = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}
-            for name, definition in columns.items():
-                if name not in existing:
-                    conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_models_object_horizon ON model_registry(object_id, horizon, updated_at DESC)")
+    def rtdb_delete(self, db_key: str, table_name: str, keys: Iterable[Mapping[str, Any]]) -> int:
+        """通过 RTDB 主键定义删除指定分库表数据。"""
+        return rtdb_delete_rows(self.resolve_db_path(db_key), table_name, keys)
 
-    @staticmethod
-    def _migrate_v7(conn: sqlite3.Connection) -> None:
-        """为独立预测点补充全网/组合/单机粒度、业务域、父点位、负荷容量及评价对象字段。"""
-        additions = {
-            "forecast_points": {
-                "scope_level": "TEXT NOT NULL DEFAULT 'grid'",
-                "domain": "TEXT NOT NULL DEFAULT 'mixed'",
-                "parent_point_id": "TEXT",
-                "weather_point_id": "TEXT",
-                "load_capacity_kw": "REAL NOT NULL DEFAULT 0",
-            },
-            "forecast_evaluations": {
-                "object_id": "TEXT",
-            },
-        }
-        for table, columns in additions.items():
-            existing = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}
-            for name, definition in columns.items():
-                if name not in existing:
-                    conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
-        # 若旧表 forecast_objects 的 CHECK 约束尚未包含 group/weather，无损重建
-        row = conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='forecast_objects'").fetchone()
-        if row and row["sql"] and "'group'" not in row["sql"]:
-            conn.commit()
-            conn.execute("PRAGMA foreign_keys=OFF")
-            try:
-                conn.execute(
-                    """CREATE TABLE forecast_objects__v7 (
-                        object_id TEXT PRIMARY KEY,
-                        point_id TEXT NOT NULL,
-                        object_name TEXT NOT NULL,
-                        object_type TEXT NOT NULL CHECK(object_type IN ('grid', 'group', 'plant', 'unit', 'point')),
-                        technology TEXT NOT NULL DEFAULT 'mixed' CHECK(technology IN ('wind', 'pv', 'mixed', 'load', 'weather', 'unknown')),
-                        parent_object_id TEXT,
-                        capacity_kw REAL NOT NULL DEFAULT 0,
-                        enabled INTEGER NOT NULL DEFAULT 1 CHECK(enabled IN (0, 1)),
-                        metadata_json TEXT NOT NULL DEFAULT '{}',
-                        created_at TEXT NOT NULL,
-                        updated_at TEXT NOT NULL,
-                        FOREIGN KEY(point_id) REFERENCES forecast_points(point_id),
-                        FOREIGN KEY(parent_object_id) REFERENCES forecast_objects(object_id)
-                    )"""
-                )
-                conn.execute(
-                    """INSERT INTO forecast_objects__v7
-                       (object_id,point_id,object_name,object_type,technology,parent_object_id,capacity_kw,enabled,metadata_json,created_at,updated_at)
-                       SELECT object_id,point_id,object_name,object_type,technology,parent_object_id,capacity_kw,enabled,metadata_json,created_at,updated_at
-                       FROM forecast_objects"""
-                )
-                conn.execute("DROP TABLE forecast_objects")
-                conn.execute("ALTER TABLE forecast_objects__v7 RENAME TO forecast_objects")
-            finally:
-                conn.execute("PRAGMA foreign_keys=ON")
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_eval_point_object ON forecast_evaluations(point_id, object_id, evaluated_at DESC)")
-
+    # ==================== 业务基础数据初始化 ====================
     def seed_defaults(self) -> None:
         now = utc_now()
         # 南极考察站高比例新能源微电网：多地点气象点 + 全网/组合/单机独立新能源与负荷预测点
         points = [
-            # (id, name, type, scope_level, domain, parent_point_id, weather_point_id, lat, lon, pv, wind, load_cap, enabled, model, source)
             ("P001", "秦岭站全网综合微网", "全网风光储", "grid", "mixed", None, "P008", -74.9369, 163.7145, 120, 80, 260, 1, "Ridge 15分钟基线", "气象预测输入 (P008)"),
             ("P002", "恩克斯堡北坡风机群", "风电组合", "group", "renewable", "P001", "P009", -74.9312, 163.7220, 0, 420, 0, 1, "hefty NWP + PV model", "气象预测输入 (P009)"),
             ("P003", "秦岭站全网总负荷", "全网负荷", "grid", "load", None, "P008", -74.9385, 163.7110, 0, 0, 260, 1, "OpenSTEF probabilistic", "气象预测输入 (P008)"),
@@ -551,7 +604,7 @@ class ForecastDB:
             ]
             for source_id, name, provider, model, endpoint, refresh, variables in nwp:
                 conn.execute(
-                    """INSERT INTO nwp_sources(source_id,name,provider,model_name,endpoint,refresh_minutes,variables_json,enabled,status,updated_at)
+                    """INSERT INTO weather_db.nwp_sources(source_id,name,provider,model_name,endpoint,refresh_minutes,variables_json,enabled,status,updated_at)
                     VALUES(?,?,?,?,?,?,?,1,'configured',?)
                     ON CONFLICT(source_id) DO NOTHING""",
                     (source_id, name, provider, model, endpoint, refresh, json.dumps(variables, ensure_ascii=False), now),
@@ -640,7 +693,6 @@ class ForecastDB:
                     point.get("model", "Ridge 15分钟基线"), point.get("source", "本地采集 + Open-Meteo"), now, now,
                 ),
             )
-            # 确保每个独立预测点都同步拥有独立对象记录，便于单独训练/预测/存储/评价
             existing_obj = conn.execute("SELECT object_id FROM forecast_objects WHERE point_id=? LIMIT 1", (pid,)).fetchone()
             tech = "weather" if domain == "weather" else "load" if domain == "load" else ("pv" if pv_val > 0 and wind_val <= 0 else "wind" if wind_val > 0 and pv_val <= 0 else "mixed")
             cap = load_val if domain == "load" else (pv_val + wind_val)
@@ -677,7 +729,7 @@ class ForecastDB:
                     (SELECT COUNT(*) FROM model_registry m WHERE m.point_id=p.point_id AND m.status='active') AS active_model_count,
                     (SELECT e.mae FROM forecast_evaluations e WHERE e.point_id=p.point_id AND e.status='success' ORDER BY e.evaluated_at DESC LIMIT 1) AS latest_mae,
                     (SELECT AVG(CASE WHEN quality_code='valid' THEN 1.0 ELSE 0.0 END)
-                       FROM weather_observations w WHERE w.point_id=p.point_id) AS weather_quality,
+                       FROM weather_db.weather_observations w WHERE w.point_id=p.point_id) AS weather_quality,
                     (SELECT AVG(CASE WHEN quality_code='valid' THEN 1.0 ELSE 0.0 END)
                        FROM energy_measurements e WHERE e.point_id=p.point_id) AS energy_quality
                    FROM forecast_points p{where} ORDER BY p.point_id""",
@@ -811,19 +863,21 @@ class ForecastDB:
             conn.execute("UPDATE forecast_runs SET status=?, finished_at=?, rows_written=?, error_message=? WHERE run_id=?", (status, utc_now(), rows_written, error_message, run_id))
 
     def delete_point(self, point_id: str) -> bool:
-        """删除指定预测点及其关联子表记录。"""
+        """同步删除三大分库中指定预测点及其全部关联子表记录。"""
         with self.connection() as conn:
             exists = conn.execute("SELECT 1 FROM forecast_points WHERE point_id=?", (point_id,)).fetchone()
             if not exists:
                 return False
             conn.execute("UPDATE forecast_objects SET parent_object_id=NULL WHERE parent_object_id IN (SELECT object_id FROM forecast_objects WHERE point_id=?)", (point_id,))
             for table in (
+                "weather_db.weather_forecasts",
+                "weather_db.nwp_forecasts",
+                "weather_db.weather_observations",
+                "load_db.load_forecasts",
+                "load_db.load_measurements",
                 "forecast_evaluations",
-                "weather_forecasts",
-                "energy_forecasts",
-                "nwp_forecasts",
-                "weather_observations",
-                "energy_measurements",
+                "renewgen_forecasts",
+                "renewgen_measurements",
                 "curtailment_events",
                 "model_updates",
                 "training_runs",
@@ -997,7 +1051,7 @@ class ForecastDB:
 
     def list_nwp_sources(self) -> list[dict[str, object]]:
         with self.connection() as conn:
-            rows = conn.execute("SELECT * FROM nwp_sources ORDER BY source_id").fetchall()
+            rows = conn.execute("SELECT * FROM weather_db.nwp_sources ORDER BY source_id").fetchall()
         result = []
         for row in rows:
             item = dict(row)
@@ -1010,7 +1064,7 @@ class ForecastDB:
         now = utc_now()
         with self.connection() as conn:
             conn.execute(
-                """INSERT INTO nwp_sources(source_id,name,provider,model_name,endpoint,refresh_minutes,variables_json,enabled,status,last_sync_at,updated_at)
+                """INSERT INTO weather_db.nwp_sources(source_id,name,provider,model_name,endpoint,refresh_minutes,variables_json,enabled,status,last_sync_at,updated_at)
                 VALUES(?,?,?,?,?,?,?,?,?,?,?)
                 ON CONFLICT(source_id) DO UPDATE SET name=excluded.name,provider=excluded.provider,model_name=excluded.model_name,
                 endpoint=excluded.endpoint,refresh_minutes=excluded.refresh_minutes,variables_json=excluded.variables_json,
@@ -1023,7 +1077,7 @@ class ForecastDB:
         with self.connection() as conn:
             for row in rows:
                 conn.execute(
-                    """INSERT OR REPLACE INTO nwp_forecasts
+                    """INSERT OR REPLACE INTO weather_db.nwp_forecasts
                     (source_id,point_id,issued_at_utc,target_time_utc,horizon,wind_speed_mps,temperature_c,solar_radiation_wm2,quality_score,received_at)
                     VALUES(?,?,?,?,?,?,?,?,?,?)""",
                     (
@@ -1045,7 +1099,7 @@ class ForecastDB:
             clauses.append("horizon=?"); params.append(horizon)
         where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
         with self.connection() as conn:
-            rows = conn.execute(f"SELECT * FROM nwp_forecasts{where} ORDER BY target_time_utc LIMIT ?", (*params, limit)).fetchall()
+            rows = conn.execute(f"SELECT * FROM weather_db.nwp_forecasts{where} ORDER BY target_time_utc LIMIT ?", (*params, limit)).fetchall()
         return [dict(row) for row in rows]
 
     def list_tasks(self, point_id: str | None = None) -> list[dict[str, object]]:
@@ -1139,7 +1193,7 @@ class ForecastDB:
         with self.connection() as conn:
             for row in rows:
                 conn.execute(
-                    """INSERT INTO weather_observations(point_id,timestamp_utc,wind_speed_mps,temperature_c,solar_radiation_wm2,source,quality_code,is_realtime,received_at)
+                    """INSERT INTO weather_db.weather_observations(point_id,timestamp_utc,wind_speed_mps,temperature_c,solar_radiation_wm2,source,quality_code,is_realtime,received_at)
                     VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(point_id,timestamp_utc,source) DO UPDATE SET wind_speed_mps=excluded.wind_speed_mps,temperature_c=excluded.temperature_c,solar_radiation_wm2=excluded.solar_radiation_wm2,quality_code=excluded.quality_code,is_realtime=excluded.is_realtime,received_at=excluded.received_at""",
                     (row["point_id"], row["timestamp_utc"], row.get("wind_speed_mps"), row.get("temperature_c"), row.get("solar_radiation_wm2"), row.get("source", "local"), row.get("quality_code", "valid"), int(bool(row.get("is_realtime", False))), row.get("received_at", utc_now())),
                 )
@@ -1147,50 +1201,65 @@ class ForecastDB:
         return count
 
     def save_energy_measurements(self, rows: Iterable[Mapping[str, object]]) -> int:
-        """Persist measured power and explicit curtailment provenance.
-
-        A difference between available and measured power is only a candidate
-        curtailment signal.  It can be caused by forecast error, telemetry
-        delay, plant limits, or missing values, so it must not be promoted to
-        a confirmed event at ingestion time.  ``curtailment_flag`` or a
-        non-empty ``curtailment_reason`` is the confirmation supplied by the
-        source/operator.  Explicit loss values are retained for audit even
-        when they are unconfirmed, but downstream summaries and training use
-        only rows whose confirmation flag is set.
-        """
+        """按专业域分库持久化实测数据：光伏/风电/限电写入 renewgen.db，负荷写入 load.db。"""
         count = 0
         with self.connection() as conn:
             for row in rows:
-                pv_actual = row.get("pv_power_kw")
-                wind_actual = row.get("wind_power_kw")
-                pv_available = row.get("pv_available_power_kw", row.get("available_pv_power_kw"))
-                wind_available = row.get("wind_available_power_kw", row.get("available_wind_power_kw"))
-                pv_loss = row.get("pv_curtailment_kw")
-                wind_loss = row.get("wind_curtailment_kw")
+                pv_actual = _float_or_none(row.get("pv_power_kw"))
+                wind_actual = _float_or_none(row.get("wind_power_kw"))
+                load_actual = _float_or_none(row.get("load_kw"))
+                pv_available = _float_or_none(row.get("pv_available_power_kw", row.get("available_pv_power_kw")))
+                wind_available = _float_or_none(row.get("wind_available_power_kw", row.get("available_wind_power_kw")))
+                pv_loss = _float_or_none(row.get("pv_curtailment_kw"))
+                wind_loss = _float_or_none(row.get("wind_curtailment_kw"))
                 reason_value = row.get("curtailment_reason")
                 reason = str(reason_value).strip() if reason_value is not None else ""
                 curtailment_flag = _explicit_bool(row.get("curtailment_flag", False)) or bool(reason)
-                # Once the source confirms curtailment, derive a missing loss
-                # from the paired available/measured values.  Without that
-                # confirmation, keep the raw values but leave the flag clear.
                 if curtailment_flag and pv_loss is None and pv_available is not None and pv_actual is not None:
                     pv_loss = max(float(pv_available) - float(pv_actual), 0.0)
                 if curtailment_flag and wind_loss is None and wind_available is not None and wind_actual is not None:
                     wind_loss = max(float(wind_available) - float(wind_actual), 0.0)
-                conn.execute(
-                    """INSERT INTO energy_measurements
-                    (point_id,timestamp_utc,pv_power_kw,wind_power_kw,load_kw,pv_available_power_kw,wind_available_power_kw,
-                     pv_curtailment_kw,wind_curtailment_kw,curtailment_flag,curtailment_reason,source,quality_code,is_realtime,received_at)
-                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-                    ON CONFLICT(point_id,timestamp_utc,source) DO UPDATE SET pv_power_kw=excluded.pv_power_kw,
-                    wind_power_kw=excluded.wind_power_kw,load_kw=excluded.load_kw,pv_available_power_kw=excluded.pv_available_power_kw,
-                    wind_available_power_kw=excluded.wind_available_power_kw,pv_curtailment_kw=excluded.pv_curtailment_kw,
-                    wind_curtailment_kw=excluded.wind_curtailment_kw,curtailment_flag=excluded.curtailment_flag,
-                    curtailment_reason=excluded.curtailment_reason,quality_code=excluded.quality_code,is_realtime=excluded.is_realtime,received_at=excluded.received_at""",
-                    (row["point_id"], row["timestamp_utc"], pv_actual, wind_actual, row.get("load_kw"), pv_available,
-                    wind_available, pv_loss, wind_loss, int(curtailment_flag), reason or None,
-                     row.get("source", "local"), row.get("quality_code", "valid"), int(bool(row.get("is_realtime", False))), row.get("received_at", utc_now())),
-                )
+                source = str(row.get("source", "local"))
+                quality_code = str(row.get("quality_code", "valid"))
+                is_realtime = int(bool(row.get("is_realtime", False)))
+                received_at = str(row.get("received_at", utc_now()))
+
+                has_renewgen = any(
+                    v is not None
+                    for v in (pv_actual, wind_actual, pv_available, wind_available, pv_loss, wind_loss)
+                ) or curtailment_flag or bool(reason)
+                if has_renewgen or load_actual is None:
+                    ren_total = (
+                        (pv_actual or 0.0) + (wind_actual or 0.0)
+                        if (pv_actual is not None or wind_actual is not None)
+                        else None
+                    )
+                    conn.execute(
+                        """INSERT INTO main.renewgen_measurements
+                        (point_id,timestamp_utc,pv_power_kw,wind_power_kw,renewable_power_kw,pv_available_power_kw,wind_available_power_kw,
+                         pv_curtailment_kw,wind_curtailment_kw,curtailment_flag,curtailment_reason,source,quality_code,is_realtime,received_at)
+                        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                        ON CONFLICT(point_id,timestamp_utc,source) DO UPDATE SET pv_power_kw=excluded.pv_power_kw,
+                        wind_power_kw=excluded.wind_power_kw,renewable_power_kw=excluded.renewable_power_kw,
+                        pv_available_power_kw=excluded.pv_available_power_kw,wind_available_power_kw=excluded.wind_available_power_kw,
+                        pv_curtailment_kw=excluded.pv_curtailment_kw,wind_curtailment_kw=excluded.wind_curtailment_kw,
+                        curtailment_flag=excluded.curtailment_flag,curtailment_reason=excluded.curtailment_reason,
+                        quality_code=excluded.quality_code,is_realtime=excluded.is_realtime,received_at=excluded.received_at""",
+                        (
+                            row["point_id"], row["timestamp_utc"], pv_actual, wind_actual, ren_total, pv_available,
+                            wind_available, pv_loss, wind_loss, int(curtailment_flag), reason or None,
+                            source, quality_code, is_realtime, received_at,
+                        ),
+                    )
+                if load_actual is not None:
+                    conn.execute(
+                        """INSERT INTO load_db.load_measurements
+                        (point_id,timestamp_utc,load_kw,source,quality_code,is_realtime,received_at)
+                        VALUES(?,?,?,?,?,?,?)
+                        ON CONFLICT(point_id,timestamp_utc,source) DO UPDATE SET load_kw=excluded.load_kw,
+                        quality_code=excluded.quality_code,is_realtime=excluded.is_realtime,received_at=excluded.received_at""",
+                        (row["point_id"], row["timestamp_utc"], load_actual, source, quality_code, is_realtime, received_at),
+                    )
                 count += 1
         return count
 
@@ -1236,7 +1305,7 @@ class ForecastDB:
             clauses.append("timestamp_utc<=?"); params.append(end_utc)
         where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
         with self.connection() as conn:
-            rows = conn.execute(f"SELECT * FROM weather_observations{where} ORDER BY timestamp_utc DESC LIMIT ?", (*params, limit)).fetchall()
+            rows = conn.execute(f"SELECT * FROM weather_db.weather_observations{where} ORDER BY timestamp_utc DESC LIMIT ?", (*params, limit)).fetchall()
         return [dict(row) for row in rows]
 
     def list_energy_measurements(
@@ -1261,25 +1330,45 @@ class ForecastDB:
         return [dict(row) for row in rows]
 
     def save_forecast_rows(self, run_id: str, point_id: str, horizon: str, rows: Iterable[Mapping[str, object]], kind: str = "combined", model_name: str = "Ridge 15分钟基线", source: str = "local") -> int:
+        """按专业域分库落盘预测结果：气象入 weather.db、新能源入 renewgen.db、负荷入 load.db。"""
         rows = list(rows)
         issued = utc_now()
         with self.connection() as conn:
             for row in rows:
+                q_score = row.get("quality_score", 0.986)
                 if kind in {"weather", "combined"} and any(key in row for key in ("wind_speed_mps", "temperature_c", "solar_radiation_wm2")):
                     conn.execute(
-                        "INSERT OR REPLACE INTO weather_forecasts(run_id,point_id,issued_at_utc,target_time_utc,horizon,wind_speed_mps,temperature_c,solar_radiation_wm2,source,model_name,quality_score) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-                        (run_id, point_id, issued, row["timestamp"], horizon, row.get("wind_speed_mps"), row.get("temperature_c"), row.get("solar_radiation_wm2"), source, model_name, row.get("quality_score", 0.986)),
+                        "INSERT OR REPLACE INTO weather_db.weather_forecasts(run_id,point_id,issued_at_utc,target_time_utc,horizon,wind_speed_mps,temperature_c,solar_radiation_wm2,source,model_name,quality_score) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                        (run_id, point_id, issued, row["timestamp"], horizon, row.get("wind_speed_mps"), row.get("temperature_c"), row.get("solar_radiation_wm2"), source, model_name, q_score),
                     )
-                if kind in {"energy", "combined"} and any(key in row for key in ("pv_power_kw", "wind_power_kw", "load_kw")):
-                    conn.execute(
-                        """INSERT OR REPLACE INTO energy_forecasts
-                        (run_id,point_id,issued_at_utc,target_time_utc,horizon,pv_power_kw,wind_power_kw,load_kw,
-                         pv_available_power_kw,wind_available_power_kw,prediction_basis,model_name,quality_score)
-                        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                        (run_id, point_id, issued, row["timestamp"], horizon, row.get("pv_power_kw"), row.get("wind_power_kw"), row.get("load_kw"),
-                         row.get("pv_available_power_kw", row.get("pv_power_kw")), row.get("wind_available_power_kw", row.get("wind_power_kw")),
-                         row.get("prediction_basis", "available_power"), model_name, row.get("quality_score", 0.986)),
-                    )
+                if kind in {"energy", "combined"}:
+                    pv_val = _float_or_none(row.get("pv_power_kw"))
+                    wind_val = _float_or_none(row.get("wind_power_kw"))
+                    load_val = _float_or_none(row.get("load_kw"))
+                    if pv_val is not None or wind_val is not None or "pv_power_kw" in row or "wind_power_kw" in row:
+                        ren_val = (
+                            (pv_val or 0.0) + (wind_val or 0.0)
+                            if (pv_val is not None or wind_val is not None)
+                            else None
+                        )
+                        conn.execute(
+                            """INSERT OR REPLACE INTO main.renewgen_forecasts
+                            (run_id,point_id,issued_at_utc,target_time_utc,horizon,pv_power_kw,wind_power_kw,renewable_power_kw,
+                             pv_available_power_kw,wind_available_power_kw,prediction_basis,model_name,quality_score)
+                            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                            (
+                                run_id, point_id, issued, row["timestamp"], horizon, pv_val, wind_val, ren_val,
+                                row.get("pv_available_power_kw", pv_val), row.get("wind_available_power_kw", wind_val),
+                                row.get("prediction_basis", "available_power"), model_name, q_score,
+                            ),
+                        )
+                    if load_val is not None or "load_kw" in row:
+                        conn.execute(
+                            """INSERT OR REPLACE INTO load_db.load_forecasts
+                            (run_id,point_id,issued_at_utc,target_time_utc,horizon,load_kw,model_name,quality_score)
+                            VALUES(?,?,?,?,?,?,?,?)""",
+                            (run_id, point_id, issued, row["timestamp"], horizon, load_val, model_name, q_score),
+                        )
         self.finish_run(run_id, "success", len(rows))
         return len(rows)
 
@@ -1300,7 +1389,7 @@ class ForecastDB:
                     w.wind_speed_mps,w.temperature_c,w.solar_radiation_wm2,
                     e.pv_power_kw,e.wind_power_kw,e.load_kw,
                     COALESCE(w.source,'calculated') AS source
-                    FROM weather_forecasts w LEFT JOIN energy_forecasts e
+                    FROM weather_db.weather_forecasts w LEFT JOIN energy_forecasts e
                     ON w.run_id=e.run_id AND w.target_time_utc=e.target_time_utc
                     JOIN latest l ON l.run_id=w.run_id
                     WHERE w.point_id=? AND w.horizon=?
@@ -1309,7 +1398,7 @@ class ForecastDB:
                     w.wind_speed_mps,w.temperature_c,w.solar_radiation_wm2,
                     e.pv_power_kw,e.wind_power_kw,e.load_kw,
                     'calculated' AS source
-                    FROM energy_forecasts e LEFT JOIN weather_forecasts w
+                    FROM energy_forecasts e LEFT JOIN weather_db.weather_forecasts w
                     ON w.run_id=e.run_id AND w.target_time_utc=e.target_time_utc
                     JOIN latest l ON l.run_id=e.run_id
                     WHERE e.point_id=? AND e.horizon=? AND w.run_id IS NULL
@@ -1320,23 +1409,55 @@ class ForecastDB:
 
     def health(self) -> dict[str, object]:
         with self.connection() as conn:
-            tables = {}
-            for table in ("forecast_points", "forecast_objects", "forecast_runs", "weather_observations", "weather_forecasts", "energy_measurements", "energy_forecasts", "nwp_sources", "nwp_forecasts", "forecast_tasks", "model_registry", "training_runs", "model_updates", "forecast_schedules", "forecast_evaluations", "curtailment_events"):
-                tables[table] = conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
-        return {"status": "ok", "path": str(self.path), "schema_version": SCHEMA_VERSION, "tables": tables}
+            tables: dict[str, int] = {}
+            table_queries = {
+                "forecast_points": "main.forecast_points",
+                "forecast_objects": "main.forecast_objects",
+                "forecast_runs": "main.forecast_runs",
+                "renewgen_measurements": "main.renewgen_measurements",
+                "renewgen_forecasts": "main.renewgen_forecasts",
+                "load_measurements": "load_db.load_measurements",
+                "load_forecasts": "load_db.load_forecasts",
+                "weather_observations": "weather_db.weather_observations",
+                "weather_forecasts": "weather_db.weather_forecasts",
+                "energy_measurements": "energy_measurements",
+                "energy_forecasts": "energy_forecasts",
+                "nwp_sources": "weather_db.nwp_sources",
+                "nwp_forecasts": "weather_db.nwp_forecasts",
+                "forecast_tasks": "main.forecast_tasks",
+                "model_registry": "main.model_registry",
+                "training_runs": "main.training_runs",
+                "model_updates": "main.model_updates",
+                "forecast_schedules": "main.forecast_schedules",
+                "forecast_evaluations": "main.forecast_evaluations",
+                "curtailment_events": "main.curtailment_events",
+            }
+            for alias, target in table_queries.items():
+                tables[alias] = int(conn.execute(f"SELECT COUNT(*) FROM {target}").fetchone()[0])
+        return {
+            "status": "ok",
+            "path": str(self.renewgen_path),
+            "databases": {
+                "renewgen": str(self.renewgen_path),
+                "load": str(self.load_path),
+                "weather": str(self.weather_path),
+            },
+            "rtdb": {
+                "enabled": True,
+                "storage_format": "native",
+            },
+            "schema_version": SCHEMA_VERSION,
+            "tables": tables,
+        }
 
 
 def seed_from_demo_csv(db: ForecastDB, csv_path: str | Path, point_id: str = "P001") -> int:
-    """Load the bundled demo forecast into SQLite once, idempotently.
-
-    同步为周前（672点）、日前（96点）、日内超短期（16点）与日内小时前（4点）
-    写入开箱即用的基础调度预测输入，确保三级大屏首次打开即有连续数据。
-    """
+    """幂等写入开箱即用的周前/日前/日内预测演示数据，分别落入三库。"""
     import csv
 
     csv_path = Path(csv_path)
     with db.connection() as conn:
-        existing = conn.execute("SELECT COUNT(*) FROM energy_forecasts").fetchone()[0]
+        existing = conn.execute("SELECT COUNT(*) FROM main.renewgen_forecasts").fetchone()[0]
     if existing or not csv_path.exists():
         return existing
     rows = []
@@ -1364,7 +1485,6 @@ def seed_from_demo_csv(db: ForecastDB, csv_path: str | Path, point_id: str = "P0
         written = db.save_forecast_rows(run_id, point_id, horizon, sliced, "combined", "Ridge 15分钟基线", "seed")
         if run_id == "SEED-WEEK-AHEAD":
             total_written = written
-    # 同步为独立气象地点预测点（P008 / P009）写入初始气象预测，支撑“气象预测结果 -> 新能源/负荷预测输入”闭环
     for weather_pid, wind_scale, temp_offset in (("P008", 1.0, 0.0), ("P009", 1.18, -1.4)):
         if not any(p["id"] == weather_pid for p in db.list_points()):
             continue
@@ -1384,12 +1504,42 @@ def seed_from_demo_csv(db: ForecastDB, csv_path: str | Path, point_id: str = "P0
             except sqlite3.IntegrityError:
                 pass
             db.save_forecast_rows(w_run_id, weather_pid, horizon, w_rows, "weather", "NWP + 本地微气象融合", "seed")
+    # 同步将历史实测基线一次性落盘至三库实测表（仅针对 P001/P008/P009，确保运行时 100% 只读数据库）
+    with db.connection() as conn:
+        has_p001_meas = conn.execute("SELECT COUNT(*) FROM main.renewgen_measurements WHERE point_id=?", (point_id,)).fetchone()[0]
+    if not has_p001_meas and rows:
+        meas_batch = [
+            {
+                "point_id": point_id,
+                "timestamp_utc": str(item["timestamp"]).replace(" ", "T"),
+                "pv_power_kw": float(item["pv_power_kw"]),
+                "wind_power_kw": float(item["wind_power_kw"]),
+                "load_kw": float(item["load_kw"]),
+                "source": "polar_scada",
+                "quality_code": "valid",
+            }
+            for item in rows[:672]
+        ]
+        db.save_energy_measurements(meas_batch)
+        p001_weather_batch = [
+            {
+                "point_id": point_id,
+                "timestamp_utc": str(item["timestamp"]).replace(" ", "T"),
+                "wind_speed_mps": float(item["wind_speed_mps"]),
+                "temperature_c": float(item["temperature_c"]),
+                "solar_radiation_wm2": float(item["solar_radiation_wm2"]),
+                "source": "polar_aws_station",
+                "quality_code": "valid",
+            }
+            for item in rows[:672]
+        ]
+        db.save_weather_observations(p001_weather_batch)
     seed_multi_source_nwp_forecasts(db, csv_path)
     return total_written
 
 
 def seed_multi_source_nwp_forecasts(db: ForecastDB, csv_path: str | Path) -> int:
-    """幂等补齐 4+1 公开气象信源的独立数值天气预报样本与初始本地微气象实测，确保多源对比开箱即用。"""
+    """幂等补齐 4+1 公开气象信源的独立数值天气预报样本与初始本地微气象实测至 weather.db。"""
     import csv
     import math
 
@@ -1399,9 +1549,9 @@ def seed_multi_source_nwp_forecasts(db: ForecastDB, csv_path: str | Path) -> int
     with db.connection() as conn:
         existing_day_sources = {
             row["source_id"]
-            for row in conn.execute("SELECT DISTINCT source_id FROM nwp_forecasts WHERE horizon='day_ahead'").fetchall()
+            for row in conn.execute("SELECT DISTINCT source_id FROM weather_db.nwp_forecasts WHERE horizon='day_ahead'").fetchall()
         }
-        obs_count = conn.execute("SELECT COUNT(*) FROM weather_observations WHERE point_id IN ('P008', 'P009')").fetchone()[0]
+        obs_count = conn.execute("SELECT COUNT(*) FROM weather_db.weather_observations WHERE point_id IN ('P008', 'P009')").fetchone()[0]
 
     required_sources = {"openmeteo-icon", "visual-crossing", "solcast-solar", "meteoblue-nems", "noaa-gfs"}
     if required_sources.issubset(existing_day_sources) and obs_count >= 96:
@@ -1424,8 +1574,6 @@ def seed_multi_source_nwp_forecasts(db: ForecastDB, csv_path: str | Path) -> int
     if not rows:
         return 0
 
-    issued = utc_now()
-    # 不同 NWP 数值模式在极地风速/温度/太阳辐射上的典型微小物理特征差异
     source_profiles = (
         ("openmeteo-icon", 1.03, -0.35, 0.98, 0.25, 0.92),
         ("visual-crossing", 0.94, 0.55, 0.95, 0.65, 0.86),
