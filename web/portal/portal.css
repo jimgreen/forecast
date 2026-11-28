@@ -2408,6 +2408,45 @@ html[data-color-scheme="light"] .dom-tab.active .dom-dot { background: #ffffff; 
   padding: 0 6px;
 }
 
+/* ==================== 预测点页面：上台账表 + 下极地地理坐标交互地图 ==================== */
+.points-layout {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  flex: 1 1 0;
+  min-height: 0;
+}
+.points-table-panel {
+  flex: 0 0 auto;
+  max-height: 36%;
+  min-height: 132px;
+}
+.points-map-panel {
+  flex: 1 1 0;
+  min-height: 260px;
+}
+.polar-map-wrap {
+  position: relative;
+  flex: 1 1 0;
+  min-height: 0;
+  display: flex;
+}
+.polar-map-svg {
+  width: 100%;
+  height: 100%;
+  display: block;
+  cursor: crosshair;
+}
+.polar-pin-pulse {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: polar-pin-ring 2.2s ease-out infinite;
+}
+@keyframes polar-pin-ring {
+  0% { opacity: 0.55; transform: scale(0.72); }
+  100% { opacity: 0; transform: scale(1.45); }
+}
+
 /* 1280px 宽段三语零碰撞响应式收紧 */
 @media (max-width: 1460px) {
   .brand-titles, .crest-wing, .breadcrumb { display: none; }

@@ -159,18 +159,20 @@
    * - 新能源预测域：仅出现光伏/风电装机 + 气象输入条件
    * - 负荷预测域：仅出现额定负荷 + 气象输入条件
    */
-  function openPointModal(existing, domainHint, onSaved) {
+  function openPointModal(existing, domainHint, onSaved, coordOverride = null) {
     const dom = domainHint || state.activeDomain || "renewable";
     const meta = DOMAIN_META[dom] || DOMAIN_META.renewable;
     const isNew = !existing;
     const weatherPts = state.points.filter((p) => p.domain === "weather");
     const defaultId = existing?.id || `P${String(state.points.length + 1).padStart(3, "0")}`;
+    const initLat = coordOverride?.lat ?? existing?.lat ?? -74.9369;
+    const initLon = coordOverride?.lon ?? existing?.lon ?? 163.7145;
 
     let domainFieldsHtml = "";
     if (dom === "weather") {
       domainFieldsHtml = `
-        <label class="field"><span>纬度</span><input id="mPtLat" type="number" step="0.0001" class="ctrl" value="${existing?.lat ?? -74.9369}"></label>
-        <label class="field"><span>经度</span><input id="mPtLon" type="number" step="0.0001" class="ctrl" value="${existing?.lon ?? 163.7145}"></label>
+        <label class="field"><span>纬度</span><input id="mPtLat" type="number" step="0.0001" class="ctrl" value="${Number(initLat).toFixed(4)}"></label>
+        <label class="field"><span>经度</span><input id="mPtLon" type="number" step="0.0001" class="ctrl" value="${Number(initLon).toFixed(4)}"></label>
       `;
     } else if (dom === "renewable") {
       domainFieldsHtml = `
@@ -189,6 +191,8 @@
         </label>
         <label class="field"><span>光伏装机 (kW)</span><input id="mPtPv" type="number" min="0" class="ctrl" value="${existing?.pv ?? 120}"></label>
         <label class="field"><span>风电装机 (kW)</span><input id="mPtWind" type="number" min="0" class="ctrl" value="${existing?.wind ?? 140}"></label>
+        <label class="field"><span>纬度</span><input id="mPtLat" type="number" step="0.0001" class="ctrl" value="${Number(initLat).toFixed(4)}"></label>
+        <label class="field"><span>经度</span><input id="mPtLon" type="number" step="0.0001" class="ctrl" value="${Number(initLon).toFixed(4)}"></label>
       `;
     } else {
       domainFieldsHtml = `
@@ -206,6 +210,8 @@
           </select>
         </label>
         <label class="field"><span>额定负荷 (kW)</span><input id="mPtLoad" type="number" min="0" class="ctrl" value="${existing?.load_capacity_kw ?? 150}"></label>
+        <label class="field"><span>纬度</span><input id="mPtLat" type="number" step="0.0001" class="ctrl" value="${Number(initLat).toFixed(4)}"></label>
+        <label class="field"><span>经度</span><input id="mPtLon" type="number" step="0.0001" class="ctrl" value="${Number(initLon).toFixed(4)}"></label>
       `;
     }
 
@@ -244,8 +250,8 @@
           scope_level,
           weather_point_id: weatherPt,
           parent_point_id: existing?.parent_point_id || null,
-          lat: dom === "weather" ? Number(document.getElementById("mPtLat").value) : (existing?.lat ?? -74.9369),
-          lon: dom === "weather" ? Number(document.getElementById("mPtLon").value) : (existing?.lon ?? 163.7145),
+          lat: Number(document.getElementById("mPtLat")?.value ?? initLat),
+          lon: Number(document.getElementById("mPtLon")?.value ?? initLon),
           pv: dom === "renewable" ? Number(document.getElementById("mPtPv").value || 0) : (existing?.pv ?? 0),
           wind: dom === "renewable" ? Number(document.getElementById("mPtWind").value || 0) : (existing?.wind ?? 0),
           load_capacity_kw: dom === "load" ? Number(document.getElementById("mPtLoad").value || 0) : (existing?.load_capacity_kw ?? 0),

@@ -21,18 +21,356 @@
     { id: "nonlinear_boost", name: "分段非线性增强" },
   ];
 
-  const TARGETS_BY_DOMAIN = {
-    weather: ["wind_speed_mps", "temperature_c", "solar_radiation_wm2"],
-    renewable: ["pv_power_kw", "wind_power_kw"],
-    load: ["load_kw"],
+  const TARGETS_LABEL_BY_DOMAIN = {
+    weather: "风速 / 气温 / 辐射",
+    renewable: "光伏 / 风电",
+    load: "系统负荷",
   };
+
+  /* 计算两点间球面距离（米） */
+  function geoDistanceMeters(lat1, lon1, lat2, lon2) {
+    const R = 6371000;
+    const rad = Math.PI / 180;
+    const dLat = (lat2 - lat1) * rad;
+    const dLon = (lon2 - lon1) * rad;
+    const a = Math.sin(dLat / 2) ** 2 + Math.cos(lat1 * rad) * Math.cos(lat2 * rad) * Math.sin(dLon / 2) ** 2;
+    return 2 * R * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+  }
+
+  /**
+   * 渲染「南极秦岭站 · 恩克斯堡岛」高精度交互坐标地图（离线自绘 SVG，与上方点位表双向联动）
+   */
+  function renderPolarPointsMap(svg, points, options = {}) {
+    if (!svg) return;
+    const { domain, selectedId, onSelectPoint, onPickCoord, coordReadoutEl } = options;
+    const BASE_LAT = -74.9369;
+    const BASE_LON = 163.7145;
+    const COS_LAT = Math.cos((BASE_LAT * Math.PI) / 180); // ~0.260
+
+    // 计算覆盖当前点位与恩克斯堡岛站区的自适应经纬边界
+    const validPts = (points || []).filter((pt) => Number.isFinite(Number(pt.lat)) && Number.isFinite(Number(pt.lon)));
+    const allLats = [BASE_LAT, -74.9302, -74.9396, ...validPts.map((pt) => Number(pt.lat))];
+    const allLons = [BASE_LON, 163.7082, 163.7262, ...validPts.map((pt) => Number(pt.lon))];
+    const minLatRaw = Math.min(...allLats);
+    const maxLatRaw = Math.max(...allLats);
+    const minLonRaw = Math.min(...allLons);
+    const maxLonRaw = Math.max(...allLons);
+    const latPad = Math.max(0.0018, (maxLatRaw - minLatRaw) * 0.24);
+    const lonPad = Math.max(0.0042, (maxLonRaw - minLonRaw) * 0.24);
+    const minLat = minLatRaw - latPad;
+    const maxLat = maxLatRaw + latPad;
+    const minLon = minLonRaw - lonPad;
+    const maxLon = maxLonRaw + lonPad;
+
+    const domainColor = domain === "weather" ? "var(--chart-c1)" : domain === "load" ? "var(--warn)" : "var(--ok)";
+
+    const draw = (forcedW, forcedH) => {
+      const box = forcedW && forcedH ? { width: forcedW, height: forcedH } : C().measureBox(svg, 980, 420);
+      const W = Math.max(320, box.width);
+      const H = Math.max(220, box.height);
+      const pad = { l: 58, r: 22, t: 20, b: 28 };
+      const plotW = W - pad.l - pad.r;
+      const plotH = H - pad.t - pad.b;
+
+      // 保持真实东西/南北米制等比投影
+      const metersW = (maxLon - minLon) * 111320 * COS_LAT;
+      const metersH = (maxLat - minLat) * 111320;
+      const scale = Math.min(plotW / Math.max(1, metersW), plotH / Math.max(1, metersH));
+      const midLat = (minLat + maxLat) / 2;
+      const midLon = (minLon + maxLon) / 2;
+      const cx0 = pad.l + plotW / 2;
+      const cy0 = pad.t + plotH / 2;
+
+      const proj = (lat, lon) => [
+        cx0 + (lon - midLon) * 111320 * COS_LAT * scale,
+        cy0 - (lat - midLat) * 111320 * scale,
+      ];
+      const unproj = (x, y) => ({
+        lat: midLat - (y - cy0) / (111320 * scale),
+        lon: midLon + (x - cx0) / (111320 * COS_LAT * scale),
+      });
+
+      const NS = "http://www.w3.org/2000/svg";
+      const add = (parent, tag, attrs = {}, text) => {
+        const node = document.createElementNS(NS, tag);
+        for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, String(v));
+        if (text !== undefined) node.textContent = String(text);
+        parent.append(node);
+        return node;
+      };
+
+      svg.replaceChildren();
+      svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
+
+      const defs = add(svg, "defs");
+      // 罗斯海极地海冰渐变底色
+      const seaGrad = add(defs, "linearGradient", { id: "polarSeaGrad", x1: "0", y1: "0", x2: "1", y2: "1" });
+      add(seaGrad, "stop", { offset: "0%", "stop-color": "var(--bg-subtle)", "stop-opacity": "0.95" });
+      add(seaGrad, "stop", { offset: "100%", "stop-color": "var(--bg-canvas)", "stop-opacity": "0.98" });
+
+      const landGrad = add(defs, "linearGradient", { id: "inexpressibleLand", x1: "0", y1: "0", x2: "0.9", y2: "1" });
+      add(landGrad, "stop", { offset: "0%", "stop-color": "var(--chart-c1)", "stop-opacity": "0.14" });
+      add(landGrad, "stop", { offset: "100%", "stop-color": "var(--accent)", "stop-opacity": "0.05" });
+
+      const clipId = "polarMapClip";
+      const cp = add(defs, "clipPath", { id: clipId });
+      add(cp, "rect", { x: pad.l, y: pad.t, width: plotW, height: plotH, rx: 6 });
+
+      // 1. 地图底框
+      add(svg, "rect", { x: pad.l, y: pad.t, width: plotW, height: plotH, rx: 6, fill: "url(#polarSeaGrad)", stroke: "var(--border-strong)", "stroke-width": 1 });
+
+      const mapLayer = add(svg, "g", { "clip-path": `url(#${clipId})` });
+
+      // 2. 恩克斯堡岛地形岸线轮廓与基岩等高线（以真实地理经纬度绘制）
+      const islandGeo = [
+        [-74.9278, 163.7025], [-74.9282, 163.7195], [-74.9296, 163.7268],
+        [-74.9318, 163.7282], [-74.9344, 163.7250], [-74.9364, 163.7204],
+        [-74.9384, 163.7186], [-74.9408, 163.7142], [-74.9416, 163.7040],
+        [-74.9352, 163.7010],
+      ];
+      const ridgeGeo = [
+        [-74.9295, 163.7080], [-74.9304, 163.7218], [-74.9324, 163.7242],
+        [-74.9355, 163.7185], [-74.9388, 163.7145], [-74.9385, 163.7072],
+      ];
+      const highRidgeGeo = [
+        [-74.9302, 163.7152], [-74.9312, 163.7232], [-74.9332, 163.7212], [-74.9325, 163.7148],
+      ];
+      const polyStr = (arr) => arr.map(([la, lo]) => proj(la, lo).map((v) => v.toFixed(1)).join(",")).join(" ");
+      add(mapLayer, "polygon", { points: polyStr(islandGeo), fill: "url(#inexpressibleLand)", stroke: "var(--chart-c1)", "stroke-opacity": 0.42, "stroke-width": 1.3 });
+      add(mapLayer, "polygon", { points: polyStr(ridgeGeo), fill: "var(--accent)", "fill-opacity": 0.05, stroke: "var(--chart-c1)", "stroke-opacity": 0.24, "stroke-dasharray": "4 4", "stroke-width": 1 });
+      add(mapLayer, "polygon", { points: polyStr(highRidgeGeo), fill: "var(--chart-c1)", "fill-opacity": 0.07, stroke: "var(--chart-c1)", "stroke-opacity": 0.3, "stroke-width": 0.9 });
+
+      // 地理标注（恩克斯堡岛北坡 / 秦岭站区 / 罗斯海·特拉诺瓦湾）
+      const [lx1, ly1] = proj(-74.9315, 163.7175);
+      add(mapLayer, "text", { x: lx1, y: ly1, fill: "var(--text-tertiary)", "font-size": 10.5, "letter-spacing": "0.14em", opacity: 0.72 }, "恩克斯堡岛北坡脊");
+      const [lx2, ly2] = proj(-74.9362, 163.7248);
+      add(mapLayer, "text", { x: lx2, y: ly2, fill: "var(--chart-c1)", "font-size": 10.5, "letter-spacing": "0.14em", opacity: 0.55 }, "罗斯海 · 特拉诺瓦湾");
+
+      // 3. 经纬度刻度网格
+      const latSteps = 4;
+      for (let i = 0; i <= latSteps; i++) {
+        const la = minLat + ((maxLat - minLat) * i) / latSteps;
+        const [, y] = proj(la, midLon);
+        if (y >= pad.t + 6 && y <= H - pad.b - 6) {
+          add(mapLayer, "line", { x1: pad.l, x2: W - pad.r, y1: y, y2: y, stroke: "var(--chart-grid)", "stroke-dasharray": "3 5", opacity: 0.7 });
+          add(svg, "text", { x: pad.l - 6, y: y + 3.5, fill: "var(--chart-axis)", "font-size": 10, "text-anchor": "end", "font-family": "var(--font-mono)" }, `${Math.abs(la).toFixed(3)}°S`);
+        }
+      }
+      const lonSteps = Math.max(3, Math.min(4, Math.floor(plotW / 210)));
+      for (let i = 0; i <= lonSteps; i++) {
+        const lo = minLon + ((maxLon - minLon) * i) / lonSteps;
+        const [x] = proj(midLat, lo);
+        if (x >= pad.l + 28 && x <= W - pad.r - 28) {
+          add(mapLayer, "line", { x1: x, x2: x, y1: pad.t, y2: H - pad.b, stroke: "var(--chart-grid)", "stroke-dasharray": "3 5", opacity: 0.7 });
+          add(svg, "text", { x, y: H - 9, fill: "var(--chart-axis)", "font-size": 10, "text-anchor": "middle", "font-family": "var(--font-mono)" }, `${lo.toFixed(3)}°E`);
+        }
+      }
+
+      // 秦岭站主建筑群十字参考坐标
+      const [bx, by] = proj(BASE_LAT, BASE_LON);
+      add(mapLayer, "circle", { cx: bx, cy: by, r: 32, fill: "none", stroke: "var(--accent)", "stroke-opacity": 0.16, "stroke-dasharray": "3 4" });
+      add(mapLayer, "line", { x1: bx - 7, x2: bx + 7, y1: by, y2: by, stroke: "var(--text-tertiary)", "stroke-width": 1, opacity: 0.65 });
+      add(mapLayer, "line", { x1: bx, x2: bx, y1: by - 7, y2: by + 7, stroke: "var(--text-tertiary)", "stroke-width": 1, opacity: 0.65 });
+
+      // 若当前域有多个点位，用极细连线示意站区联络拓扑
+      if (validPts.length >= 2) {
+        const anchorPt = validPts.find((p) => p.scope_level === "grid") || validPts[0];
+        const [ax, ay] = proj(Number(anchorPt.lat), Number(anchorPt.lon));
+        validPts.forEach((pt) => {
+          if (pt.id === anchorPt.id) return;
+          const [px, py] = proj(Number(pt.lat), Number(pt.lon));
+          add(mapLayer, "line", { x1: ax, y1: ay, x2: px, y2: py, stroke: domainColor, "stroke-opacity": 0.25, "stroke-width": 1.2, "stroke-dasharray": "4 4" });
+        });
+      }
+
+      // 4. 标绘当前域全部点位（带 16 槽矩形碰撞求解器 + 雷达引导线，保证零重叠、零截断）
+      const estWidth = (txt, fs) => {
+        let u = 0;
+        for (const ch of String(txt || "")) u += ch.charCodeAt(0) > 127 ? 1.05 : 0.62;
+        return u * fs;
+      };
+      const pinCoords = validPts.map((pt) => {
+        const [px, py] = proj(Number(pt.lat), Number(pt.lon));
+        return { pt, px, py };
+      });
+      const placedRects = [];
+      const rectsOverlap = (a, b, gap = 8) =>
+        !(a.x + a.w + gap <= b.x || b.x + b.w + gap <= a.x || a.y + a.h + gap <= b.y || b.y + b.h + gap <= a.y);
+
+      // 先画底层所有点位标记，再画顶层标注与引导线（避免标记压住气泡）
+      const leaderLayer = add(mapLayer, "g");
+      const pinLayer = add(mapLayer, "g");
+      const labelLayer = add(mapLayer, "g");
+
+      const orderedPins = [...pinCoords].sort((a, b) => (a.pt.id === selectedId ? -1 : b.pt.id === selectedId ? 1 : a.py - b.py));
+      orderedPins.forEach(({ pt, px, py }) => {
+        const isSel = pt.id === selectedId;
+        const g = add(pinLayer, "g", { class: `polar-map-pin ${isSel ? "is-selected" : ""}`, "data-map-pt": pt.id, style: "cursor:pointer" });
+
+        if (isSel) {
+          add(g, "circle", { cx: px, cy: py, r: 19, fill: domainColor, "fill-opacity": 0.14, class: "polar-pin-pulse" });
+          add(g, "circle", { cx: px, cy: py, r: 12, fill: "none", stroke: domainColor, "stroke-width": 1.5, "stroke-dasharray": "4 3" });
+        } else {
+          add(g, "circle", { cx: px, cy: py, r: 11, fill: domainColor, "fill-opacity": 0.10 });
+        }
+
+        if (domain === "weather") {
+          const d = `M ${px} ${py - 7} L ${px + 6.5} ${py} L ${px} ${py + 7} L ${px - 6.5} ${py} Z`;
+          add(g, "path", { d, fill: domainColor, stroke: "var(--bg-canvas)", "stroke-width": 1.6 });
+        } else {
+          add(g, "circle", { cx: px, cy: py, r: isSel ? 6.5 : 5.5, fill: domainColor, stroke: "var(--bg-canvas)", "stroke-width": 1.8 });
+        }
+        if (!pt.enabled) {
+          add(g, "circle", { cx: px, cy: py, r: 8.5, fill: "none", stroke: "var(--danger)", "stroke-width": 1.4 });
+        }
+
+        const titleTxt = `${pt.id} · ${pt.name}`;
+        const subTag =
+          domain === "weather"
+            ? `${Math.abs(Number(pt.lat)).toFixed(4)}°S · ${Number(pt.lon).toFixed(4)}°E`
+            : domain === "renewable"
+            ? `风 ${num(pt.wind, 0)} / 光 ${num(pt.pv, 0)} kW`
+            : `额定 ${num(pt.load_capacity_kw, 0)} kW`;
+
+        const lblW = Math.ceil(Math.max(132, estWidth(titleTxt, 11), estWidth(subTag, 9.8)) + 18);
+        const lblH = 34;
+
+        // 16 方位候选偏移（近距 8 方位 + 远距 8 方位）
+        const candidates = [
+          [18, -lblH - 8],
+          [18, 10],
+          [-lblW - 18, -lblH - 8],
+          [-lblW - 18, 10],
+          [22, -lblH / 2],
+          [-lblW - 22, -lblH / 2],
+          [-lblW / 2, -lblH - 18],
+          [-lblW / 2, 18],
+          [44, -lblH - 28],
+          [44, 30],
+          [-lblW - 44, -lblH - 28],
+          [-lblW - 44, 30],
+          [72, -lblH / 2 - 42],
+          [72, 46],
+          [-lblW - 72, -lblH / 2 - 42],
+          [-lblW - 72, 46],
+        ];
+
+        const minBoxX = pad.l + 8;
+        const maxBoxX = W - pad.r - lblW - 8;
+        const minBoxY = pad.t + 8;
+        const maxBoxY = H - pad.b - lblH - 8;
+        let bestRect = null;
+        let bestScore = Infinity;
+
+        for (const [dx, dy] of candidates) {
+          const rx = Math.max(minBoxX, Math.min(maxBoxX, px + dx));
+          const ry = Math.max(minBoxY, Math.min(maxBoxY, py + dy));
+          const rect = { x: rx, y: ry, w: lblW, h: lblH };
+          let score = Math.hypot(rx + lblW / 2 - px, ry + lblH / 2 - py) * 0.01;
+          for (const prev of placedRects) {
+            if (rectsOverlap(rect, prev, 8)) score += 10000;
+          }
+          for (const other of pinCoords) {
+            const pBox = { x: other.px - 10, y: other.py - 10, w: 20, h: 20 };
+            if (rectsOverlap(rect, pBox, 4)) score += 4000;
+          }
+          if (score < bestScore) {
+            bestScore = score;
+            bestRect = rect;
+            if (score < 100) break;
+          }
+        }
+        placedRects.push(bestRect);
+
+        // 连接点位中心与标注框最近边的细引导线
+        const anchorX = bestRect.x + bestRect.w < px ? bestRect.x + bestRect.w : bestRect.x > px ? bestRect.x : Math.max(bestRect.x + 8, Math.min(bestRect.x + bestRect.w - 8, px));
+        const anchorY = bestRect.y + bestRect.h < py ? bestRect.y + bestRect.h : bestRect.y > py ? bestRect.y : bestRect.y + bestRect.h / 2;
+        add(leaderLayer, "line", {
+          x1: px.toFixed(1), y1: py.toFixed(1), x2: anchorX.toFixed(1), y2: anchorY.toFixed(1),
+          stroke: isSel ? domainColor : "var(--border-strong)", "stroke-width": isSel ? 1.3 : 1, "stroke-opacity": isSel ? 0.85 : 0.65,
+        });
+
+        const lg = add(labelLayer, "g", {
+          transform: `translate(${bestRect.x.toFixed(1)}, ${bestRect.y.toFixed(1)})`,
+          "data-map-pt": pt.id,
+          style: "cursor:pointer",
+        });
+        add(lg, "rect", {
+          x: 0, y: 0, width: lblW, height: lblH, rx: 6,
+          fill: "var(--chart-label-bg)", "fill-opacity": isSel ? 0.96 : 0.88,
+          stroke: isSel ? domainColor : "var(--border-strong)", "stroke-width": isSel ? 1.4 : 0.9,
+        });
+        add(lg, "text", { x: 9, y: 14, fill: isSel ? domainColor : "var(--text-primary)", "font-size": 11, "font-weight": 700 }, titleTxt);
+        add(lg, "text", { x: 9, y: 27, fill: "var(--text-secondary)", "font-size": 9.8, "font-family": "var(--font-mono)" }, subTag);
+
+        const handleClick = (ev) => {
+          ev.stopPropagation();
+          onSelectPoint?.(pt.id);
+        };
+        g.addEventListener("click", handleClick);
+        lg.addEventListener("click", handleClick);
+      });
+
+      // 5. 指北针与动态比例尺
+      const compX = W - pad.r - 26;
+      const compY = pad.t + 26;
+      add(svg, "circle", { cx: compX, cy: compY, r: 16, fill: "var(--chart-label-bg)", "fill-opacity": 0.78, stroke: "var(--border-strong)", "stroke-width": 0.9 });
+      add(svg, "path", { d: `M ${compX} ${compY - 10} L ${compX + 3.5} ${compY + 2} L ${compX} ${compY - 1} L ${compX - 3.5} ${compY + 2} Z`, fill: "var(--accent)" });
+      add(svg, "text", { x: compX, y: compY + 12, fill: "var(--text-secondary)", "font-size": 9, "font-weight": 700, "text-anchor": "middle", "font-family": "var(--font-mono)" }, "N");
+
+      // 比例尺（自适应 100m / 200m / 500m）
+      const targetPx = 92;
+      const rawMeters = targetPx / Math.max(scale, 1e-6);
+      const niceMeters = rawMeters >= 400 ? 500 : rawMeters >= 180 ? 200 : 100;
+      const barPx = niceMeters * scale;
+      const sbX = pad.l + 14;
+      const sbY = H - pad.b - 14;
+      add(svg, "rect", { x: sbX - 6, y: sbY - 16, width: barPx + 14, height: 22, rx: 4, fill: "var(--chart-label-bg)", "fill-opacity": 0.76, stroke: "var(--border-color)", "stroke-width": 0.8 });
+      add(svg, "path", { d: `M ${sbX} ${sbY - 4} L ${sbX} ${sbY} L ${(sbX + barPx).toFixed(1)} ${sbY} L ${(sbX + barPx).toFixed(1)} ${sbY - 4}`, fill: "none", stroke: "var(--text-primary)", "stroke-width": 1.4 });
+      add(svg, "text", { x: sbX + barPx / 2, y: sbY - 5, fill: "var(--text-secondary)", "font-size": 9.5, "text-anchor": "middle", "font-family": "var(--font-mono)" }, `${niceMeters} m`);
+
+      // 6. 鼠标悬停坐标实时读数 & 点击空白取点新增
+      svg.onpointermove = (e) => {
+        const ptSvg = svg.createSVGPoint();
+        ptSvg.x = e.clientX;
+        ptSvg.y = e.clientY;
+        const ctm = svg.getScreenCTM();
+        if (!ctm || !coordReadoutEl) return;
+        const pLocal = ptSvg.matrixTransform(ctm.inverse());
+        if (pLocal.x < pad.l || pLocal.x > W - pad.r || pLocal.y < pad.t || pLocal.y > H - pad.b) return;
+        const geo = unproj(pLocal.x, pLocal.y);
+        coordReadoutEl.textContent = `${Math.abs(geo.lat).toFixed(4)}°S, ${geo.lon.toFixed(4)}°E`;
+      };
+      svg.onclick = (e) => {
+        if (e.target.closest?.("[data-map-pt]")) return;
+        const ptSvg = svg.createSVGPoint();
+        ptSvg.x = e.clientX;
+        ptSvg.y = e.clientY;
+        const ctm = svg.getScreenCTM();
+        if (!ctm || !onPickCoord) return;
+        const pLocal = ptSvg.matrixTransform(ctm.inverse());
+        if (pLocal.x < pad.l || pLocal.x > W - pad.r || pLocal.y < pad.t || pLocal.y > H - pad.b) return;
+        const geo = unproj(pLocal.x, pLocal.y);
+        onPickCoord({ lat: Number(geo.lat.toFixed(4)), lon: Number(geo.lon.toFixed(4)) });
+      };
+    };
+
+    const init = C().measureBox(svg, 980, 420);
+    draw(init.width, init.height);
+    C().bindAutoRedraw(svg, draw, init.width, init.height);
+  }
 
   /* ==================== 1. 预测点定义 (/points) ==================== */
   async function renderDomainPoints(ctx) {
-    const { state, api, domain, domainMeta } = ctx;
+    const { state, domain, domainMeta } = ctx;
     const domainPoints = state.pointsForDomain(domain);
     const scopeFilter = domain === "weather" ? "all" : (state.pointScopeFilter || "all");
     const visiblePoints = scopeFilter === "all" ? domainPoints : domainPoints.filter((p) => (p.scope_level || "grid") === scopeFilter);
+    const activePt = visiblePoints.find((p) => p.id === state.selectedPoint) || visiblePoints[0] || null;
+    if (activePt) {
+      state.selectedPoint = activePt.id;
+      state.selectedPointByDomain[domain] = activePt.id;
+    }
 
     const kpis = [
       { label: "库", value: domainMeta.dbName, tone: "accent" },
@@ -58,13 +396,14 @@
 
     const bodyRows = visiblePoints
       .map((pt) => {
+        const isSel = pt.id === activePt?.id;
         const actions = `
           <button type="button" class="btn-link" data-edit-pt="${esc(pt.id)}">编辑</button>
           <button type="button" class="btn-link danger" data-del-pt="${esc(pt.id)}">删除</button>
         `;
         const statusCell = `<span class="pill ${pt.enabled ? "ok" : "danger"}">${pt.enabled ? "启用" : "停用"}</span>`;
         if (domain === "weather") {
-          return `<tr>
+          return `<tr class="${isSel ? "selected" : ""}" data-select-pt="${esc(pt.id)}" style="cursor:pointer">
             <td><b>${esc(pt.id)}</b></td>
             <td>${esc(pt.name)}</td>
             <td class="num">${num(pt.lat, 4)}</td>
@@ -74,7 +413,7 @@
           </tr>`;
         }
         if (domain === "renewable") {
-          return `<tr>
+          return `<tr class="${isSel ? "selected" : ""}" data-select-pt="${esc(pt.id)}" style="cursor:pointer">
             <td><b>${esc(pt.id)}</b></td>
             <td>${esc(pt.name)}</td>
             <td><span class="pill accent">${esc(t(`scope.${pt.scope_level || "grid"}`))}</span></td>
@@ -84,7 +423,7 @@
             <td>${actions}</td>
           </tr>`;
         }
-        return `<tr>
+        return `<tr class="${isSel ? "selected" : ""}" data-select-pt="${esc(pt.id)}" style="cursor:pointer">
           <td><b>${esc(pt.id)}</b></td>
           <td>${esc(pt.name)}</td>
           <td><span class="pill accent">${esc(t(`scope.${pt.scope_level || "grid"}`))}</span></td>
@@ -96,28 +435,84 @@
       })
       .join("");
 
+    const distToBase = activePt ? Math.round(geoDistanceMeters(-74.9369, 163.7145, Number(activePt.lat || -74.9369), Number(activePt.lon || 163.7145))) : 0;
     const stage = document.getElementById("viewStage");
     stage.innerHTML = `
-      <section class="panel" style="flex:1 1 0;min-height:0">
-        <div class="panel-head">
-          <h2>${esc(domainMeta.label)}点位定义 (${visiblePoints.length})</h2>
-          <div class="panel-head-actions">
-            ${domain !== "weather" ? `
-              <div class="seg-group" id="ptScopeSeg">
-                ${["all", "grid", "group", "unit"].map((sc) => `<button type="button" class="seg-btn ${scopeFilter === sc ? "active" : ""}" data-scope="${sc}">${esc(t(`scope.${sc}`))}</button>`).join("")}
-              </div>
-            ` : ""}
-            <button type="button" class="btn btn-primary" id="addPointBtn">＋ 新增${esc(domainMeta.shortLabel)}点</button>
+      <div class="points-layout">
+        <section class="panel points-table-panel">
+          <div class="panel-head">
+            <h2>${esc(domainMeta.label)}点位定义 (${visiblePoints.length})</h2>
+            <div class="panel-head-actions">
+              ${domain !== "weather" ? `
+                <div class="seg-group" id="ptScopeSeg">
+                  ${["all", "grid", "group", "unit"].map((sc) => `<button type="button" class="seg-btn ${scopeFilter === sc ? "active" : ""}" data-scope="${sc}">${esc(t(`scope.${sc}`))}</button>`).join("")}
+                </div>
+              ` : ""}
+              <button type="button" class="btn btn-primary" id="addPointBtn">＋ 新增${esc(domainMeta.shortLabel)}点</button>
+            </div>
           </div>
-        </div>
-        <div class="table-wrap">
-          <table class="data-table">
-            <thead><tr>${headCols}</tr></thead>
-            <tbody>${bodyRows || `<tr><td colspan="7" class="empty-cell">暂无点位</td></tr>`}</tbody>
-          </table>
-        </div>
-      </section>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead><tr>${headCols}</tr></thead>
+              <tbody>${bodyRows || `<tr><td colspan="7" class="empty-cell">暂无点位</td></tr>`}</tbody>
+            </table>
+          </div>
+        </section>
+
+        <section class="panel points-map-panel">
+          <div class="panel-head">
+            <h2>南极秦岭站 · 恩克斯堡岛 ${esc(domainMeta.shortLabel)}点位分布图</h2>
+            <div class="panel-head-actions">
+              <span class="pill accent" id="ptMapActiveInfo">${activePt ? `${esc(activePt.id)} · ${esc(activePt.name)} (${Math.abs(Number(activePt.lat)).toFixed(4)}°S, ${Number(activePt.lon).toFixed(4)}°E · 距主站 ${distToBase}m)` : "点击地图空白处可取坐标新建"}</span>
+              <span class="chart-readout" id="ptMapCursorReadout">74.9369°S, 163.7145°E</span>
+            </div>
+          </div>
+          <div class="polar-map-wrap">
+            <svg class="chart-svg polar-map-svg" id="ptPolarMapSvg"></svg>
+          </div>
+        </section>
+      </div>
     `;
+
+    const renderMap = (selId) => {
+      const selPt = visiblePoints.find((p) => p.id === selId) || visiblePoints[0];
+      const infoEl = document.getElementById("ptMapActiveInfo");
+      if (infoEl && selPt) {
+        const dM = Math.round(geoDistanceMeters(-74.9369, 163.7145, Number(selPt.lat || -74.9369), Number(selPt.lon || 163.7145)));
+        infoEl.textContent = `${selPt.id} · ${selPt.name} (${Math.abs(Number(selPt.lat)).toFixed(4)}°S, ${Number(selPt.lon).toFixed(4)}°E · 距主站 ${dM}m)`;
+      }
+      stage.querySelectorAll("tr[data-select-pt]").forEach((tr) => {
+        tr.classList.toggle("selected", tr.dataset.selectPt === selId);
+      });
+      renderPolarPointsMap(document.getElementById("ptPolarMapSvg"), visiblePoints, {
+        domain,
+        selectedId: selId,
+        coordReadoutEl: document.getElementById("ptMapCursorReadout"),
+        onSelectPoint: (pid) => {
+          state.selectedPoint = pid;
+          state.selectedPointByDomain[domain] = pid;
+          renderMap(pid);
+        },
+        onPickCoord: (coord) => {
+          ctx.openPointModal(null, domain, async () => {
+            await ctx.reloadMeta();
+            renderDomainPoints(ctx);
+          }, coord);
+        },
+      });
+    };
+
+    renderMap(activePt?.id || null);
+
+    stage.querySelectorAll("tr[data-select-pt]").forEach((tr) => {
+      tr.addEventListener("click", (e) => {
+        if (e.target.closest("button")) return;
+        const pid = tr.dataset.selectPt;
+        state.selectedPoint = pid;
+        state.selectedPointByDomain[domain] = pid;
+        renderMap(pid);
+      });
+    });
 
     stage.querySelectorAll("#ptScopeSeg [data-scope]").forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -132,7 +527,8 @@
       });
     });
     stage.querySelectorAll("[data-edit-pt]").forEach((btn) => {
-      btn.addEventListener("click", () => {
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
         const pt = state.points.find((x) => x.id === btn.dataset.editPt);
         if (!pt) return;
         ctx.openPointModal(pt, domain, async () => {
@@ -142,7 +538,8 @@
       });
     });
     stage.querySelectorAll("[data-del-pt]").forEach((btn) => {
-      btn.addEventListener("click", () => {
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
         const id = btn.dataset.delPt;
         ctx.confirmDanger("确认删除预测点", `将永久删除预测点 ${id} 及其历史关联记录，是否继续？`, async () => {
           await fetch(`/api/points/${encodeURIComponent(id)}`, { method: "DELETE" });
@@ -169,8 +566,8 @@
 
     U().renderKpiStrip([
       { label: "库", value: domainMeta.dbName, tone: "accent" },
-      { label: "训练目标", value: TARGETS_BY_DOMAIN[domain].join(" / ") },
-      { label: "已注册模型", value: String(models.length), tone: "ok" },
+      { label: "目标", value: TARGETS_LABEL_BY_DOMAIN[domain] || domainMeta.shortLabel },
+      { label: "模型", value: String(models.length), tone: "ok" },
     ]);
 
     const stage = document.getElementById("viewStage");
