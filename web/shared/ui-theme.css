@@ -934,22 +934,129 @@ input[type="radio"] {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 6px;
-  flex-wrap: wrap;
+  gap: 8px;
+  flex-wrap: nowrap;
   flex-shrink: 0;
+  min-height: 28px;
+  overflow-x: auto;
+  scrollbar-width: none;
 }
+.curve-editor-bar::-webkit-scrollbar { display: none; }
 .curve-editor-bar-group {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
+  flex-shrink: 0;
+}
+.curve-editor-title {
+  margin: 0;
+  font-family: var(--font-heading);
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+}
+.curve-editor-title::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 2px;
+  transform: rotate(45deg);
+  background: linear-gradient(135deg, var(--accent), var(--ok));
+  box-shadow: 0 0 8px color-mix(in srgb, var(--accent) 65%, transparent);
+  flex-shrink: 0;
+}
+html[data-color-scheme="light"] .curve-editor-title::before { box-shadow: none; }
+.curve-bar-sep {
+  width: 1px;
+  height: 16px;
+  background: var(--border-strong);
+  margin: 0 2px;
+  flex-shrink: 0;
+}
+@media (max-width: 1320px) {
+  .curve-bar-badge { display: none; }
 }
 .curve-editor-body {
   display: grid;
-  grid-template-columns: minmax(0, 1.55fr) minmax(240px, 1fr);
-  gap: 8px;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: minmax(0, var(--ce-top-size, 55%)) 10px minmax(0, 1fr);
+  gap: 0;
   flex: 1 1 0;
   min-height: 0;
+}
+.curve-editor-body.ce-top-hidden {
+  grid-template-rows: 0px 10px minmax(0, 1fr);
+}
+.curve-editor-body.ce-top-hidden > .curve-editor-canvas {
+  opacity: 0;
+  pointer-events: none;
+  border-width: 0;
+  padding: 0;
+  overflow: hidden;
+}
+.curve-editor-body.ce-bottom-hidden {
+  grid-template-rows: minmax(0, 1fr) 10px 0px;
+}
+.curve-editor-body.ce-bottom-hidden > .curve-editor-table {
+  opacity: 0;
+  pointer-events: none;
+  border-width: 0;
+  overflow: hidden;
+}
+.curve-split-resizer {
+  appearance: none;
+  border: 0;
+  padding: 0;
+  margin: 0;
+  height: 10px;
+  width: 100%;
+  background: transparent;
+  cursor: row-resize;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  position: relative;
+  user-select: none;
+  z-index: 4;
+}
+.curve-split-resizer::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 4px;
+  height: 2px;
+  border-radius: 2px;
+  background: color-mix(in srgb, var(--border-strong) 72%, transparent);
+  transition: background 140ms ease;
+}
+.curve-split-grip {
+  position: relative;
+  z-index: 1;
+  width: 44px;
+  height: 4px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--accent) 52%, var(--border-strong));
+  transition: width 140ms ease, background 140ms ease, box-shadow 140ms ease;
+}
+.curve-split-resizer:hover::before,
+.curve-split-resizer.is-dragging::before {
+  background: color-mix(in srgb, var(--accent) 75%, transparent);
+}
+.curve-split-resizer:hover .curve-split-grip,
+.curve-split-resizer.is-dragging .curve-split-grip {
+  width: 72px;
+  background: var(--accent);
+  box-shadow: 0 0 10px color-mix(in srgb, var(--accent) 65%, transparent);
+}
+body.layout-resizing-row {
+  cursor: row-resize !important;
+  user-select: none;
 }
 .curve-editor-canvas {
   display: flex;
@@ -959,6 +1066,7 @@ input[type="radio"] {
   border: var(--border);
   border-radius: calc(var(--radius-card) * 0.7);
   padding: 4px 6px;
+  overflow: hidden;
 }
 .curve-editor-table {
   min-height: 0;
@@ -967,6 +1075,38 @@ input[type="radio"] {
   border: var(--border);
   border-radius: calc(var(--radius-card) * 0.7);
   overflow: hidden;
+}
+.curve-matrix-table th.matrix-hour-col,
+.curve-matrix-table td.matrix-hour-cell {
+  width: 148px;
+  text-align: left !important;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+  color: var(--text-secondary);
+  background: color-mix(in srgb, var(--bg-subtle) 58%, var(--bg-surface));
+  border-right: var(--border);
+}
+.curve-matrix-table th.matrix-avg-col,
+.curve-matrix-table td.matrix-avg-cell {
+  width: 96px;
+  color: var(--accent);
+  font-weight: 600;
+  border-left: var(--border);
+  background: color-mix(in srgb, var(--bg-subtle) 42%, var(--bg-surface));
+}
+.curve-matrix-table td.cell-inline-host {
+  border-right: 1px solid color-mix(in srgb, var(--border-color) 55%, transparent);
+}
+.curve-matrix-table td.is-dirty-cell {
+  background: color-mix(in srgb, var(--warn) 16%, transparent) !important;
+}
+.curve-matrix-table td.is-dirty-cell .cell-inline-control {
+  color: var(--warn);
+  font-weight: 700;
+}
+.curve-matrix-table td.empty-slot {
+  color: var(--text-tertiary);
 }
 .curve-delta-pos { color: var(--warn); font-weight: 600; }
 .curve-delta-neg { color: var(--accent); font-weight: 600; }

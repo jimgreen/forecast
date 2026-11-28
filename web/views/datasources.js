@@ -32,7 +32,7 @@
   /**
    * 公共输入曲线连续拖拽编辑器 + 双向联动无框数据表（供 NWP / 微气象 / 历史实测复用）
    */
-  function mountCurveEditor({ container, rows, valueKey, color, onSave, toast, height = 220 }) {
+  function mountCurveEditor({ container, rows, valueKey, color, onSave, toast, height = 220, title = "", badge = "" }) {
     if (!container) return;
     const meta = METRIC_BOUNDS[valueKey] || { label: valueKey, unit: "", digits: 2, min: 0, max: 1000, step: 0.5 };
     const draft = (rows || []).map((r) => ({ ...r }));
@@ -41,18 +41,63 @@
     let brushMode = "precise";
 
     if (!draft.length) {
-      container.innerHTML = `<div style="display:grid;place-items:center;flex:1;color:var(--text-secondary)">—</div>`;
+      container.innerHTML = `<div class="curve-editor-shell">
+        ${title ? `<div class="curve-editor-bar"><h2 class="curve-editor-title">${esc(title)}</h2>${badge ? `<span class="pill accent">${esc(badge)}</span>` : ""}</div>` : ""}
+        <div style="display:grid;place-items:center;flex:1;color:var(--text-secondary)">—</div>
+      </div>`;
       return;
     }
 
-    const fmtT = (r) => esc(String(r.timestamp || r.timestamp_utc || "").slice(5, 16).replace("T", " "));
     const factor = Math.pow(10, meta.digits);
     const clampVal = (v) => Math.round(Math.max(meta.min, Math.min(meta.max, Number(v) || 0)) * factor) / factor;
+
+    // 将一维时间序列按「行 = 小时 (MM-DD HH:00)、列 = 分钟 (:00/:15/:30/:45)」组织为二维编辑矩阵（与曲线 X 轴保持本地时区完全一致）
+    const parseHM = (r, fallbackIdx) => {
+      const raw = String(r.timestamp || r.timestamp_utc || "");
+      const dt = new Date(raw);
+      if (!Number.isNaN(dt.getTime())) {
+        const mo = String(dt.getMonth() + 1).padStart(2, "0");
+        const da = String(dt.getDate()).padStart(2, "0");
+        const hh = String(dt.getHours()).padStart(2, "0");
+        const mm = String(dt.getMinutes()).padStart(2, "0");
+        return { hourKey: `${mo}-${da} ${hh}:00`, minute: mm };
+      }
+      const m = raw.match(/(\d{2}-\d{2})[T\s](\d{2}):(\d{2})/);
+      if (m) return { hourKey: `${m[1]} ${m[2]}:00`, minute: m[3] };
+      const hh = String(Math.floor(fallbackIdx / 4) % 24).padStart(2, "0");
+      const mm = String((fallbackIdx % 4) * 15).padStart(2, "0");
+      return { hourKey: `${hh}:00`, minute: mm };
+    };
+    const minuteSet = new Set();
+    const hourOrder = [];
+    const hourMap = new Map();
+    const idxToRowIndex = new Array(draft.length);
+    draft.forEach((r, i) => {
+      const { hourKey, minute } = parseHM(r, i);
+      minuteSet.add(minute);
+      if (!hourMap.has(hourKey)) {
+        hourMap.set(hourKey, { hourKey, cells: new Map(), indices: [] });
+        hourOrder.push(hourKey);
+      }
+      const bucket = hourMap.get(hourKey);
+      bucket.cells.set(minute, i);
+      bucket.indices.push(i);
+      idxToRowIndex[i] = hourOrder.length - 1;
+    });
+    const minuteCols = [...minuteSet].sort((a, b) => Number(a) - Number(b));
+    const hourRows = hourOrder.map((k) => hourMap.get(k));
+
+    const calcRowAvg = (indices) => {
+      if (!indices.length) return "—";
+      const sum = indices.reduce((s, idx) => s + Number(draft[idx][valueKey] ?? 0), 0);
+      return (sum / indices.length).toFixed(meta.digits);
+    };
 
     container.innerHTML = `
       <div class="curve-editor-shell">
         <div class="curve-editor-bar">
-          <div class="curve-editor-bar-group">
+          <div class="curve-editor-bar-group curve-editor-bar-left">
+            ${title ? `<h2 class="curve-editor-title">${esc(title)}</h2><span class="curve-bar-sep" aria-hidden="true"></span>` : ""}
             <div class="seg-group" data-ce-brush>
               <button type="button" class="seg-btn active" data-bm="precise">精确连笔</button>
               <button type="button" class="seg-btn" data-bm="smooth">平滑笔刷</button>
@@ -62,13 +107,14 @@
             <button type="button" class="btn" data-ce-act="undo" disabled>撤销</button>
             <button type="button" class="btn" data-ce-act="reset">还原</button>
           </div>
-          <div class="curve-editor-bar-group">
+          <div class="curve-editor-bar-group curve-editor-bar-right">
+            ${badge ? `<span class="pill accent curve-bar-badge">${esc(badge)}</span>` : ""}
             <span class="pill" data-ce-dirty>未改动</span>
             <button type="button" class="btn btn-primary" data-ce-save>保存入库</button>
           </div>
         </div>
-        <div class="curve-editor-body">
-          <div class="curve-editor-canvas">
+        <div class="curve-editor-body" data-ce-split>
+          <div class="curve-editor-canvas" data-ce-top>
             <div class="chart-legend" style="margin-bottom:2px">
               <div class="chart-legend-items">
                 <span class="chart-legend-item"><i class="legend-swatch" style="background:${color}"></i>${esc(meta.label)} (${esc(meta.unit)})</span>
@@ -78,24 +124,34 @@
             </div>
             <svg class="chart-svg" data-ce-svg></svg>
           </div>
-          <div class="curve-editor-table">
+          <button type="button" class="curve-split-resizer" data-ce-resizer role="separator" aria-orientation="horizontal" title="上下拖动调节高度（拖至顶/底可隐藏）· 双击复位">
+            <span class="curve-split-grip" aria-hidden="true"></span>
+          </button>
+          <div class="curve-editor-table" data-ce-bottom>
             <div class="table-wrap" style="border:0">
-              <table class="data-table">
+              <table class="data-table curve-matrix-table">
                 <thead>
                   <tr>
-                    <th>时刻</th>
-                    <th class="num" style="width:92px">${esc(meta.label)} (${esc(meta.unit)})</th>
-                    <th class="num" style="width:68px">Δ偏差</th>
+                    <th class="matrix-hour-col">小时 \\ 分钟 (${esc(meta.unit || meta.label)})</th>
+                    ${minuteCols.map((mm) => `<th class="num">:${esc(mm)}</th>`).join("")}
+                    <th class="num matrix-avg-col">小时均值</th>
                   </tr>
                 </thead>
                 <tbody data-ce-tbody>
-                  ${draft
-                    .map((r, i) => `<tr>
-                      <td class="num">${fmtT(r)}</td>
-                      <td class="cell-inline-host">
-                        <input type="number" class="cell-inline-control num" data-ce-idx="${i}" step="any" min="${meta.min}" max="${meta.max}" value="${Number(r[valueKey] ?? 0).toFixed(meta.digits)}">
-                      </td>
-                      <td class="num" data-ce-delta="${i}" style="color:var(--text-tertiary)">0</td>
+                  ${hourRows
+                    .map((row, rIdx) => `<tr>
+                      <td class="num matrix-hour-cell">${esc(row.hourKey)}</td>
+                      ${minuteCols
+                        .map((mm) => {
+                          const i = row.cells.get(mm);
+                          if (i === undefined) return `<td class="num empty-slot">—</td>`;
+                          const valStr = Number(draft[i][valueKey] ?? 0).toFixed(meta.digits);
+                          return `<td class="cell-inline-host" data-ce-cell="${i}">
+                            <input type="number" class="cell-inline-control num" data-ce-idx="${i}" step="any" min="${meta.min}" max="${meta.max}" value="${valStr}">
+                          </td>`;
+                        })
+                        .join("")}
+                      <td class="num matrix-avg-cell" data-ce-havg="${rIdx}">${calcRowAvg(row.indices)}</td>
                     </tr>`)
                     .join("")}
                 </tbody>
@@ -106,13 +162,20 @@
       </div>
     `;
 
+    const splitEl = container.querySelector("[data-ce-split]");
+    const topEl = container.querySelector("[data-ce-top]");
+    const resizerEl = container.querySelector("[data-ce-resizer]");
     const svgEl = container.querySelector("[data-ce-svg]");
     const readoutEl = container.querySelector("[data-ce-readout]");
     const dirtyEl = container.querySelector("[data-ce-dirty]");
     const undoBtn = container.querySelector('[data-ce-act="undo"]');
     const saveBtn = container.querySelector("[data-ce-save]");
-    const inputs = [...container.querySelectorAll("[data-ce-idx]")];
-    const deltas = [...container.querySelectorAll("[data-ce-delta]")];
+    const inputsByIdx = new Map();
+    const cellsByIdx = new Map();
+    container.querySelectorAll("[data-ce-idx]").forEach((el) => inputsByIdx.set(Number(el.dataset.ceIdx), el));
+    container.querySelectorAll("[data-ce-cell]").forEach((el) => cellsByIdx.set(Number(el.dataset.ceCell), el));
+    const havgByRow = new Map();
+    container.querySelectorAll("[data-ce-havg]").forEach((el) => havgByRow.set(Number(el.dataset.ceHavg), el));
 
     const pushUndo = () => {
       undoStack.push(draft.map((r) => Number(r[valueKey] ?? 0)));
@@ -122,21 +185,28 @@
 
     const syncTableAndDirty = (indices = null) => {
       const list = indices || draft.map((_, i) => i);
+      const eps = Math.pow(10, -(meta.digits + 1));
+      const touchedRows = new Set();
       for (const i of list) {
         const cur = Number(draft[i][valueKey] ?? 0);
         const diff = cur - baseline[i];
-        const inp = inputs[i];
+        const inp = inputsByIdx.get(i);
         if (inp && document.activeElement !== inp) inp.value = cur.toFixed(meta.digits);
-        const tr = inp?.closest("tr");
-        const changed = Math.abs(diff) > Math.pow(10, -(meta.digits + 1));
-        if (tr) tr.classList.toggle("is-dirty-row", changed);
-        const dCell = deltas[i];
-        if (dCell) {
-          dCell.textContent = changed ? `${diff >= 0 ? "+" : ""}${diff.toFixed(meta.digits)}` : "0";
-          dCell.style.color = changed ? "var(--warn)" : "var(--text-tertiary)";
+        const changed = Math.abs(diff) > eps;
+        const cell = cellsByIdx.get(i);
+        if (cell) {
+          cell.classList.toggle("is-dirty-cell", changed);
+          cell.title = changed
+            ? `原值 ${baseline[i].toFixed(meta.digits)} → 现值 ${cur.toFixed(meta.digits)} (Δ${diff >= 0 ? "+" : ""}${diff.toFixed(meta.digits)})`
+            : "";
         }
+        if (idxToRowIndex[i] !== undefined) touchedRows.add(idxToRowIndex[i]);
       }
-      const changedCount = draft.filter((r, i) => Math.abs(Number(r[valueKey] ?? 0) - baseline[i]) > Math.pow(10, -(meta.digits + 1))).length;
+      touchedRows.forEach((rIdx) => {
+        const avgEl = havgByRow.get(rIdx);
+        if (avgEl && hourRows[rIdx]) avgEl.textContent = calcRowAvg(hourRows[rIdx].indices);
+      });
+      const changedCount = draft.filter((r, i) => Math.abs(Number(r[valueKey] ?? 0) - baseline[i]) > eps).length;
       if (dirtyEl) {
         dirtyEl.textContent = changedCount > 0 ? `已改 ${changedCount} 点` : "未改动";
         dirtyEl.className = changedCount > 0 ? "pill warn" : "pill";
@@ -158,6 +228,86 @@
       onCommit: () => pushUndo(),
     });
 
+    // 上下可拖拽分隔轨（自由调节高度，拖至顶/底吸附隐藏，双击复位）
+    const RATIO_KEY = "forecast.ce.splitRatio.v1";
+    const HIDE_KEY = "forecast.ce.splitHide.v1"; // "" | "top" | "bottom"
+    const DEFAULT_RATIO = 55;
+    let lastRatio = DEFAULT_RATIO;
+    let hideMode = "";
+
+    const applySplit = (ratio, nextHide = "") => {
+      hideMode = nextHide;
+      if (Number.isFinite(ratio)) lastRatio = Math.max(12, Math.min(88, ratio));
+      splitEl.classList.toggle("ce-top-hidden", hideMode === "top");
+      splitEl.classList.toggle("ce-bottom-hidden", hideMode === "bottom");
+      splitEl.style.setProperty("--ce-top-size", `${lastRatio.toFixed(1)}%`);
+      try {
+        localStorage.setItem(RATIO_KEY, lastRatio.toFixed(1));
+        localStorage.setItem(HIDE_KEY, hideMode);
+      } catch (_) {}
+      requestAnimationFrame(() => chartCtrl?.refresh());
+    };
+
+    try {
+      const savedR = Number.parseFloat(localStorage.getItem(RATIO_KEY));
+      const savedH = localStorage.getItem(HIDE_KEY) || "";
+      applySplit(Number.isFinite(savedR) ? savedR : DEFAULT_RATIO, savedH === "top" || savedH === "bottom" ? savedH : "");
+    } catch (_) {
+      applySplit(DEFAULT_RATIO, "");
+    }
+
+    if (resizerEl && splitEl) {
+      let startY = null;
+      let startTopH = 0;
+      let totalAvailH = 0;
+      let moved = false;
+      const HIDE_SNAP_PX = 44;
+
+      resizerEl.addEventListener("pointerdown", (e) => {
+        if (e.button !== 0) return;
+        const rect = splitEl.getBoundingClientRect();
+        const resizerH = resizerEl.getBoundingClientRect().height || 10;
+        totalAvailH = Math.max(120, rect.height - resizerH);
+        startY = e.clientY;
+        startTopH = hideMode === "top" ? 0 : hideMode === "bottom" ? totalAvailH : (topEl?.getBoundingClientRect().height ?? totalAvailH * (lastRatio / 100));
+        moved = false;
+        resizerEl.classList.add("is-dragging");
+        document.body.classList.add("layout-resizing-row");
+        resizerEl.setPointerCapture?.(e.pointerId);
+        e.preventDefault();
+      });
+
+      resizerEl.addEventListener("pointermove", (e) => {
+        if (startY === null) return;
+        const dy = e.clientY - startY;
+        if (Math.abs(dy) > 3) moved = true;
+        const nextTopH = startTopH + dy;
+        const nextBotH = totalAvailH - nextTopH;
+        if (nextTopH <= HIDE_SNAP_PX) {
+          applySplit(lastRatio, "top");
+        } else if (nextBotH <= HIDE_SNAP_PX) {
+          applySplit(lastRatio, "bottom");
+        } else {
+          const pct = (nextTopH / totalAvailH) * 100;
+          applySplit(pct, "");
+        }
+      });
+
+      const endDrag = () => {
+        if (startY === null) return;
+        startY = null;
+        resizerEl.classList.remove("is-dragging");
+        document.body.classList.remove("layout-resizing-row");
+        if (!moved && hideMode) {
+          applySplit(lastRatio, "");
+        }
+      };
+
+      resizerEl.addEventListener("pointerup", endDrag);
+      resizerEl.addEventListener("pointercancel", endDrag);
+      resizerEl.addEventListener("dblclick", () => applySplit(DEFAULT_RATIO, ""));
+    }
+
     container.querySelectorAll("[data-ce-brush] [data-bm]").forEach((btn) => {
       btn.addEventListener("click", () => {
         brushMode = btn.dataset.bm;
@@ -166,8 +316,7 @@
       });
     });
 
-    inputs.forEach((inp) => {
-      const i = Number(inp.dataset.ceIdx);
+    inputsByIdx.forEach((inp, i) => {
       inp.addEventListener("change", () => {
         const raw = Number(inp.value);
         if (!Number.isFinite(raw)) {
@@ -280,7 +429,6 @@
             </div>
           </section>
           <section class="panel" style="flex:1 1 0;min-height:0">
-            <div class="panel-head"><h2>NWP 输入曲线编辑 (${esc(dsState.nwpSource)})</h2><span class="pill accent">weather.db · nwp_forecasts</span></div>
             <div id="wxNwpEditorHost" style="display:flex;flex:1 1 0;min-height:0"></div>
           </section>
         </div>
@@ -291,6 +439,8 @@
         rows,
         valueKey: dsState.nwpMetric,
         color: C().palette().c1,
+        title: `NWP 输入曲线编辑 (${dsState.nwpSource})`,
+        badge: "weather.db · nwp_forecasts",
         toast,
         onSave: async (edited) => {
           const issuedAt = new Date().toISOString();
@@ -373,7 +523,6 @@
             </div>
           </section>
           <section class="panel" style="flex:1 1 0;min-height:0">
-            <div class="panel-head"><h2>本地微气象实测数据编辑</h2></div>
             <div id="wxMicroEditorHost" style="display:flex;flex:1 1 0;min-height:0"></div>
           </section>
         </div>
@@ -384,6 +533,7 @@
         rows,
         valueKey: dsState.microMetric,
         color: C().palette().ok,
+        title: "本地微气象实测数据编辑",
         toast,
         onSave: async (edited) => {
           const payloadRows = edited.map((r) => ({
@@ -469,7 +619,6 @@
           </div>
         </section>
         <section class="panel" style="flex:1 1 0;min-height:0">
-          <div class="panel-head"><h2>${esc(METRIC_BOUNDS[editKey]?.label || "历史实测")}曲线编辑与入库</h2></div>
           <div id="pwrHistEditorHost" style="display:flex;flex:1 1 0;min-height:0"></div>
         </section>
       </div>
@@ -480,6 +629,7 @@
       rows,
       valueKey: editKey,
       color: domain === "load" ? C().palette().warn : C().palette().ok,
+      title: `${METRIC_BOUNDS[editKey]?.label || "历史实测"}曲线编辑与入库`,
       toast,
       onSave: async (edited) => {
         const payloadRows = edited.map((r) => ({
