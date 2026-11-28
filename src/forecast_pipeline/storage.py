@@ -1386,6 +1386,7 @@ class ForecastDB:
             for row in rows:
                 pv_actual = _float_or_none(row.get("pv_power_kw"))
                 wind_actual = _float_or_none(row.get("wind_power_kw"))
+                ren_explicit = _float_or_none(row.get("renewable_power_kw"))
                 load_actual = _float_or_none(row.get("load_kw"))
                 pv_available = _float_or_none(row.get("pv_available_power_kw", row.get("available_pv_power_kw")))
                 wind_available = _float_or_none(row.get("wind_available_power_kw", row.get("available_wind_power_kw")))
@@ -1405,13 +1406,20 @@ class ForecastDB:
 
                 has_renewgen = any(
                     v is not None
-                    for v in (pv_actual, wind_actual, pv_available, wind_available, pv_loss, wind_loss)
+                    for v in (pv_actual, wind_actual, ren_explicit, pv_available, wind_available, pv_loss, wind_loss)
                 ) or curtailment_flag or bool(reason)
                 if has_renewgen or load_actual is None:
+                    if ren_explicit is not None and pv_actual is None and wind_actual is None:
+                        wind_actual = ren_explicit
+                        pv_actual = 0.0
                     ren_total = (
-                        (pv_actual or 0.0) + (wind_actual or 0.0)
-                        if (pv_actual is not None or wind_actual is not None)
-                        else None
+                        ren_explicit
+                        if ren_explicit is not None
+                        else (
+                            (pv_actual or 0.0) + (wind_actual or 0.0)
+                            if (pv_actual is not None or wind_actual is not None)
+                            else None
+                        )
                     )
                     conn.execute(
                         """INSERT INTO main.renewgen_measurements

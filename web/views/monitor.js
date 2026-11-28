@@ -338,7 +338,7 @@
         <div class="dash-grid-sys">
           <section class="panel">
             <div class="panel-head">
-              <h2>四线同图实时监视 <span class="pill accent">${esc(TIME_MODES.find((x) => x.id === monitorState.windowMode)?.label || "")}${needTarget ? ` · ${esc(monitorState.targetValue)}` : ""}</span></h2>
+              <h2>四线同图实时监视</h2>
               <div class="preset-chips" id="monLineToggleChips">
                 <button type="button" class="chip-btn ${monitorState.visibleLines.actual ? "active" : ""}" data-line="actual">实时值</button>
                 <button type="button" class="chip-btn ${monitorState.visibleLines.intraday ? "active" : ""}" data-line="intraday">日内</button>

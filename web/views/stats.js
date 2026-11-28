@@ -332,6 +332,10 @@
               </select>
             </div>
             <div class="panel-head-actions">
+              <div class="seg-group" id="psChartTypeSeg">
+                <button type="button" class="seg-btn ${statsState.chartType === "cols" ? "active" : ""}" data-pct="cols">柱图</button>
+                <button type="button" class="seg-btn ${statsState.chartType === "lines" ? "active" : ""}" data-pct="lines">曲线</button>
+              </div>
               <button type="button" class="btn btn-primary" id="psExportCsvBtn">${esc(t("action.exportCsv"))}</button>
             </div>
           </div>
@@ -340,11 +344,7 @@
         <div class="dash-grid-sys">
           <section class="panel">
             <div class="panel-head">
-              <h2>${esc(granTitle)} · 预测值 vs 实时值 (${esc(unit)})</h2>
-              <div class="seg-group" id="psChartTypeSeg">
-                <button type="button" class="seg-btn ${statsState.chartType === "cols" ? "active" : ""}" data-pct="cols">分组柱图</button>
-                <button type="button" class="seg-btn ${statsState.chartType === "lines" ? "active" : ""}" data-pct="lines">双线曲线</button>
-              </div>
+              <h2>${esc(granTitle)} (${esc(unit)})</h2>
             </div>
             <div class="chart-wrap">
               <div class="chart-legend">

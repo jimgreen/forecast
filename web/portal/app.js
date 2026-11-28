@@ -167,7 +167,21 @@
     const meta = DOMAIN_META[dom] || DOMAIN_META.renewable;
     const isNew = !existing;
     const weatherPts = state.points.filter((p) => p.domain === "weather");
-    const defaultId = existing?.id || `P${String(state.points.length + 1).padStart(3, "0")}`;
+    const nextUniquePointId = () => {
+      let maxN = 0;
+      const used = new Set((state.points || []).map((p) => String(p.id || "").toUpperCase()));
+      for (const p of state.points || []) {
+        const m = String(p.id || "").match(/^P(\d+)$/i);
+        if (m) maxN = Math.max(maxN, Number(m[1]));
+      }
+      let cand = `P${String(maxN + 1).padStart(3, "0")}`;
+      while (used.has(cand.toUpperCase())) {
+        maxN += 1;
+        cand = `P${String(maxN + 1).padStart(3, "0")}`;
+      }
+      return cand;
+    };
+    const defaultId = existing?.id || nextUniquePointId();
     const initLat = coordOverride?.lat ?? existing?.lat ?? -74.9369;
     const initLon = coordOverride?.lon ?? existing?.lon ?? 163.7145;
     const defaultScope = existing?.scope_level || scopeOverride || "grid";
@@ -241,7 +255,11 @@
       title: isNew ? `新增${meta.shortLabel}预测点` : `编辑${meta.shortLabel}预测点 · ${existing.id}`,
       bodyHtml: `
         <form id="ptModalForm" class="form-grid-2">
-          <label class="field"><span>点位编号</span><input id="mPtId" class="ctrl" value="${esc(defaultId)}" ${isNew ? "required" : "readonly"}></label>
+          <label class="field">
+            <span>点位编号${isNew ? "" : "（唯一标识 · 锁定）"}</span>
+            <input id="mPtId" class="ctrl mono ${isNew ? "" : "is-locked-field"}" value="${esc(defaultId)}" ${isNew ? 'required placeholder="全网唯一编号，如 P010"' : "readonly disabled tabindex=\"-1\""}>
+            ${isNew ? `<small id="mPtIdErr" class="field-err" hidden></small>` : ""}
+          </label>
           <label class="field"><span>点位名称</span><input id="mPtName" class="ctrl" value="${esc(existing?.name || "")}" required placeholder="输入${esc(meta.shortLabel)}点位名称"></label>
           ${domainFieldsHtml}
           <label class="field"><span>启用状态</span>
@@ -258,12 +276,34 @@
       footHtml: `<button type="button" class="btn" id="mPtCancel">${esc(t("action.cancel"))}</button><button type="button" class="btn btn-primary" id="mPtSave">${esc(t("action.save"))}</button>`,
     });
 
+    const existingIdMap = new Map((state.points || []).map((p) => [String(p.id || "").toUpperCase(), p.id]));
+    const idInputEl = document.getElementById("mPtId");
+    const idErrEl = document.getElementById("mPtIdErr");
+    const checkUniqueNewId = () => {
+      if (!isNew) return true;
+      const raw = (idInputEl?.value || "").trim();
+      const dup = raw ? existingIdMap.get(raw.toUpperCase()) : null;
+      if (dup) {
+        idInputEl?.classList.add("is-dup-error");
+        if (idErrEl) { idErrEl.textContent = `点位编号 ${dup} 全网已存在，不可重复`; idErrEl.hidden = false; }
+        return false;
+      }
+      idInputEl?.classList.remove("is-dup-error");
+      if (idErrEl) { idErrEl.textContent = ""; idErrEl.hidden = true; }
+      return true;
+    };
+    if (isNew && idInputEl) {
+      idInputEl.addEventListener("input", checkUniqueNewId);
+    }
+
     document.getElementById("mPtCancel").addEventListener("click", closeModal);
     document.getElementById("mPtSave").addEventListener("click", async () => {
       const name = document.getElementById("mPtName").value.trim();
-      const id = document.getElementById("mPtId").value.trim();
+      // 编辑模式强制锁定为原始唯一点号，绝不允许变更
+      const id = isNew ? (idInputEl?.value || "").trim() : existing.id;
       const sampPointId = (document.getElementById("mPtSamp")?.value || "").trim();
       if (!id || !name) { toast("点位编号与名称不能为空", "error"); return; }
+      if (isNew && !checkUniqueNewId()) { toast(`点位编号 ${id} 全网已存在，不可重复`, "error"); return; }
       if (!sampPointId) { toast("请关联 SAMP 历史数据点位", "error"); return; }
       const targetDomain = existing?.domain === "mixed" ? "mixed" : dom;
       const scope_level = dom === "weather" ? "grid" : (document.getElementById("mPtScope")?.value || existing?.scope_level || "grid");
@@ -278,6 +318,8 @@
           weather_point_id: weatherPt,
           parent_point_id: null,
           samp_point_id: sampPointId,
+          create_only: isNew,
+          update_only: !isNew,
           lat: Number(document.getElementById("mPtLat")?.value ?? initLat),
           lon: Number(document.getElementById("mPtLon")?.value ?? initLon),
           pv: dom === "renewable" ? Number(document.getElementById("mPtPv").value || 0) : (existing?.pv ?? 0),
@@ -433,13 +475,17 @@
       { id: "day_ahead", label: "日前 24h" },
       { id: "ultrashort", label: "日内 4h" },
     ];
+    const showHorizon = ctxMode === "point_horizon" || ctxMode === "horizon_only";
+    const showPointSelect = ctxMode === "point_only" || ctxMode === "point_horizon";
     ctrlEl.innerHTML =
-      (ctxMode === "point_horizon"
+      (showHorizon
         ? `<div class="seg-group" id="ctxHorizonSeg">${horizons.map((h) => `<button type="button" class="seg-btn ${state.activeHorizon === h.id ? "active" : ""}" data-ctx-h="${h.id}">${h.label}</button>`).join("")}</div>`
         : "") +
-      `<select id="ctxPointSelect" class="ctrl" style="min-width:190px" aria-label="预测点">
+      (showPointSelect
+        ? `<select id="ctxPointSelect" class="ctrl" style="min-width:190px" aria-label="预测点">
         ${pts.map((p) => `<option value="${esc(p.id)}" ${p.id === state.selectedPoint ? "selected" : ""}>${esc(p.id)} · ${esc(p.name)}</option>`).join("")}
-      </select>`;
+      </select>`
+        : "");
 
     ctrlEl.querySelectorAll("[data-ctx-h]").forEach((btn) => {
       btn.addEventListener("click", () => {

@@ -10,6 +10,15 @@
   --font-heading: var(--font-sans);
   --font-mono: "JetBrains Mono", "Cascadia Code", "Fira Code", Consolas, ui-monospace, monospace;
 
+  /* 严格 5 级字号阶梯与统一控件尺寸 Tokens */
+  --fs-brand: 15px;
+  --fs-h2: 14px;
+  --fs-body: 13px;
+  --fs-sm: 12px;
+  --fs-xs: 11px;
+  --ctrl-h: 30px;
+  --ctrl-h-sm: 24px;
+
   /* 南极极夜冰川深蓝 + 柔雾极光通透面板（柔和科幻、去机械冷硬感） */
   --bg-canvas: #061325;
   --bg-aurora: radial-gradient(ellipse 70% 50% at 18% 8%, rgba(94, 234, 212, 0.11), transparent 60%),
@@ -588,53 +597,54 @@
 
 [data-theme="sci-fi-cyan"] {
   color-scheme: dark;
-  --font-heading: "JetBrains Mono", "Cascadia Code", "Segoe UI", "Microsoft YaHei", sans-serif;
-  --bg-canvas: #040812;
-  --bg-surface: #081121;
-  --bg-subtle: #0D1B33;
-  --bg-hover: rgba(0, 229, 255, 0.08);
-  --table-stripe: #0A162B;
-  --table-hover: #102444;
-  --bg-selected: rgba(0, 229, 255, 0.16);
-  --sidebar-bg: #050B18;
-  --sidebar-border: rgba(0, 229, 255, 0.20);
-  --sidebar-title: #6994B8;
-  --sidebar-text: #AED3EE;
-  --sidebar-hover: rgba(0, 229, 255, 0.10);
-  --sidebar-active-bg: rgba(0, 229, 255, 0.18);
-  --sidebar-active-text: #E6F7FF;
-  --sidebar-active-bar: #00E5FF;
-  --text-primary: #E6F7FF;
-  --text-secondary: #7DA2C4;
-  --text-tertiary: #537898;
-  --border-color: rgba(0, 229, 255, 0.22);
-  --border-strong: rgba(0, 229, 255, 0.40);
+  --font-heading: var(--font-sans);
+  /* 三层清晰表面明度阶梯 + 高对比文字 + 克制中性边框（60-30-10） */
+  --bg-canvas: #070E1A;
+  --bg-surface: #0E1A2E;
+  --bg-subtle: #152540;
+  --bg-hover: rgba(56, 189, 248, 0.10);
+  --table-stripe: #112038;
+  --table-hover: #193052;
+  --bg-selected: rgba(34, 211, 238, 0.16);
+  --sidebar-bg: #091222;
+  --sidebar-border: rgba(148, 184, 224, 0.16);
+  --sidebar-title: #86A3C3;
+  --sidebar-text: #CBDCEE;
+  --sidebar-hover: rgba(56, 189, 248, 0.10);
+  --sidebar-active-bg: rgba(34, 211, 238, 0.16);
+  --sidebar-active-text: #F4F9FF;
+  --sidebar-active-bar: #22D3EE;
+  --text-primary: #F1F6FC;
+  --text-secondary: #A8C0DA;
+  --text-tertiary: #7B96B4;
+  --border-color: rgba(148, 184, 224, 0.16);
+  --border-strong: rgba(148, 184, 224, 0.30);
   --border: 1px solid var(--border-color);
-  --accent: #00E5FF;
-  --accent-hover: #38F2FF;
-  --accent-contrast: #04101F;
-  --accent-soft: rgba(0, 229, 255, 0.15);
-  --accent-ring: rgba(0, 229, 255, 0.30);
-  --ok: #00E6A8;
-  --ok-soft: rgba(0, 230, 168, 0.14);
-  --warn: #FFB020;
-  --warn-soft: rgba(255, 176, 32, 0.15);
-  --danger: #FF4D6D;
-  --danger-soft: rgba(255, 77, 109, 0.16);
-  --chart-c1: #00E5FF;
-  --chart-c2: #FFB020;
-  --chart-c3: #00E6A8;
-  --chart-c4: #FF4D6D;
-  --chart-c5: #B388FF;
-  --chart-c6: #7DA2C4;
-  --chart-grid: rgba(0, 229, 255, 0.12);
-  --chart-axis: #7DA2C4;
-  --chart-crosshair: rgba(0, 229, 255, 0.60);
-  --chart-label-bg: rgba(4, 8, 18, 0.94);
-  --chart-label-border: rgba(0, 229, 255, 0.40);
-  --radius-card: 6px;
-  --radius-btn: 4px;
-  --radius-input: 4px;
+  --accent: #22D3EE;
+  --accent-hover: #52E0F5;
+  --accent-contrast: #051424;
+  --accent-soft: rgba(34, 211, 238, 0.15);
+  --accent-ring: rgba(34, 211, 238, 0.30);
+  --ok: #34D399;
+  --ok-soft: rgba(52, 211, 153, 0.15);
+  --warn: #FBBF24;
+  --warn-soft: rgba(251, 191, 36, 0.16);
+  --danger: #F87171;
+  --danger-soft: rgba(248, 113, 113, 0.16);
+  --chart-c1: #38BDF8;
+  --chart-c2: #FBBF24;
+  --chart-c3: #34D399;
+  --chart-c4: #F87171;
+  --chart-c5: #A78BFA;
+  --chart-c6: #A8C0DA;
+  --chart-grid: rgba(148, 184, 224, 0.13);
+  --chart-axis: #9BB5D2;
+  --chart-crosshair: rgba(34, 211, 238, 0.58);
+  --chart-label-bg: rgba(9, 18, 34, 0.94);
+  --chart-label-border: rgba(148, 184, 224, 0.34);
+  --radius-card: 8px;
+  --radius-btn: 6px;
+  --radius-input: 6px;
 }
 
 [data-theme="sci-fi-purple"] {
@@ -952,7 +962,7 @@ input[type="radio"] {
 .curve-editor-title {
   margin: 0;
   font-family: var(--font-heading);
-  font-size: 13.5px;
+  font-size: var(--fs-h2, 14px);
   font-weight: 600;
   color: var(--text-primary);
   display: inline-flex;

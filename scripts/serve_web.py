@@ -2075,7 +2075,17 @@ class Handler(BaseHTTPRequestHandler):
                     safe_settings.pop("nwpApiKeys", None)
                 self.json_response({"status": "saved", "settings": safe_settings})
             elif parsed.path == "/api/points":
-                point = point_payload(payload); DB.upsert_point(point); self.json_response({"status": "saved", "point": next(item for item in DB.list_points() if item["id"] == point["id"])})
+                point = point_payload(payload)
+                existing_ids = {str(item["id"]).upper(): str(item["id"]) for item in DB.list_points()}
+                pid_upper = str(point["id"]).upper()
+                if payload.get("create_only") and pid_upper in existing_ids:
+                    self.json_response({"error": f"点位编号 {existing_ids[pid_upper]} 全网已存在，不可重复"}, 409)
+                    return
+                if payload.get("update_only") and pid_upper not in existing_ids:
+                    self.json_response({"error": f"点位编号 {point['id']} 不存在，编辑时不可修改点位编号"}, 404)
+                    return
+                DB.upsert_point(point)
+                self.json_response({"status": "saved", "point": next(item for item in DB.list_points() if item["id"] == point["id"])})
             elif parsed.path == "/api/points/delete":
                 pid = str(payload.get("point_id") or payload.get("id") or "").strip()
                 if not pid: raise ValueError("point_id is required")

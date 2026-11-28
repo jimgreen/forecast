@@ -219,11 +219,48 @@ def test_web_api_model_devices_samp_and_point_binding(tmp_path: Path, monkeypatc
             "device_ids": ["ACLoad:1", "DCLoad:1", "HydroLoad:1"],
             "load_capacity_kw": 171.5,
             "enabled": True,
+            "create_only": True,
         })
         pts_after = {p["id"]: p for p in _get("/api/points")["points"]}
         assert "P099" in pts_after
         assert pts_after["P099"]["device_ids"] == ["ACLoad:1", "DCLoad:1", "HydroLoad:1"]
         assert pts_after["P099"]["samp_point_id"] == "samp_load_p099"
+
+        # 重复新增全网已存在点号（含大小写变体）必须返回 409 Conflict 拒绝
+        from urllib.error import HTTPError
+
+        try:
+            _post("/api/points", {
+                "id": "p099",
+                "name": "非法重复点号",
+                "domain": "weather",
+                "samp_point_id": "samp_wx_dup",
+                "create_only": True,
+            })
+            raise AssertionError("重复点号新增应当返回 409 Conflict")
+        except HTTPError as err:
+            assert err.code == 409
+
+        # 编辑模式更新除点号外的全部字段（名称、SAMP、经纬度等）
+        _post("/api/points", {
+            "id": "P099",
+            "name": "测试负荷点-已改名",
+            "domain": "load",
+            "scope_level": "unit",
+            "weather_point_id": "P009",
+            "samp_point_id": "samp_load_p099_v2",
+            "lat": -74.9351,
+            "lon": 163.7199,
+            "load_capacity_kw": 188.0,
+            "enabled": False,
+            "update_only": True,
+        })
+        edited = {p["id"]: p for p in _get("/api/points")["points"]}["P099"]
+        assert edited["name"] == "测试负荷点-已改名"
+        assert edited["scope_level"] == "unit"
+        assert edited["samp_point_id"] == "samp_load_p099_v2"
+        assert abs(float(edited["lat"]) - (-74.9351)) < 1e-6
+        assert edited["enabled"] is False
     finally:
         server.shutdown()
         server.server_close()

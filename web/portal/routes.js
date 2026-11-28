@@ -11,13 +11,14 @@
   /* ctxMode:
    *  - "none"          : 隐藏上下文栏（仅全局系统设置与运行日志）
    *  - "domain_only"   : 左侧固定三域切换器，右侧不额外渲染全局控件
+   *  - "horizon_only"  : 左侧三域切换器 + 右侧周期选择器（点位改由左侧点位树选择）
    *  - "point_only"    : 左侧三域切换器 + 右侧当前域点位选择器
    *  - "point_horizon" : 左侧三域切换器 + 右侧当前域点位与周期选择器
    */
   const MAIN_NAV = [
     { group: "core", path: "/home", id: "home", icon: "home", label: "预测总览", ctxMode: "domain_only" },
     { group: "core", path: "/points", id: "points", icon: "points", label: "预测点", ctxMode: "domain_only" },
-    { group: "core", path: "/training", id: "training", icon: "training", label: "模型训练", ctxMode: "point_horizon" },
+    { group: "core", path: "/training", id: "training", icon: "training", label: "模型训练", ctxMode: "horizon_only" },
     { group: "core", path: "/launch", id: "launch", icon: "launch", label: "算法启动", ctxMode: "domain_only" },
     { group: "analytics", path: "/realtime-monitor", id: "monitor", icon: "monitor", label: "预测监视", ctxMode: "point_only" },
     { group: "analytics", path: "/stats", id: "stats", icon: "stats", label: "周期统计", ctxMode: "point_only" },
