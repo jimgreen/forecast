@@ -326,6 +326,7 @@
     set("shDomain", meta.label);
     set("shDb", meta.dbName);
     set("shPrimaryLbl", meta.primaryLbl);
+    set("ctxDbTag", meta.dbName);
   }
 
   function switchDomain(nextDomain) {
@@ -387,12 +388,14 @@
     }
     if (ctxBar) ctxBar.hidden = false;
 
-    const tabsEl = document.getElementById("contextTabs");
     const ctrlEl = document.getElementById("contextControls");
+    if (ctxMode === "domain_only") {
+      ctrlEl.innerHTML = "";
+      return;
+    }
+
     const pts = state.pointsForDomain(state.activeDomain);
     state.ensureDomainPoint();
-
-    tabsEl.innerHTML = `<span class="ctx-domain-pill ${esc(state.activeDomain)}">${esc(meta.label)} · ${esc(meta.dbName)}</span>`;
 
     const horizons = [
       { id: "week_ahead", label: "周前 7d" },

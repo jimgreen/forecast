@@ -294,6 +294,7 @@
     if (needTarget && monitorState.targetValue) qs.set("target_value", monitorState.targetValue);
 
     const data = await api.get(`/api/realtime-monitor?${qs}`);
+    if (ctx.isStale && ctx.isStale()) return;
     const rows = data.series || [];
     const mW = data.metrics?.week_ahead || {};
     const mD = data.metrics?.day_ahead || {};
@@ -376,53 +377,6 @@
 
           <section class="panel">
             <div class="panel-head">
-              <h2>全维误差对比矩阵 (${esc(data.point_id)} · ${esc(unit || "无量纲")})</h2>
-              <span class="pill ok">日内较周前 RMSE 降低 ${mW.rmse && mI.rmse ? `${num((1 - mI.rmse / mW.rmse) * 100, 1)}%` : "—"}</span>
-            </div>
-            <div class="table-wrap">
-              <table class="data-table">
-                <thead>
-                  <tr>
-                    <th>预测尺度</th>
-                    <th class="num">MAE</th>
-                    <th class="num">RMSE</th>
-                    <th class="num">BIAS</th>
-                    <th class="num">nMAE %</th>
-                    <th class="num">MAPE %</th>
-                    <th class="num">MaxAE</th>
-                    <th class="num">R²</th>
-                    <th class="num">合格率 %</th>
-                    <th class="num">样本</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  ${[
-                    { label: "日内超短期 (4h)", m: mI, cls: "selected", badge: "ok" },
-                    { label: "日前短期 (24h)", m: mD, cls: "", badge: "accent" },
-                    { label: "周前预测 (7d)", m: mW, cls: "", badge: "warn" },
-                  ]
-                    .map(
-                      ({ label, m, cls, badge }) => `<tr class="${cls}">
-                        <td><span class="pill ${badge}">${esc(label)}</span></td>
-                        <td class="num"><b>${num(m.mae, 3)}</b></td>
-                        <td class="num"><b>${num(m.rmse, 3)}</b></td>
-                        <td class="num">${num(m.bias, 3)}</td>
-                        <td class="num">${num(m.nmae, 2)}</td>
-                        <td class="num">${num(m.mape, 2)}</td>
-                        <td class="num">${num(m.max_ae, 3)}</td>
-                        <td class="num">${num(m.r2, 3)}</td>
-                        <td class="num"><b>${num(m.pass_rate, 1)}%</b></td>
-                        <td class="num">${m.sample_count ?? 0}</td>
-                      </tr>`
-                    )
-                    .join("")}
-                </tbody>
-              </table>
-            </div>
-          </section>
-
-          <section class="panel">
-            <div class="panel-head">
               <h2>逐时段瞬时误差追踪</h2>
               <div class="seg-group" id="monBottomSeg">
                 <button type="button" class="seg-btn ${monitorState.bottomMode === "err_lines" ? "active" : ""}" data-bm="err_lines">三尺度误差</button>
@@ -436,6 +390,47 @@
                 <span class="chart-readout" id="monErrTrendReadout">—</span>
               </div>
               <svg class="chart-svg" id="monErrTrendChart"></svg>
+            </div>
+          </section>
+
+          <section class="panel">
+            <div class="panel-head">
+              <h2>全维误差对比矩阵 (${esc(data.point_id)} · ${esc(unit || "无量纲")})</h2>
+              <span class="pill ok">RMSE 降幅 ${mW.rmse && mI.rmse ? `${num((1 - mI.rmse / mW.rmse) * 100, 1)}%` : "—"}</span>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>预测尺度</th>
+                    <th class="num">MAE</th>
+                    <th class="num">RMSE</th>
+                    <th class="num">BIAS</th>
+                    <th class="num">nMAE%</th>
+                    <th class="num">R²</th>
+                    <th class="num">合格率</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  ${[
+                    { label: "日内 (4h)", m: mI, cls: "selected", badge: "ok" },
+                    { label: "日前 (24h)", m: mD, cls: "", badge: "accent" },
+                    { label: "周前 (7d)", m: mW, cls: "", badge: "warn" },
+                  ]
+                    .map(
+                      ({ label, m, cls, badge }) => `<tr class="${cls}" title="MAPE ${num(m.mape, 2)}% · MaxAE ${num(m.max_ae, 3)} · 样本 ${m.sample_count ?? 0}">
+                        <td><span class="pill ${badge}">${esc(label)}</span></td>
+                        <td class="num"><b>${num(m.mae, 3)}</b></td>
+                        <td class="num"><b>${num(m.rmse, 3)}</b></td>
+                        <td class="num">${num(m.bias, 3)}</td>
+                        <td class="num">${num(m.nmae, 1)}%</td>
+                        <td class="num">${num(m.r2, 3)}</td>
+                        <td class="num"><b>${num(m.pass_rate, 1)}%</b></td>
+                      </tr>`
+                    )
+                    .join("")}
+                </tbody>
+              </table>
             </div>
           </section>
         </div>

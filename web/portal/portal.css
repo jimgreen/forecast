@@ -953,8 +953,8 @@ body.layout-resizing {
 
 .dash-grid-sub {
   display: grid;
-  grid-template-columns: minmax(0, 1.55fr) minmax(300px, 0.85fr);
-  grid-template-rows: minmax(0, 1.35fr) minmax(0, 0.85fr);
+  grid-template-columns: minmax(0, 1.28fr) minmax(360px, 1fr);
+  grid-template-rows: minmax(0, 1.15fr) minmax(0, 1fr);
   gap: 6px;
   flex: 1 1 auto;
   min-height: 0;
@@ -2266,12 +2266,12 @@ html[data-color-scheme="dark"] .workbench-sidebar {
   border-radius: 3px;
 }
 
-/* ==================== 顶栏三域硬隔离切换器与简洁域标识 ==================== */
+/* ==================== 上下文栏左侧三域硬隔离切换器 ==================== */
 .domain-switcher {
   display: inline-flex;
   align-items: center;
-  gap: 3px;
-  padding: 3px;
+  gap: 2px;
+  padding: 2px;
   border-radius: var(--radius-pill);
   background: color-mix(in srgb, var(--bg-subtle) 84%, transparent);
   border: 1px solid var(--border-strong);
@@ -2279,18 +2279,25 @@ html[data-color-scheme="dark"] .workbench-sidebar {
 .dom-tab {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  height: 28px;
-  padding: 0 14px;
+  gap: 5px;
+  height: 24px;
+  padding: 0 11px;
   border: 0;
   border-radius: var(--radius-pill);
   background: transparent;
   color: var(--text-secondary);
-  font-size: 12.5px;
+  font-size: 12px;
   font-weight: 600;
   cursor: pointer;
   white-space: nowrap;
-  transition: background 160ms ease, color 160ms ease, box-shadow 160ms ease;
+  transition: background 150ms ease, color 150ms ease, box-shadow 150ms ease;
+}
+.ctx-db-tag {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-tertiary);
+  padding: 0 6px;
+  white-space: nowrap;
 }
 .dom-tab:hover {
   color: var(--text-primary);

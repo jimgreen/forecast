@@ -186,6 +186,7 @@
       api.post("/api/ensemble/compare", { point_id: pointId, horizon, domain }),
       api.get(`/api/evaluations?point_id=${encodeURIComponent(pointId)}&limit=40`),
     ]);
+    if (ctx.isStale && ctx.isStale()) return;
 
     let ensembleData = cmp;
     const evaluations = evalRes.evaluations || [];
@@ -228,37 +229,37 @@
 
         <section class="panel">
           <div class="panel-head">
-            <h2>合格率仪表 & 误差诊断</h2>
-            <div class="seg-group" id="evalDiagSeg">
-              <button type="button" class="seg-btn active" data-dg="scatter">散点图</button>
-              <button type="button" class="seg-btn" data-dg="residual">残差图</button>
-            </div>
-          </div>
-          <div class="visual-row-2" style="flex:1 1 auto">
-            <div class="sub-card-box" style="flex:0.75 1 0">
-              <h3><span>集成合格率</span><span class="num">R² ${num(em.r2, 3)}</span></h3>
-              <svg class="chart-svg" id="evalGaugeSvg"></svg>
-            </div>
-            <div class="sub-card-box" style="flex:1.25 1 0">
-              <h3 id="evalDiagTitle">预测 vs 实测相关性 (y=x)</h3>
-              <svg class="chart-svg" id="evalDiagSvg"></svg>
-            </div>
-          </div>
-        </section>
-
-        <section class="panel">
-          <div class="panel-head">
             <h2>多模型误差矩阵与权重分配</h2>
             <div class="panel-head-actions">
               <button type="button" class="btn" id="evalAutoWBtn">自动定权</button>
               <button type="button" class="btn btn-primary" id="evalApplyWBtn">应用并重算</button>
             </div>
           </div>
-          <div class="table-wrap">
+          <div class="table-wrap" style="flex:1 1 0">
             <table class="data-table">
-              <thead><tr><th>模型策略</th><th class="num">MAE</th><th class="num">RMSE</th><th class="num">BIAS</th><th class="num">R²</th><th class="num">合格率%</th><th class="num">权重</th></tr></thead>
+              <thead><tr><th>模型策略</th><th class="num">MAE</th><th class="num">RMSE</th><th class="num">R²</th><th class="num">合格率</th><th class="num">权重</th></tr></thead>
               <tbody id="evalModelsTbody"></tbody>
             </table>
+          </div>
+        </section>
+
+        <section class="panel">
+          <div class="panel-head">
+            <h2>误差诊断与合格率</h2>
+            <div class="seg-group" id="evalDiagSeg">
+              <button type="button" class="seg-btn active" data-dg="scatter">散点图</button>
+              <button type="button" class="seg-btn" data-dg="residual">残差图</button>
+            </div>
+          </div>
+          <div class="visual-row-2" style="flex:1 1 auto">
+            <div class="sub-card-box" style="flex:1.45 1 0">
+              <h3 id="evalDiagTitle">预测 vs 实测相关性 (y=x)</h3>
+              <svg class="chart-svg" id="evalDiagSvg"></svg>
+            </div>
+            <div class="sub-card-box" style="flex:0.65 1 0">
+              <h3><span>集成合格率</span><span class="num">R² ${num(em.r2, 3)}</span></h3>
+              <svg class="chart-svg" id="evalGaugeSvg"></svg>
+            </div>
           </div>
         </section>
 
@@ -275,12 +276,12 @@
               <tbody>
                 ${evaluations
                   .map(
-                    (e) => `<tr>
-                      <td class="num">${esc(e.run_id)}</td>
+                    (e) => `<tr title="${esc(e.run_id)}">
+                      <td class="num">${esc(String(e.run_id || "").slice(-11))}</td>
                       <td>${esc(t(`horizon.${e.horizon}`))}</td>
                       <td class="num">${e.sample_count ?? 0}</td>
-                      <td class="num">${e.mae != null ? num(e.mae, 3) : "—"}</td>
-                      <td class="num">${e.rmse != null ? num(e.rmse, 3) : "—"}</td>
+                      <td class="num">${e.mae != null ? num(e.mae, 2) : "—"}</td>
+                      <td class="num">${e.rmse != null ? num(e.rmse, 2) : "—"}</td>
                       <td>${U().statusPill(e.status)}</td>
                       <td><button type="button" class="btn-link" data-reval="${esc(e.run_id)}">重评</button></td>
                     </tr>`
@@ -305,22 +306,20 @@
       document.getElementById("evalModelsTbody").innerHTML =
         models
           .map(
-            (m) => `<tr>
+            (m) => `<tr title="BIAS ${num(m.metrics?.bias, 3)}">
               <td><b>${esc(m.name)}</b></td>
               <td class="num">${num(m.metrics?.mae, 3)}</td>
               <td class="num">${num(m.metrics?.rmse, 3)}</td>
-              <td class="num">${num(m.metrics?.bias, 3)}</td>
               <td class="num">${num(m.metrics?.r2, 3)}</td>
               <td class="num">${num(m.metrics?.pass_rate, 1)}%</td>
-              <td class="cell-inline-host"><input type="number" step="0.05" min="0" max="1" class="cell-inline-control num" data-ws="${esc(m.strategy)}" value="${Number(m.weight || 0).toFixed(2)}"></td>
+              <td class="cell-inline-host"><input type="number" step="0.01" min="0" max="1" class="cell-inline-control num" data-ws="${esc(m.strategy)}" value="${Number(m.weight || 0).toFixed(2)}"></td>
             </tr>`
           )
           .join("") +
-        `<tr class="selected">
-          <td><b>★ ${esc(ens.name || "多模型加权平均集成")}</b></td>
+        `<tr class="selected" title="BIAS ${num(ens.metrics?.bias, 3)}">
+          <td><b>★ ${esc(ens.name || "多模型加权集成")}</b></td>
           <td class="num"><b>${num(ens.metrics?.mae, 3)}</b></td>
           <td class="num"><b>${num(ens.metrics?.rmse, 3)}</b></td>
-          <td class="num">${num(ens.metrics?.bias, 3)}</td>
           <td class="num"><b>${num(ens.metrics?.r2, 3)}</b></td>
           <td class="num"><b>${num(ens.metrics?.pass_rate, 1)}%</b></td>
           <td class="num"><b>1.00</b></td>

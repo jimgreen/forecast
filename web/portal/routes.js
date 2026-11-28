@@ -9,16 +9,17 @@
   ];
 
   /* ctxMode:
-   *  - "none"          : 隐藏全局 contextBar，页面独立简洁控制
-   *  - "point_only"    : 仅显示当前域点位选择器
-   *  - "point_horizon" : 显示当前域点位选择器 + 预测周期选择器
+   *  - "none"          : 隐藏上下文栏（仅全局系统设置与运行日志）
+   *  - "domain_only"   : 左侧固定三域切换器，右侧不额外渲染全局控件
+   *  - "point_only"    : 左侧三域切换器 + 右侧当前域点位选择器
+   *  - "point_horizon" : 左侧三域切换器 + 右侧当前域点位与周期选择器
    */
   const MAIN_NAV = [
-    { group: "core", path: "/home", id: "home", icon: "home", label: "预测总览", ctxMode: "none" },
-    { group: "core", path: "/data-sources", id: "datasources", icon: "datasources", label: "数据源", ctxMode: "none" },
-    { group: "core", path: "/points", id: "points", icon: "points", label: "预测点", ctxMode: "none" },
+    { group: "core", path: "/home", id: "home", icon: "home", label: "预测总览", ctxMode: "domain_only" },
+    { group: "core", path: "/data-sources", id: "datasources", icon: "datasources", label: "数据源", ctxMode: "domain_only" },
+    { group: "core", path: "/points", id: "points", icon: "points", label: "预测点", ctxMode: "domain_only" },
     { group: "core", path: "/training", id: "training", icon: "training", label: "模型训练", ctxMode: "point_horizon" },
-    { group: "core", path: "/launch", id: "launch", icon: "launch", label: "算法启动", ctxMode: "none" },
+    { group: "core", path: "/launch", id: "launch", icon: "launch", label: "算法启动", ctxMode: "domain_only" },
     { group: "analytics", path: "/realtime-monitor", id: "monitor", icon: "monitor", label: "预测监视", ctxMode: "point_only" },
     { group: "analytics", path: "/stats", id: "stats", icon: "stats", label: "周期统计", ctxMode: "point_only" },
     { group: "analytics", path: "/evaluation", id: "evaluation", icon: "evaluation", label: "精度评价", ctxMode: "point_horizon" },

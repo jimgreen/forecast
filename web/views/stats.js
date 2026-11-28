@@ -294,6 +294,7 @@
       horizon: statsState.horizon,
     });
     const data = await api.get(`/api/period-stats?${qs}`);
+    if (ctx.isStale && ctx.isStale()) return;
     const buckets = data.buckets || [];
     const sum = data.summary || {};
     const om = sum.metrics || {};
@@ -361,56 +362,50 @@
 
           <section class="panel">
             <div class="panel-head">
-              <h2>周期合格率 & 分时段误差分布</h2>
+              <h2>周期合格率与拟合度</h2>
               <span class="pill ok">nMAE ${num(om.nmae, 2)}%</span>
             </div>
-            <div class="visual-row-2" style="flex:0 0 112px">
+            <div class="visual-row-2" style="flex:1 1 auto">
               <div class="sub-card-box"><h3>周期总合格率</h3><svg class="chart-svg" id="psPassGauge"></svg></div>
               <div class="sub-card-box"><h3>周期拟合度 R²</h3><svg class="chart-svg" id="psR2Gauge"></svg></div>
             </div>
-            <div class="sub-card-box" style="margin-top:6px;flex:1 1 auto">
-              <h3>各${bucketColTitle}偏差残差分布 (预测 - 实时)</h3>
-              <svg class="chart-svg" id="psResidualChart"></svg>
-            </div>
           </section>
 
-          <section class="panel span-2-col">
+          <section class="panel">
             <div class="panel-head">
-              <h2>${esc(granTitle)} 全维统计与误差明细表（实时 vs 预测）</h2>
-              <span class="pill accent">${buckets.length} 个统计分桶${sum.actual_kwh != null ? ` · 实时 ${num(sum.actual_kwh, 0)} kWh / 预测 ${num(sum.pred_kwh, 0)} kWh` : ""}</span>
+              <h2>各${bucketColTitle}偏差残差分布 (预测 - 实时)</h2>
+              <span class="pill">BIAS ${num(om.bias, 3)} ${esc(unit)}</span>
+            </div>
+            <svg class="chart-svg" id="psResidualChart"></svg>
+          </section>
+
+          <section class="panel">
+            <div class="panel-head">
+              <h2>${esc(granTitle)} 统计明细</h2>
+              <span class="pill accent">${buckets.length} 桶${sum.actual_kwh != null ? ` · ${num(sum.actual_kwh, 0)} kWh` : ""}</span>
             </div>
             <div class="table-wrap">
               <table class="data-table">
                 <thead>
                   <tr>
                     <th>${bucketColTitle}</th>
-                    <th class="num">实时均值</th>
-                    <th class="num">预测均值</th>
-                    <th class="num">实时峰值</th>
-                    <th class="num">预测峰值</th>
-                    <th class="num">偏差 BIAS</th>
+                    <th class="num">实时均</th>
+                    <th class="num">预测均</th>
+                    <th class="num">BIAS</th>
                     <th class="num">MAE</th>
-                    <th class="num">RMSE</th>
-                    <th class="num">nMAE%</th>
-                    <th class="num">R²</th>
                     <th class="num">合格率</th>
                   </tr>
                 </thead>
                 <tbody>
                   ${buckets
                     .map(
-                      (b) => `<tr>
+                      (b) => `<tr title="峰 ${num(b.actual_max, 2)}/${num(b.pred_max, 2)} · RMSE ${num(b.rmse, 3)} · R² ${num(b.r2, 3)}">
                         <td class="num"><b>${esc(b.bucket)}</b></td>
                         <td class="num" style="color:var(--ok)"><b>${num(b.actual_avg, 2)}</b></td>
                         <td class="num" style="color:var(--accent)">${num(b.pred_avg, 2)}</td>
-                        <td class="num">${num(b.actual_max, 2)}</td>
-                        <td class="num">${num(b.pred_max, 2)}</td>
-                        <td class="num">${num(b.bias, 3)}</td>
-                        <td class="num"><b>${num(b.mae, 3)}</b></td>
-                        <td class="num">${num(b.rmse, 3)}</td>
-                        <td class="num">${num(b.nmae, 1)}%</td>
-                        <td class="num">${num(b.r2, 3)}</td>
-                        <td class="num"><span class="pill ${(b.pass_rate ?? 0) >= 85 ? "ok" : "warn"}">${num(b.pass_rate, 1)}%</span></td>
+                        <td class="num">${num(b.bias, 2)}</td>
+                        <td class="num"><b>${num(b.mae, 2)}</b></td>
+                        <td class="num"><span class="pill ${(b.pass_rate ?? 0) >= 85 ? "ok" : "warn"}">${num(b.pass_rate, 0)}%</span></td>
                       </tr>`
                     )
                     .join("")}

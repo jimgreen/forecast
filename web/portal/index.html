@@ -56,17 +56,9 @@
     </div>
 
     <div class="bridge-crest">
-      <div class="domain-switcher" id="globalDomainSwitcher" role="tablist" aria-label="预测业务域切换">
-        <button type="button" class="dom-tab" data-domain-switch="weather" role="tab" aria-selected="false">
-          <i class="dom-dot weather"></i><span>气象预测</span>
-        </button>
-        <button type="button" class="dom-tab active" data-domain-switch="renewable" role="tab" aria-selected="true">
-          <i class="dom-dot renewable"></i><span>新能源预测</span>
-        </button>
-        <button type="button" class="dom-tab" data-domain-switch="load" role="tab" aria-selected="false">
-          <i class="dom-dot load"></i><span>负荷预测</span>
-        </button>
-      </div>
+      <span class="crest-wing left" aria-hidden="true"></span>
+      <strong data-i18n="app.subtitle">南极考察站高比例新能源预测平台</strong>
+      <span class="crest-wing right" aria-hidden="true"></span>
     </div>
 
     <div class="header-tools">
@@ -129,7 +121,20 @@
 
     <main class="workbench-content" id="workbenchContent" tabindex="-1">
       <div class="context-bar" id="contextBar">
-        <div class="context-tabs" id="contextTabs"></div>
+        <div class="context-tabs" id="contextTabs">
+          <div class="domain-switcher" id="globalDomainSwitcher" role="tablist" aria-label="预测业务域切换">
+            <button type="button" class="dom-tab" data-domain-switch="weather" role="tab" aria-selected="false">
+              <i class="dom-dot weather"></i><span>气象预测</span>
+            </button>
+            <button type="button" class="dom-tab active" data-domain-switch="renewable" role="tab" aria-selected="true">
+              <i class="dom-dot renewable"></i><span>新能源预测</span>
+            </button>
+            <button type="button" class="dom-tab" data-domain-switch="load" role="tab" aria-selected="false">
+              <i class="dom-dot load"></i><span>负荷预测</span>
+            </button>
+          </div>
+          <span class="ctx-db-tag" id="ctxDbTag">renewgen.db</span>
+        </div>
         <div class="context-controls" id="contextControls"></div>
       </div>
       <div class="kpi-strip" id="kpiStrip"></div>

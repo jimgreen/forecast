@@ -105,30 +105,25 @@
     const stage = document.getElementById("viewStage");
     const p = C().palette();
 
-    // 公共顶部单行极简工具栏（最多 3 个控件：点位选择、当日/次日、只读输入来源）
-    const weatherInputBadge =
-      domain !== "weather"
-        ? `<div class="hero-kpi-cell"><span>气象输入</span><strong>${esc(activePt?.weather_point_id || data.weather_point_id || "P008")}</strong></div>`
-        : `<div class="hero-kpi-cell"><span>数据仓</span><strong style="color:var(--chart-c1)">weather.db</strong></div>`;
-
-    const topBarHtml = `
-      <div class="hero-kpi-strip">
-        <div class="hero-strip-left">
-          <div class="hero-kpi-cell"><span class="ctx-domain-pill ${esc(domain)}">${esc(domainMeta.label)}</span></div>
-          <div class="hero-kpi-cell"><span>调度日</span><strong style="color:var(--accent)">${esc(dayLabel)}</strong></div>
-          ${weatherInputBadge}
+    // 将预测总览的简洁控件直接渲染进上下文栏右侧，彻底省去重复顶栏
+    const ctxControls = document.getElementById("contextControls");
+    if (ctxControls) {
+      const wxChip = domain !== "weather"
+        ? `<span class="pill" style="margin-right:2px">气象输入 ${esc(activePt?.weather_point_id || data.weather_point_id || "P008")}</span>`
+        : "";
+      ctxControls.innerHTML = `
+        <span class="pill accent">${esc(dayLabel)}</span>
+        ${wxChip}
+        <select id="homePtSel" class="ctrl" style="width:196px" aria-label="预测点位">
+          ${pts.map((pt) => `<option value="${esc(pt.id)}" ${pt.id === pointId ? "selected" : ""}>${esc(pt.id)} · ${esc(pt.name)}</option>`).join("")}
+        </select>
+        <div class="seg-group" id="homeDaySeg">
+          <button type="button" class="seg-btn ${homeState.dayMode === "today" ? "active" : ""}" data-hday="today">当日</button>
+          <button type="button" class="seg-btn ${homeState.dayMode === "tomorrow" ? "active" : ""}" data-hday="tomorrow">次日</button>
         </div>
-        <div class="hero-strip-actions">
-          <select id="homePtSel" class="ctrl" style="width:200px;height:26px" aria-label="预测点位">
-            ${pts.map((pt) => `<option value="${esc(pt.id)}" ${pt.id === pointId ? "selected" : ""}>${esc(pt.id)} · ${esc(pt.name)}</option>`).join("")}
-          </select>
-          <div class="seg-group" id="homeDaySeg">
-            <button type="button" class="seg-btn ${homeState.dayMode === "today" ? "active" : ""}" data-hday="today">当日</button>
-            <button type="button" class="seg-btn ${homeState.dayMode === "tomorrow" ? "active" : ""}" data-hday="tomorrow">次日</button>
-          </div>
-        </div>
-      </div>
-    `;
+      `;
+    }
+    const topBarHtml = "";
 
     if (domain === "weather") {
       // ==================== 1. 气象预测总览（零功率、纯气象） ====================
@@ -465,7 +460,7 @@
       state.selectedPointByDomain[domain] = e.target.value;
       renderDomainHome(ctx);
     });
-    stage.querySelectorAll("#homeDaySeg [data-hday]").forEach((btn) => {
+    document.querySelectorAll("#homeDaySeg [data-hday]").forEach((btn) => {
       btn.addEventListener("click", () => {
         homeState.dayMode = btn.dataset.hday;
         renderDomainHome(ctx);
