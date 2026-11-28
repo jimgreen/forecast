@@ -511,27 +511,30 @@
         return `${p.id} · ${num(p.load_capacity_kw, 0)} kW · ${countDomainDevices(p)}台`;
       };
 
-      const renderPointItem = (node) => {
+      const renderPointItem = (node, idx, total) => {
         const isSel = node.id === selId;
         const scopeCls = domain === "weather" ? "grid" : (node.scope_level || "grid");
+        const isLast = idx === total - 1;
         return `
-          <div class="pt-tree-row ${isSel ? "is-selected" : ""} ${node.enabled === false ? "is-disabled" : ""}" data-tree-pt="${esc(node.id)}">
-            <div class="pt-tree-line1">
-              <span class="pt-tree-dot scope-${esc(scopeCls)}"></span>
-              <span class="pt-tree-name">${esc(node.name)}</span>
-            </div>
-            <div class="pt-tree-line2">
-              <small class="pt-tree-meta">${esc(subMetaText(node))}</small>
-              <span class="pt-tree-ops">
-                <button type="button" class="pt-tree-op" data-edit-pt="${esc(node.id)}" title="编辑 ${esc(node.id)}">✎</button>
-                <button type="button" class="pt-tree-op danger" data-del-pt="${esc(node.id)}" title="删除 ${esc(node.id)}">×</button>
-              </span>
+          <div class="pt-tree-leaf ${isLast ? "is-last" : ""}" role="treeitem" aria-selected="${isSel ? "true" : "false"}">
+            <div class="pt-tree-row ${isSel ? "is-selected" : ""} ${node.enabled === false ? "is-disabled" : ""}" data-tree-pt="${esc(node.id)}">
+              <div class="pt-tree-line1">
+                <span class="pt-tree-dot scope-${esc(scopeCls)}"></span>
+                <span class="pt-tree-name">${esc(node.name)}</span>
+              </div>
+              <div class="pt-tree-line2">
+                <small class="pt-tree-meta">${esc(subMetaText(node))}</small>
+                <span class="pt-tree-ops">
+                  <button type="button" class="pt-tree-op" data-edit-pt="${esc(node.id)}" title="编辑 ${esc(node.id)}">✎</button>
+                  <button type="button" class="pt-tree-op danger" data-del-pt="${esc(node.id)}" title="删除 ${esc(node.id)}">×</button>
+                </span>
+              </div>
             </div>
           </div>
         `;
       };
 
-      return scopeGroupDefs
+      return `<div class="pt-tree-root" role="tree">${scopeGroupDefs
         .map((grp) => {
           const items =
             domain === "weather"
@@ -539,20 +542,20 @@
               : filtered.filter((p) => (p.scope_level || "grid") === grp.id);
           if (needle && !items.length) return "";
           return `
-            <details class="pt-tree-group" open>
+            <details class="pt-tree-group" open role="treeitem" aria-expanded="true">
               <summary class="pt-tree-group-head">
                 <span class="pt-tree-dot scope-${esc(grp.dot)}"></span>
                 <span class="pt-tree-group-title">${esc(grp.label)}</span>
                 <span class="pt-tree-group-cnt">${items.length}</span>
                 <button type="button" class="pt-tree-op pt-grp-add" data-tree-add-scope="${esc(grp.scope)}" title="新增${esc(grp.label)}点位">＋</button>
               </summary>
-              <div class="pt-tree-group-items">
-                ${items.map(renderPointItem).join("") || `<div class="dev-empty-row">暂无点位</div>`}
+              <div class="pt-tree-group-items" role="group">
+                ${items.map((node, i) => renderPointItem(node, i, items.length)).join("") || `<div class="pt-tree-empty">暂无点位</div>`}
               </div>
             </details>
           `;
         })
-        .join("");
+        .join("")}</div>`;
     };
 
     const distToBase = activePt ? Math.round(geoDistanceMeters(-74.9369, 163.7145, Number(activePt.lat || -74.9369), Number(activePt.lon || 163.7145))) : 0;
