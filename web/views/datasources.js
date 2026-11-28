@@ -249,10 +249,10 @@
       }));
 
       U().renderKpiStrip([
-        { label: "数据域", value: "气象 · weather.db", tone: "accent" },
-        { label: "气象点位", value: `${pointId} · ${state.pointName(pointId)}` },
-        { label: "启用的 NWP 源", value: `${sources.filter((s) => s.enabled).length}/${sources.length}`, tone: "ok" },
-        { label: "多源融合 MAE", value: num(cmp.metrics?.nwp_fused?.mae, 2), unit: cmp.unit || "" },
+        { label: "库", value: "weather.db", tone: "accent" },
+        { label: "点位", value: `${pointId} · ${state.pointName(pointId)}` },
+        { label: "NWP 源", value: `${sources.filter((s) => s.enabled).length}/${sources.length}`, tone: "ok" },
+        { label: "融合 MAE", value: num(cmp.metrics?.nwp_fused?.mae, 2), unit: cmp.unit || "" },
       ]);
 
       stage.innerHTML = `
@@ -345,10 +345,10 @@
           }));
 
       U().renderKpiStrip([
-        { label: "数据域", value: "气象 · weather.db", tone: "accent" },
+        { label: "库", value: "weather.db", tone: "accent" },
         { label: "观测站", value: `${pointId} · ${state.pointName(pointId)}` },
-        { label: "本地实测记录", value: String(mw.summary?.sample_count ?? rows.length), tone: "ok" },
-        { label: "实测修正 MAE", value: num(mw.compare_metrics?.local_model?.mae, 2), unit: mw.unit || "" },
+        { label: "实测记录", value: String(mw.summary?.sample_count ?? rows.length), tone: "ok" },
+        { label: "修正 MAE", value: num(mw.compare_metrics?.local_model?.mae, 2), unit: mw.unit || "" },
       ]);
 
       stage.innerHTML = `
@@ -442,10 +442,10 @@
         }));
 
     U().renderKpiStrip([
-      { label: "数据域", value: `${domainMeta.shortLabel} · ${domainMeta.dbName}`, tone: "accent" },
-      { label: "数据点位", value: `${pointId} · ${state.pointName(pointId)}` },
+      { label: "库", value: domainMeta.dbName, tone: "accent" },
+      { label: "点位", value: `${pointId} · ${state.pointName(pointId)}` },
       { label: "样本点数", value: String(rows.length), tone: "ok" },
-      { label: "数据源表", value: domain === "load" ? "load_measurements" : "renewgen_measurements" },
+      { label: "表", value: domain === "load" ? "load_measurements" : "renewgen_measurements" },
     ]);
 
     const stage = document.getElementById("viewStage");

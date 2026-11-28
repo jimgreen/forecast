@@ -381,16 +381,13 @@
     }
 
     const ctxBar = document.getElementById("contextBar");
-    const ctxMode = route.ctxMode || "none";
-    if (ctxMode === "none") {
-      if (ctxBar) ctxBar.hidden = true;
-      return;
-    }
-    if (ctxBar) ctxBar.hidden = false;
-
+    const tabsEl = document.getElementById("contextTabs");
     const ctrlEl = document.getElementById("contextControls");
-    if (ctxMode === "domain_only") {
-      ctrlEl.innerHTML = "";
+    const ctxMode = route.ctxMode || "none";
+    if (ctxBar) ctxBar.hidden = false;
+    if (tabsEl) tabsEl.hidden = ctxMode === "none";
+    if (ctxMode === "none" || ctxMode === "domain_only") {
+      if (ctrlEl) ctrlEl.innerHTML = "";
       return;
     }
 

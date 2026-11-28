@@ -35,8 +35,8 @@
     const visiblePoints = scopeFilter === "all" ? domainPoints : domainPoints.filter((p) => (p.scope_level || "grid") === scopeFilter);
 
     const kpis = [
-      { label: "当前业务域", value: domainMeta.label, tone: "accent" },
-      { label: `${domainMeta.shortLabel}点位总数`, value: `${domainPoints.filter((p) => p.enabled).length}/${domainPoints.length}`, tone: "ok" },
+      { label: "库", value: domainMeta.dbName, tone: "accent" },
+      { label: `${domainMeta.shortLabel}点位`, value: `${domainPoints.filter((p) => p.enabled).length}/${domainPoints.length}`, tone: "ok" },
     ];
     if (domain === "renewable") {
       const totalPv = domainPoints.reduce((s, p) => s + Number(p.pv || 0), 0);
@@ -294,9 +294,9 @@
     const schedules = (schRes.schedules || []).filter((s) => s.forecast_kind === backendKind || s.forecast_kind === "combined");
 
     U().renderKpiStrip([
-      { label: "当前业务域", value: domainMeta.label, tone: "accent" },
-      { label: `可启动${domainMeta.shortLabel}点`, value: String(enabledPts.length), tone: "ok" },
-      { label: "近期执行次数", value: String(runs.length) },
+      { label: "库", value: domainMeta.dbName, tone: "accent" },
+      { label: `可启动点位`, value: String(enabledPts.length), tone: "ok" },
+      { label: "近期执行", value: String(runs.length) },
       { label: "定时计划", value: `${schedules.filter((s) => s.enabled).length}/${schedules.length}` },
     ]);
 

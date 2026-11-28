@@ -637,28 +637,29 @@ body.layout-resizing {
   opacity: 0.65;
 }
 
-/* 顶部单行上下文工具栏（子页签 + 筛选 + 操作整合为 1 行） */
+/* 顶部单行上下文工具栏（三域切换 + 核心摘要指标 + 右侧控件合并为 1 行） */
 .context-bar {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  min-height: 34px;
+  min-height: 36px;
   padding: 3px 8px;
   background: var(--bg-surface);
   border: var(--border);
   border-radius: var(--radius-card);
   flex-shrink: 0;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
+  overflow: hidden;
 }
 
 .context-tabs {
   display: inline-flex;
   align-items: center;
-  gap: 3px;
-  min-width: 0;
-  flex-wrap: wrap;
+  gap: 4px;
+  flex-shrink: 0;
 }
+.context-tabs[hidden] { display: none; }
 
 .ctx-tab {
   display: inline-flex;
@@ -727,15 +728,21 @@ body.layout-resizing {
 .kpi-strip {
   display: flex;
   align-items: center;
-  min-height: 34px;
-  padding: 4px 10px;
-  background: var(--bg-surface);
-  border: var(--border);
-  border-radius: var(--radius-card);
-  flex-shrink: 0;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 26px;
+  padding: 0 4px;
+  background: transparent !important;
+  border: 0 !important;
+  border-radius: 0;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
   overflow-x: auto;
+  scrollbar-width: none;
   gap: 0;
 }
+.kpi-strip::-webkit-scrollbar { display: none; }
+.kpi-strip[hidden] { display: none; }
 
 .kpi-item {
   display: inline-flex;
