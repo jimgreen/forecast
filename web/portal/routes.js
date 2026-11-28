@@ -16,7 +16,6 @@
    */
   const MAIN_NAV = [
     { group: "core", path: "/home", id: "home", icon: "home", label: "预测总览", ctxMode: "domain_only" },
-    { group: "core", path: "/data-sources", id: "datasources", icon: "datasources", label: "数据源", ctxMode: "domain_only" },
     { group: "core", path: "/points", id: "points", icon: "points", label: "预测点", ctxMode: "domain_only" },
     { group: "core", path: "/training", id: "training", icon: "training", label: "模型训练", ctxMode: "point_horizon" },
     { group: "core", path: "/launch", id: "launch", icon: "launch", label: "算法启动", ctxMode: "domain_only" },
@@ -32,20 +31,21 @@
     ROUTE_MAP.set(item.path, { ...item, routePath: item.path });
   }
 
-  // 完整向后兼容既有全部旧路由，统一收敛到独立模块页面
+  // 完整向后兼容既有全部旧路由，原 /data-sources* 统一收敛至 /points 对应子标签
   const LEGACY_MAP = {
     "/": "/home",
     "/system": "/home",
     "/week-ahead": "/home",
     "/day-ahead": "/home",
     "/intraday": "/home",
-    "/data-sources/overview": "/data-sources",
-    "/data-sources/nwp/overview": "/data-sources",
-    "/data-sources/nwp": "/data-sources",
-    "/data-sources/micro/overview": "/data-sources",
-    "/data-sources/micro": "/data-sources",
-    "/data-sources/history/overview": "/data-sources",
-    "/data-sources/history": "/data-sources",
+    "/data-sources": "/points",
+    "/data-sources/overview": "/points",
+    "/data-sources/nwp/overview": "/points",
+    "/data-sources/nwp": "/points",
+    "/data-sources/micro/overview": "/points",
+    "/data-sources/micro": "/points",
+    "/data-sources/history/overview": "/points",
+    "/data-sources/history": "/points",
     "/points/overview": "/points",
     "/training/overview": "/training",
     "/launch/overview": "/launch",
@@ -63,7 +63,7 @@
     "/web/results.html": "/realtime-monitor",
     "/web/evaluation.html": "/evaluation",
     "/web/system-settings.html": "/settings",
-    "/web/nwp-config.html": "/data-sources",
+    "/web/nwp-config.html": "/points",
   };
 
   function resolveRoute(pathname, search = "") {
@@ -71,10 +71,16 @@
     if (clean === "/realtime-monitor" && search) {
       const tab = new URLSearchParams(search).get("tab");
       if (tab === "stats") return ROUTE_MAP.get("/stats");
-      if (tab === "nwp") return ROUTE_MAP.get("/data-sources");
+      if (tab === "nwp") return { ...ROUTE_MAP.get("/points"), initialPointsTab: "nwp" };
+    }
+    if (clean.startsWith("/data-sources") || clean === "/web/nwp-config.html") {
+      const initialPointsTab =
+        clean.includes("/micro") || clean.includes("/history") ? "history" : "nwp";
+      return { ...ROUTE_MAP.get("/points"), initialPointsTab };
     }
     if (ROUTE_MAP.has(clean)) return ROUTE_MAP.get(clean);
-    if (LEGACY_MAP[clean]) return ROUTE_MAP.get(LEGACY_MAP[clean]);
+    const mapped = LEGACY_MAP[clean];
+    if (mapped && ROUTE_MAP.has(mapped)) return ROUTE_MAP.get(mapped);
     return ROUTE_MAP.get("/home");
   }
 

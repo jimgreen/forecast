@@ -657,6 +657,237 @@
     });
   }
 
+  /**
+   * 嵌入式单点数据面板（集成在「预测点」下方工作区，直接锁定上方选中的预测点，零重复选点）：
+   * - mode === "nwp"     : 仅气象预测域，多源 NWP 预报拉取 + 曲线/小时×分钟矩阵编辑
+   * - mode === "history" : 气象/新能源/负荷全三域，当前预测点绑定的 SAMP 历史实测曲线/小时×分钟矩阵编辑
+   */
+  async function renderEmbeddedPointDataPanel({ host, ctx, point, mode = "history" }) {
+    if (!host) return;
+    if (!point) {
+      host.innerHTML = `<section class="panel" style="flex:1 1 0;min-height:0;display:grid;place-items:center;color:var(--text-secondary)">请先在上方选择预测点</section>`;
+      return;
+    }
+    const { api, domain, domainMeta, toast } = ctx;
+    const pointId = point.id;
+    const sampTag = point.samp_point_id || `samp_${domain}_${pointId.toLowerCase()}`;
+
+    if (domain === "weather" && mode === "nwp") {
+      const [cmp, cfgRes] = await Promise.all([
+        api.get(`/api/nwp-compare?point_id=${encodeURIComponent(pointId)}&horizon=${encodeURIComponent(dsState.horizon)}&metric=${encodeURIComponent(dsState.nwpMetric)}`),
+        api.get("/api/nwp-sources"),
+      ]);
+      if (ctx.isStale?.()) return;
+      const sources = cfgRes.sources || [];
+      if (sources.length && !sources.some((s) => s.source_id === dsState.nwpSource)) {
+        dsState.nwpSource = sources[0].source_id;
+      }
+      const rows = (cmp.series || []).slice(0, 96).map((r) => ({
+        timestamp: r.timestamp,
+        [dsState.nwpMetric]: Number(r[dsState.nwpSource] ?? r.nwp_fused ?? 0),
+        wind_speed_mps: dsState.nwpMetric === "wind_speed_mps" ? Number(r[dsState.nwpSource] ?? r.nwp_fused ?? 0) : null,
+        temperature_c: dsState.nwpMetric === "temperature_c" ? Number(r[dsState.nwpSource] ?? r.nwp_fused ?? 0) : null,
+        solar_radiation_wm2: dsState.nwpMetric === "solar_radiation_wm2" ? Number(r[dsState.nwpSource] ?? r.nwp_fused ?? 0) : null,
+      }));
+
+      host.innerHTML = `
+        <section class="panel embedded-data-panel">
+          <div class="embedded-data-controls">
+            <div class="embedded-data-controls-left">
+              <span class="pill accent">${esc(pointId)} · ${esc(point.name)}</span>
+              <select id="embNwpSrcSel" class="ctrl" style="width:160px">
+                ${sources.map((s) => `<option value="${esc(s.source_id)}" ${s.source_id === dsState.nwpSource ? "selected" : ""}>${esc(s.name)}</option>`).join("")}
+              </select>
+              <div class="seg-group" id="embNwpMetricSeg">
+                <button type="button" class="seg-btn ${dsState.nwpMetric === "wind_speed_mps" ? "active" : ""}" data-em="wind_speed_mps">风速</button>
+                <button type="button" class="seg-btn ${dsState.nwpMetric === "temperature_c" ? "active" : ""}" data-em="temperature_c">气温</button>
+                <button type="button" class="seg-btn ${dsState.nwpMetric === "solar_radiation_wm2" ? "active" : ""}" data-em="solar_radiation_wm2">辐射</button>
+              </div>
+              <span class="pill">NWP 源 ${sources.filter((s) => s.enabled).length}/${sources.length}</span>
+            </div>
+            <button type="button" class="btn btn-primary" id="embNwpFetchBtn">⚡ 拉取多源 NWP</button>
+          </div>
+          <div id="embCurveEditorHost" style="display:flex;flex:1 1 0;min-height:0"></div>
+        </section>
+      `;
+
+      mountCurveEditor({
+        container: host.querySelector("#embCurveEditorHost"),
+        rows,
+        valueKey: dsState.nwpMetric,
+        color: C().palette().c1,
+        title: `NWP 预报编辑 (${dsState.nwpSource})`,
+        badge: "weather.db · nwp_forecasts",
+        toast,
+        onSave: async (edited) => {
+          const issuedAt = new Date().toISOString();
+          const payloadRows = edited.map((r) => ({
+            source_id: dsState.nwpSource,
+            point_id: pointId,
+            issued_at_utc: issuedAt,
+            target_time_utc: r.timestamp,
+            horizon: dsState.horizon,
+            [dsState.nwpMetric]: Number(r[dsState.nwpMetric]),
+            quality_score: 0.96,
+          }));
+          await api.post("/api/nwp-forecasts", { rows: payloadRows });
+          toast(`已保存 ${payloadRows.length} 条 NWP 数据至 weather.db`, "ok");
+        },
+      });
+
+      host.querySelector("#embNwpSrcSel")?.addEventListener("change", (e) => {
+        dsState.nwpSource = e.target.value;
+        renderEmbeddedPointDataPanel({ host, ctx, point, mode });
+      });
+      host.querySelectorAll("#embNwpMetricSeg [data-em]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          dsState.nwpMetric = btn.dataset.em;
+          renderEmbeddedPointDataPanel({ host, ctx, point, mode });
+        });
+      });
+      host.querySelector("#embNwpFetchBtn")?.addEventListener("click", async (e) => {
+        e.currentTarget.disabled = true;
+        try {
+          await api.post("/api/nwp-fetch", { point_id: pointId, horizon: dsState.horizon });
+          toast("已拉取最新多源 NWP 并入库 weather.db", "ok");
+          renderEmbeddedPointDataPanel({ host, ctx, point, mode });
+        } catch (err) {
+          toast(err.message, "error");
+        } finally {
+          e.currentTarget.disabled = false;
+        }
+      });
+      return;
+    }
+
+    // 历史实测（SAMP 绑定数据源）：气象 / 新能源 / 负荷全三域统一入口
+    if (domain === "weather") {
+      const mw = await api.get(`/api/micro-weather?point_id=${encodeURIComponent(pointId)}&horizon=${encodeURIComponent(dsState.horizon)}&metric=${encodeURIComponent(dsState.microMetric)}`);
+      if (ctx.isStale?.()) return;
+      const obsList = mw.observations || [];
+      const cmpList = mw.compare_series || [];
+      const rows = obsList.length
+        ? obsList.slice(-96).map((r) => ({
+            timestamp: r.timestamp_utc || r.timestamp,
+            [dsState.microMetric]: Number(r[dsState.microMetric] ?? 0),
+          }))
+        : cmpList.slice(0, 96).map((r) => ({
+            timestamp: r.timestamp,
+            [dsState.microMetric]: Number(r.actual ?? r.local_model ?? 0),
+          }));
+
+      host.innerHTML = `
+        <section class="panel embedded-data-panel">
+          <div class="embedded-data-controls">
+            <div class="embedded-data-controls-left">
+              <span class="pill accent">${esc(pointId)} · ${esc(point.name)}</span>
+              <span class="pill mono">SAMP: ${esc(sampTag)}</span>
+              <div class="seg-group" id="embMicroMetricSeg">
+                <button type="button" class="seg-btn ${dsState.microMetric === "wind_speed_mps" ? "active" : ""}" data-emm="wind_speed_mps">风速</button>
+                <button type="button" class="seg-btn ${dsState.microMetric === "temperature_c" ? "active" : ""}" data-emm="temperature_c">气温</button>
+                <button type="button" class="seg-btn ${dsState.microMetric === "solar_radiation_wm2" ? "active" : ""}" data-emm="solar_radiation_wm2">辐射</button>
+              </div>
+            </div>
+            <span class="pill ok">weather.db · weather_observations (${rows.length} 点)</span>
+          </div>
+          <div id="embCurveEditorHost" style="display:flex;flex:1 1 0;min-height:0"></div>
+        </section>
+      `;
+
+      mountCurveEditor({
+        container: host.querySelector("#embCurveEditorHost"),
+        rows,
+        valueKey: dsState.microMetric,
+        color: C().palette().ok,
+        title: `气象历史实测编辑 (${METRIC_BOUNDS[dsState.microMetric]?.label || ""})`,
+        toast,
+        onSave: async (edited) => {
+          const payloadRows = edited.map((r) => ({
+            point_id: pointId,
+            timestamp_utc: r.timestamp,
+            [dsState.microMetric]: Number(r[dsState.microMetric]),
+            source: "manual_curve_edit",
+            is_realtime: 1,
+          }));
+          await api.post("/api/weather-observations", { rows: payloadRows });
+          toast(`已保存 ${payloadRows.length} 条气象实测至 weather.db`, "ok");
+        },
+      });
+
+      host.querySelectorAll("#embMicroMetricSeg [data-emm]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          dsState.microMetric = btn.dataset.emm;
+          renderEmbeddedPointDataPanel({ host, ctx, point, mode });
+        });
+      });
+      return;
+    }
+
+    // 新能源 / 负荷 历史实测（SAMP）
+    const editKey = domain === "load" ? "load_kw" : dsState.renEditKey;
+    const metricQuery = domain === "load" ? "load_kw" : (editKey === "pv_power_kw" ? "pv_power_kw" : "wind_power_kw");
+    const hc = await api.get(`/api/history-center?point_id=${encodeURIComponent(pointId)}&horizon=${encodeURIComponent(dsState.horizon)}&metric=${encodeURIComponent(metricQuery)}`);
+    if (ctx.isStale?.()) return;
+    const histList = hc.history_rows || [];
+    const cmpList = hc.compare_series || [];
+    const rows = histList.length
+      ? histList.slice(-96).map((r) => ({
+          timestamp: r.timestamp_utc || r.timestamp,
+          [editKey]: Number(r[editKey] ?? r.clean_val ?? r.raw_val ?? 0),
+        }))
+      : cmpList.slice(0, 96).map((r) => ({
+          timestamp: r.timestamp,
+          [editKey]: Number(r.actual ?? r.cleaned_pred ?? 0),
+        }));
+
+    const tableName = domain === "load" ? "load_measurements" : "renewgen_measurements";
+    host.innerHTML = `
+      <section class="panel embedded-data-panel">
+        <div class="embedded-data-controls">
+          <div class="embedded-data-controls-left">
+            <span class="pill accent">${esc(pointId)} · ${esc(point.name)}</span>
+            <span class="pill mono">SAMP: ${esc(sampTag)}</span>
+            ${domain === "renewable" ? `
+              <div class="seg-group" id="embRenKeySeg">
+                <button type="button" class="seg-btn ${editKey === "wind_power_kw" ? "active" : ""}" data-erk="wind_power_kw">风电实测</button>
+                <button type="button" class="seg-btn ${editKey === "pv_power_kw" ? "active" : ""}" data-erk="pv_power_kw">光伏实测</button>
+              </div>
+            ` : ""}
+          </div>
+          <span class="pill ok">${esc(domainMeta.dbName)} · ${tableName} (${rows.length} 点)</span>
+        </div>
+        <div id="embCurveEditorHost" style="display:flex;flex:1 1 0;min-height:0"></div>
+      </section>
+    `;
+
+    mountCurveEditor({
+      container: host.querySelector("#embCurveEditorHost"),
+      rows,
+      valueKey: editKey,
+      color: domain === "load" ? C().palette().warn : C().palette().ok,
+      title: `${METRIC_BOUNDS[editKey]?.label || "历史实测"}曲线编辑与入库`,
+      toast,
+      onSave: async (edited) => {
+        const payloadRows = edited.map((r) => ({
+          point_id: pointId,
+          timestamp_utc: r.timestamp,
+          [editKey]: Number(r[editKey]),
+          source: "manual_curve_edit",
+          is_realtime: 1,
+        }));
+        await api.post("/api/energy-measurements", { rows: payloadRows });
+        toast(`已保存 ${payloadRows.length} 条${domainMeta.shortLabel}实测至 ${domainMeta.dbName}`, "ok");
+      },
+    });
+
+    host.querySelectorAll("#embRenKeySeg [data-erk]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        dsState.renEditKey = btn.dataset.erk;
+        renderEmbeddedPointDataPanel({ host, ctx, point, mode });
+      });
+    });
+  }
+
   async function renderDomainDataSources(ctx) {
     if (ctx.domain === "weather") {
       await renderWeatherDataSources(ctx);
@@ -667,6 +898,7 @@
 
   window.ForecastDataSourcesViews = {
     renderDomainDataSources,
+    renderEmbeddedPointDataPanel,
     mountCurveEditor,
   };
 })();

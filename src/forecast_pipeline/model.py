@@ -188,6 +188,54 @@ class Ridge15MinForecaster:
             self.feature_count = x.shape[1]
         return self
 
+    def to_artifact(self) -> dict[str, object]:
+        """将当前已拟合的岭回归权重与约束导出为可落盘的 JSON 字典。"""
+        return {
+            "targets": list(self.targets),
+            "alpha": float(self.alpha),
+            "feature_count": int(self.feature_count),
+            "capacity_limits": {k: float(v) for k, v in self.capacity_limits.items()},
+            "coefficients": {k: np.asarray(v, dtype=float).tolist() for k, v in self.coefficients.items()},
+        }
+
+    @classmethod
+    def from_artifact(
+        cls,
+        artifact: Mapping[str, object],
+        *,
+        targets: tuple[str, ...] | None = None,
+        capacity_limits: Mapping[str, float] | None = None,
+    ) -> "Ridge15MinForecaster":
+        """从已保存的模型 JSON 字典恢复预测器实例，用于免重训直接推理。"""
+        raw_coefs = artifact.get("coefficients")
+        if not isinstance(raw_coefs, Mapping) or not raw_coefs:
+            raise ValueError("模型文件缺少有效权重系数 coefficients")
+        expected_feature_count = int(artifact.get("feature_count") or 0)
+        resolved_targets = tuple(targets) if targets is not None else tuple(artifact.get("targets") or raw_coefs.keys())
+        if not resolved_targets:
+            raise ValueError("模型文件未声明有效预测目标 targets")
+        parsed_coefs: dict[str, np.ndarray] = {}
+        for target in resolved_targets:
+            if target not in raw_coefs:
+                raise ValueError(f"模型文件缺少目标 {target} 的权重向量")
+            vec = np.asarray(raw_coefs[target], dtype=float)
+            if vec.ndim != 1 or len(vec) != 24:
+                raise ValueError(f"模型目标 {target} 权重维度异常: {vec.shape}，期望 (24,)")
+            if expected_feature_count and len(vec) != expected_feature_count:
+                raise ValueError(f"模型目标 {target} 权重长度与 feature_count={expected_feature_count} 不一致")
+            parsed_coefs[target] = vec
+        artifact_limits = artifact.get("capacity_limits") if isinstance(artifact.get("capacity_limits"), Mapping) else {}
+        merged_limits = {str(k): float(v) for k, v in artifact_limits.items() if v is not None}
+        if capacity_limits:
+            merged_limits.update({str(k): float(v) for k, v in capacity_limits.items() if v is not None})
+        return cls(
+            targets=resolved_targets,
+            alpha=float(artifact.get("alpha") or 1.0),
+            capacity_limits=merged_limits,
+            coefficients=parsed_coefs,
+            feature_count=24,
+        )
+
     def predict(self, history: pd.DataFrame, future_weather: pd.DataFrame) -> pd.DataFrame:
         require_columns(history, [*WEATHER_COLUMNS, *self.targets], "history")
         require_columns(future_weather, WEATHER_COLUMNS, "future weather")

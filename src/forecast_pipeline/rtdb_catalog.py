@@ -79,6 +79,8 @@ COLUMN_LABELS: dict[str, str] = {
     "received_at": "入库时间",
     "device_ids_json": "关联设备清单",
     "samp_point_id": "SAMP历史点位",
+    "model_id": "使用模型编号",
+    "model_name": "使用模型名称",
 }
 
 

@@ -12,6 +12,7 @@ import csv
 import gzip
 import json
 import mimetypes
+import os
 import sys
 import threading
 import time
@@ -29,7 +30,7 @@ import pandas as pd
 ROOT = Path(__file__).resolve().parents[1]
 WEB = ROOT / "web"
 DATA = ROOT / "demo_week_ahead_forecast.csv"
-MODEL_DIR = ROOT / "data" / "models"
+MODEL_DIR = Path(os.environ.get("FORECAST_MODEL_DIR", str(ROOT / "data" / "models")))
 sys.path.insert(0, str(ROOT / "src"))
 
 from forecast_pipeline.cache import PipelineCache  # noqa: E402
@@ -896,24 +897,19 @@ MODEL_STRATEGIES = {
 }
 
 
-def predict_with_strategy(
+def apply_strategy_postprocess(
+    base_pred: pd.DataFrame,
     history_indexed: pd.DataFrame,
     targets: tuple[str, ...],
-    horizon_steps: int,
     future_weather: pd.DataFrame,
     limits: dict[str, float],
     strategy: str,
-    cache_key: str,
 ) -> pd.DataFrame:
-    """按指定模型策略生成预测曲线，支撑同点位多模型横向对比与加权集成。"""
-    base_pred = cached_pipeline(history_indexed, targets, limits, f"{cache_key}:hybrid_ridge").predict(
-        horizon_steps, future_weather=future_weather
-    )
+    """对基线岭回归推理结果施加指定策略后处理（供在线预测与模型文件加载推理共用）。"""
     if strategy == "hybrid_ridge":
         return base_pred
 
     if strategy == "ridge_baseline":
-        # 较强平滑正则与保守物理基线
         smoothed = base_pred.copy()
         for col in targets:
             if col in smoothed.columns:
@@ -925,15 +921,15 @@ def predict_with_strategy(
         return smoothed
 
     if strategy == "seasonal_persistence":
-        # 周期相似日模型：以历史同 15 分钟时刻均值与基线融合
         out = base_pred.copy()
         if not history_indexed.empty:
             hist_tod = history_indexed.copy()
             hist_tod["_slot"] = hist_tod.index.hour * 4 + hist_tod.index.minute // 15
-            slot_means = hist_tod.groupby("_slot")[list(targets)].mean()
-            pred_slots = out.index.hour * 4 + out.index.minute // 15
-            for col in targets:
-                if col in slot_means.columns:
+            avail_cols = [c for c in targets if c in hist_tod.columns]
+            if avail_cols:
+                slot_means = hist_tod.groupby("_slot")[avail_cols].mean()
+                pred_slots = out.index.hour * 4 + out.index.minute // 15
+                for col in avail_cols:
                     seasonal = pd.Series([slot_means[col].get(s, np.nan) for s in pred_slots], index=out.index)
                     seasonal = seasonal.fillna(out[col])
                     out[col] = 0.65 * seasonal + 0.35 * out[col]
@@ -944,7 +940,6 @@ def predict_with_strategy(
         return out
 
     if strategy == "nonlinear_boost":
-        # 气象分段非线性增强：结合辐照/风速三次方响应微调残差
         out = base_pred.copy()
         fw = future_weather.reindex(out.index).ffill().bfill()
         for col in targets:
@@ -961,7 +956,6 @@ def predict_with_strategy(
             elif col == "load_kw" and "temperature_c" in fw.columns:
                 t_c = pd.to_numeric(fw["temperature_c"], errors="coerce").fillna(0.0)
                 w_spd = pd.to_numeric(fw.get("wind_speed_mps"), errors="coerce").fillna(0.0).clip(0.0, 30.0) if "wind_speed_mps" in fw.columns else pd.Series(0.0, index=fw.index)
-                # 结合历史末端 + 未来 4 小时（16 步）滚动气温体现南极建筑热惯性，并叠加风寒效应
                 hist_t = pd.to_numeric(history_indexed["temperature_c"].tail(16), errors="coerce").dropna() if "temperature_c" in history_indexed.columns else pd.Series(dtype=float)
                 t_concat = pd.concat([hist_t, t_c])
                 t_inertia = t_concat.rolling(16, min_periods=1).mean().reindex(fw.index).fillna(t_c)
@@ -975,6 +969,22 @@ def predict_with_strategy(
         return out
 
     return base_pred
+
+
+def predict_with_strategy(
+    history_indexed: pd.DataFrame,
+    targets: tuple[str, ...],
+    horizon_steps: int,
+    future_weather: pd.DataFrame,
+    limits: dict[str, float],
+    strategy: str,
+    cache_key: str,
+) -> pd.DataFrame:
+    """按指定模型策略生成预测曲线，支撑同点位多模型横向对比与加权集成。"""
+    base_pred = cached_pipeline(history_indexed, targets, limits, f"{cache_key}:hybrid_ridge").predict(
+        horizon_steps, future_weather=future_weather
+    )
+    return apply_strategy_postprocess(base_pred, history_indexed, targets, future_weather, limits, strategy)
 
 
 def ensemble_weight_key(point_id: str, horizon: str, domain: str = "all") -> str:
@@ -1190,7 +1200,21 @@ def train_model(point_id: str | None, target_kind: str, horizon: str, mode: str,
         prediction.index = test_frame.index
         metrics: dict[str, object] = {target: metric_values(test_frame[target], prediction[target]) for target in training_targets}
         MODEL_DIR.mkdir(parents=True, exist_ok=True)
-        artifact = {"model_id": model_id, "model_type": strategy, "model_label": MODEL_STRATEGIES[strategy], "target_kind": target_kind, "horizon": horizon, "object_id": object_id, "capacity_limits": limits, "feature_count": pipeline.model.feature_count if pipeline.model else 0, "curtailment_policy": curtail_policy, "data_quality": quality, "coefficients": {key: value.tolist() for key, value in (pipeline.model.coefficients.items() if pipeline.model else [])}}
+        model_weights = pipeline.model.to_artifact() if pipeline.model else {"targets": list(training_targets), "alpha": 1.0, "feature_count": 0, "capacity_limits": limits, "coefficients": {}}
+        artifact = {
+            **model_weights,
+            "model_id": model_id,
+            "point_id": point_id,
+            "object_id": object_id,
+            "model_type": strategy,
+            "strategy": strategy,
+            "model_label": MODEL_STRATEGIES[strategy],
+            "target_kind": target_kind,
+            "horizon": horizon,
+            "curtailment_policy": curtail_policy,
+            "data_quality": quality,
+            "trained_at": now_iso(),
+        }
         artifact_path = MODEL_DIR / f"{model_id}.json"
         artifact_path.write_text(json.dumps(artifact, ensure_ascii=False, indent=2), encoding="utf-8")
         model = {"model_id": model_id, "model_name": f"{MODEL_STRATEGIES[strategy]} 15分钟", "model_type": strategy, "target_kind": target_kind, "horizon": horizon, "point_id": point_id, "object_id": object_id, "version": now_dt().strftime("v%Y%m%d%H%M%S"), "status": "active", "artifact_path": str(artifact_path), "hyperparams": {"alpha": 1.0, "mode": mode, "window_size": window_size, "strategy": strategy, "capacity_limits": limits, "curtailment_policy": curtail_policy, "data_quality": quality}, "metrics": {**metrics, "data_quality": quality}}
@@ -1244,23 +1268,107 @@ def evaluate_run(run_id: str) -> dict[str, object]:
     return evaluation
 
 
-def execute_run(run_id: str, point_id: str, kind: str, horizon: str) -> dict[str, object]:
+def resolve_model_artifact_for_run(
+    point_id: str,
+    kind: str,
+    horizon: str,
+    object_id: str | None = None,
+    requested_model_id: str | None = None,
+) -> tuple[dict[str, object] | None, dict[str, object] | None]:
+    """按「显式指定 model_id → 当前 active 生效模型 → 无模型兜底」解析并读取磁盘权重文件。"""
+    if requested_model_id:
+        record = DB.get_model(requested_model_id)
+        if record is None:
+            raise ValueError(f"unknown model_id: {requested_model_id}")
+        apath = Path(str(record.get("artifact_path") or ""))
+        if not apath.is_file():
+            raise ValueError(f"模型文件不存在: {apath}")
+        artifact = json.loads(apath.read_text(encoding="utf-8"))
+        return record, artifact
+
+    record = DB.get_active_model(point_id, kind, horizon, object_id)
+    if not record:
+        return None, None
+    apath = Path(str(record.get("artifact_path") or ""))
+    if not apath.is_file():
+        return None, None
+    try:
+        artifact = json.loads(apath.read_text(encoding="utf-8"))
+        return record, artifact
+    except Exception:
+        return None, None
+
+
+def execute_run(
+    run_id: str,
+    point_id: str,
+    kind: str,
+    horizon: str,
+    model_id: str | None = None,
+) -> dict[str, object]:
     try:
         with DB.connection() as conn:
-            run_row = conn.execute("SELECT object_id FROM forecast_runs WHERE run_id=?", (run_id,)).fetchone()
+            run_row = conn.execute("SELECT object_id, model_id FROM forecast_runs WHERE run_id=?", (run_id,)).fetchone()
         object_id = str(run_row["object_id"]) if run_row and run_row["object_id"] else None
+        requested_model_id = model_id or (str(run_row["model_id"]) if run_row and run_row["model_id"] else None)
         limits = capacity_limits(point_id, object_id)
         local_weather, local_weather_meta = resolve_weather_observation_frame(point_id)
         weather_source_label = "NWP + 本地校正"
         linked_weather_point_id: str | None = None
         linked_weather_run_id: str | None = None
+
+        model_record, model_artifact = resolve_model_artifact_for_run(
+            point_id, kind, horizon, object_id=object_id, requested_model_id=requested_model_id
+        )
+        used_model_id: str | None = None
+        used_model_name = "Ridge 15分钟基线（在线兜底）"
+        model_source = "online_fallback"
+        used_artifact_path: str | None = None
+
+        def _predict_with_optional_artifact(
+            hist_idx: pd.DataFrame,
+            targets: tuple[str, ...],
+            fw: pd.DataFrame,
+            eff_limits: dict[str, float],
+            fallback_cache_key: str,
+        ) -> pd.DataFrame:
+            nonlocal used_model_id, used_model_name, model_source, used_artifact_path
+            if model_record is not None and model_artifact is not None:
+                try:
+                    loaded_pipe = IntegratedForecastPipeline.from_artifact(
+                        hist_idx,
+                        model_artifact,
+                        targets=targets,
+                        capacity_limits=eff_limits,
+                    )
+                    base_pred = loaded_pipe.predict(horizon, future_weather=fw)
+                    strategy = str(
+                        model_artifact.get("strategy")
+                        or model_record.get("strategy")
+                        or model_record.get("model_type")
+                        or "hybrid_ridge"
+                    )
+                    final_pred = apply_strategy_postprocess(base_pred, hist_idx, targets, fw, eff_limits, strategy)
+                    used_model_id = str(model_record["model_id"])
+                    used_model_name = str(model_record.get("model_name") or MODEL_STRATEGIES.get(strategy, strategy))
+                    model_source = "artifact_file"
+                    used_artifact_path = str(model_record.get("artifact_path") or "")
+                    return final_pred
+                except ValueError:
+                    # 显式指定模型却无法匹配目标列时直接报错，防止静默误用其他模型
+                    if requested_model_id:
+                        raise
+            return cached_pipeline(hist_idx, targets, eff_limits, fallback_cache_key).predict(horizon, future_weather=fw)
+
         if kind == "weather":
             fused_train, weather_fusion_meta = load_weather_training_frame(point_id)
             history = fused_train if len(fused_train) >= 64 else load_demo_frame()[["timestamp", *WEATHER_TARGETS]]
             history_indexed = history.set_index("timestamp")
             future_index = make_future_index(forecast_anchor(local_weather if not local_weather.empty else fused_train), horizon)
             future_weather = fused_future_weather(point_id, horizon, future_index, local=local_weather)
-            predictions = cached_pipeline(history_indexed, WEATHER_TARGETS, {}, f"weather:{point_id}").predict(horizon, future_weather=future_weather)
+            predictions = _predict_with_optional_artifact(
+                history_indexed, WEATHER_TARGETS, future_weather, {}, f"weather:{point_id}"
+            )
             rows = [{"timestamp": index.isoformat(), **{column: float(value) for column, value in row.items()}, "source": "公开NWP(历史+当前+预测) + 本地微气象融合", "quality_score": 0.92} for index, row in predictions.iterrows()]
             weather_source_label = f"NWP({weather_fusion_meta.get('nwp_history_count', 0)}) + 本地微气象({weather_fusion_meta.get('local_obs_count', 0)})"
         else:
@@ -1288,13 +1396,20 @@ def execute_run(run_id: str, point_id: str, kind: str, horizon: str) -> dict[str
                 future_weather = fused_future_weather(point_id, horizon, future_index, local=local_weather)
             energy_targets = energy_targets_for(source_history)
             targets = energy_targets if kind == "energy" else (*WEATHER_TARGETS, *energy_targets)
-            predictions = cached_pipeline(history_indexed, targets, limits, f"energy:{point_id}:{object_id}:{kind}:{curtail_policy}").predict(horizon, future_weather=future_weather)
+            predictions = _predict_with_optional_artifact(
+                history_indexed, targets, future_weather, limits, f"energy:{point_id}:{object_id}:{kind}:{curtail_policy}"
+            )
             rows = [{"timestamp": index.isoformat(), **{column: float(value) for column, value in row.items()}, "pv_available_power_kw": float(row.get("pv_power_kw", 0.0)), "wind_available_power_kw": float(row.get("wind_power_kw", 0.0)), "prediction_basis": f"unknown_curtailment_{curtail_policy}", "source": weather_source_label, "quality_score": 0.90 if quality["adjusted_samples"] or unknown_curtail_meta.get("suspected_total_samples") else 0.86} for index, row in predictions.iterrows()]
-        written = DB.save_forecast_rows(run_id, point_id, horizon, rows, kind, "Ridge 15分钟基线", weather_source_label)
+        DB.update_run_model(run_id, used_model_id, used_model_name)
+        written = DB.save_forecast_rows(run_id, point_id, horizon, rows, kind, used_model_name, weather_source_label)
         return {
             "run_id": run_id,
             "status": "success",
             "rows_written": written,
+            "model_id": used_model_id,
+            "model_name": used_model_name,
+            "model_source": model_source,
+            "artifact_path": used_artifact_path,
             "weather_point_id": linked_weather_point_id,
             "weather_run_id": linked_weather_run_id,
             "weather_input_source": weather_source_label,
@@ -1826,13 +1941,17 @@ class Handler(BaseHTTPRequestHandler):
                     for index, point_id in enumerate(point_ids)
                 ]
 
+                requested_model_id = str(payload.get("model_id") or "").strip() or None
+                if requested_model_id and DB.get_model(requested_model_id) is None:
+                    raise ValueError(f"unknown model_id: {requested_model_id}")
+
                 def run_one(spec: tuple[str, str]) -> dict[str, object]:
                     point_id, object_id = spec
                     run_id = new_id("FC")
-                    DB.create_run(run_id, point_id, kind, horizon, trigger, scheduled_at, object_id)
+                    DB.create_run(run_id, point_id, kind, horizon, trigger, scheduled_at, object_id, model_id=requested_model_id)
                     if scheduled_at and parse_dt(scheduled_at) > now_dt():
-                        return {"run_id": run_id, "object_id": object_id, "status": "accepted"}
-                    result = execute_run(run_id, point_id, kind, horizon)
+                        return {"run_id": run_id, "object_id": object_id, "model_id": requested_model_id, "status": "accepted"}
+                    result = execute_run(run_id, point_id, kind, horizon, model_id=requested_model_id)
                     result["object_id"] = object_id
                     return result
 
@@ -1873,6 +1992,12 @@ class Handler(BaseHTTPRequestHandler):
                     point_id = obj["point_id"]
                 result = train_model(point_id, str(payload.get("target_kind", "combined")), str(payload.get("horizon", "day_ahead")), "rolling", int(payload.get("window_size", 672)), object_id, str(payload.get("strategy", "hybrid_ridge")))
                 self.json_response(result)
+            elif parsed.path == "/api/models/activate":
+                mid = str(payload.get("model_id") or "").strip()
+                if not mid:
+                    raise ValueError("model_id is required")
+                activated = DB.activate_model(mid)
+                self.json_response({"status": "activated", "model": activated})
             elif parsed.path == "/api/evaluate":
                 self.json_response(evaluate_run(str(payload["run_id"])))
             elif parsed.path == "/api/schedules":
@@ -2023,6 +2148,20 @@ class Handler(BaseHTTPRequestHandler):
                 if not DB.delete_schedule(sid):
                     self.json_response({"error": f"unknown schedule_id: {sid}"}, 404); return
                 self.json_response({"status": "deleted", "schedule_id": sid})
+            elif parsed.path.startswith("/api/models/"):
+                mid = urllib.parse.unquote(parsed.path.removeprefix("/api/models/")).strip("/")
+                removed = DB.delete_model(mid)
+                if not removed:
+                    self.json_response({"error": f"unknown model_id: {mid}"}, 404); return
+                apath_raw = str(removed.get("artifact_path") or "").strip()
+                if apath_raw:
+                    try:
+                        apath = Path(apath_raw).resolve()
+                        if str(apath).startswith(str(MODEL_DIR.resolve())) and apath.is_file():
+                            apath.unlink()
+                    except Exception:
+                        pass
+                self.json_response({"status": "deleted", "model_id": mid})
             else:
                 self.json_response({"error": "not found"}, 404)
         except Exception as exc:

@@ -109,6 +109,8 @@ CREATE TABLE IF NOT EXISTS forecast_runs (
     forecast_kind TEXT NOT NULL CHECK(forecast_kind IN ('weather', 'energy', 'combined')),
     horizon TEXT NOT NULL CHECK(horizon IN ('hour_ahead', 'ultrashort', 'day_ahead', 'week_ahead')),
     trigger_type TEXT NOT NULL DEFAULT 'manual' CHECK(trigger_type IN ('manual', 'scheduled', 'api', 'seed')),
+    model_id TEXT,
+    model_name TEXT,
     scheduled_at TEXT,
     started_at TEXT NOT NULL,
     finished_at TEXT,
@@ -509,16 +511,23 @@ class ForecastDB:
         self._init_single_db(self.renewgen_path, RENEWGEN_SCHEMA_SQL, "renewgen", "新能源预测数据库")
         self._init_single_db(self.load_path, LOAD_SCHEMA_SQL, "load", "负荷预测数据库")
         self._init_single_db(self.weather_path, WEATHER_SCHEMA_SQL, "weather", "气象预测数据库")
-        # 兼容升级既有 renewgen.db：补齐预测点关联设备清单与 SAMP 历史点位列，并同步刷新 RTDB 目录
+        # 兼容升级既有 renewgen.db：补齐预测点关联设备/SAMP 列及预测运行使用模型追溯列，并同步刷新 RTDB 目录
         migrated = False
         conn_rg = sqlite3.connect(self.renewgen_path, timeout=30)
         try:
-            cols = {row[1] for row in conn_rg.execute("PRAGMA table_info(forecast_points)").fetchall()}
-            if "device_ids_json" not in cols:
+            pt_cols = {row[1] for row in conn_rg.execute("PRAGMA table_info(forecast_points)").fetchall()}
+            if "device_ids_json" not in pt_cols:
                 conn_rg.execute("ALTER TABLE forecast_points ADD COLUMN device_ids_json TEXT NOT NULL DEFAULT '[]'")
                 migrated = True
-            if "samp_point_id" not in cols:
+            if "samp_point_id" not in pt_cols:
                 conn_rg.execute("ALTER TABLE forecast_points ADD COLUMN samp_point_id TEXT NOT NULL DEFAULT ''")
+                migrated = True
+            run_cols = {row[1] for row in conn_rg.execute("PRAGMA table_info(forecast_runs)").fetchall()}
+            if "model_id" not in run_cols:
+                conn_rg.execute("ALTER TABLE forecast_runs ADD COLUMN model_id TEXT")
+                migrated = True
+            if "model_name" not in run_cols:
+                conn_rg.execute("ALTER TABLE forecast_runs ADD COLUMN model_name TEXT")
                 migrated = True
             if migrated:
                 conn_rg.commit()
@@ -912,11 +921,30 @@ class ForecastDB:
         objects = self.list_objects(object_id)
         return objects[0] if objects else None
 
-    def create_run(self, run_id: str, point_id: str | None, kind: str, horizon: str, trigger: str = "manual", scheduled_at: str | None = None, object_id: str | None = None) -> None:
+    def create_run(
+        self,
+        run_id: str,
+        point_id: str | None,
+        kind: str,
+        horizon: str,
+        trigger: str = "manual",
+        scheduled_at: str | None = None,
+        object_id: str | None = None,
+        model_id: str | None = None,
+        model_name: str | None = None,
+    ) -> None:
         with self.connection() as conn:
             conn.execute(
-                "INSERT INTO forecast_runs(run_id,point_id,object_id,forecast_kind,horizon,trigger_type,scheduled_at,started_at,status) VALUES(?,?,?,?,?,?,?,?,'accepted')",
-                (run_id, point_id, object_id or point_id, kind, horizon, trigger, scheduled_at, utc_now()),
+                "INSERT INTO forecast_runs(run_id,point_id,object_id,forecast_kind,horizon,trigger_type,model_id,model_name,scheduled_at,started_at,status) VALUES(?,?,?,?,?,?,?,?,?,?,'accepted')",
+                (run_id, point_id, object_id or point_id, kind, horizon, trigger, model_id, model_name, scheduled_at, utc_now()),
+            )
+
+    def update_run_model(self, run_id: str, model_id: str | None, model_name: str | None) -> None:
+        """记录本次预测运行实际加载的模型编号与名称。"""
+        with self.connection() as conn:
+            conn.execute(
+                "UPDATE forecast_runs SET model_id=?, model_name=? WHERE run_id=?",
+                (model_id, model_name, run_id),
             )
 
     def finish_run(self, run_id: str, status: str, rows_written: int = 0, error_message: str | None = None) -> None:
@@ -999,9 +1027,35 @@ class ForecastDB:
             rows = conn.execute(f"SELECT * FROM forecast_runs{where} ORDER BY started_at DESC LIMIT ?", (*params, min(max(int(limit), 1), 200))).fetchall()
         return [dict(r) for r in rows]
 
+    @staticmethod
+    def _decode_model_row(row: sqlite3.Row) -> dict[str, object]:
+        item = dict(row)
+        item["hyperparams"] = json.loads(item.pop("hyperparams_json") or "{}")
+        item["metrics"] = json.loads(item.pop("metrics_json") or "{}")
+        item["strategy"] = str(item.get("model_type") or item["hyperparams"].get("strategy") or "hybrid_ridge")
+        item["is_active"] = item.get("status") == "active"
+        apath = str(item.get("artifact_path") or "").strip()
+        item["artifact_exists"] = bool(apath and Path(apath).is_file())
+        item["artifact_file"] = Path(apath).name if apath else ""
+        return item
+
     def register_model(self, model: Mapping[str, object]) -> None:
         now = utc_now()
+        status = str(model.get("status", "active"))
+        point_id = model.get("point_id")
+        target_kind = str(model.get("target_kind", "combined"))
+        horizon = str(model.get("horizon", "day_ahead"))
+        model_id = str(model["model_id"])
         with self.connection() as conn:
+            # 同一点位/业务域/周期下仅保留一个唯一 active 生效模型，旧版本自动归档为 retired
+            if status == "active":
+                conn.execute(
+                    """UPDATE model_registry SET status='retired', updated_at=?
+                       WHERE model_id != ? AND status='active'
+                         AND COALESCE(point_id, '') = COALESCE(?, '')
+                         AND target_kind = ? AND horizon = ?""",
+                    (now, model_id, point_id, target_kind, horizon),
+                )
             conn.execute(
                 """INSERT INTO model_registry
                 (model_id,model_name,model_type,target_kind,horizon,point_id,object_id,version,status,artifact_path,hyperparams_json,metrics_json,trained_at,updated_at)
@@ -1010,12 +1064,79 @@ class ForecastDB:
                 target_kind=excluded.target_kind,horizon=excluded.horizon,point_id=excluded.point_id,object_id=excluded.object_id,version=excluded.version,
                 status=excluded.status,artifact_path=excluded.artifact_path,hyperparams_json=excluded.hyperparams_json,
                 metrics_json=excluded.metrics_json,updated_at=excluded.updated_at""",
-                (model["model_id"], model.get("model_name", "混合特征 Ridge 15分钟"), model.get("model_type", "ridge"),
-                 model.get("target_kind", "combined"), model.get("horizon", "day_ahead"), model.get("point_id"), model.get("object_id"),
-                 model.get("version", "v1"), model.get("status", "active"), model.get("artifact_path"),
+                (model_id, model.get("model_name", "混合特征 Ridge 15分钟"), model.get("model_type", "ridge"),
+                 target_kind, horizon, point_id, model.get("object_id"),
+                 model.get("version", "v1"), status, model.get("artifact_path"),
                  json.dumps(model.get("hyperparams", {}), ensure_ascii=False), json.dumps(model.get("metrics", {}), ensure_ascii=False),
                  model.get("trained_at", now), now),
             )
+
+    def get_model(self, model_id: str) -> dict[str, object] | None:
+        """按 model_id 精确查询单条模型注册记录。"""
+        with self.connection() as conn:
+            row = conn.execute("SELECT * FROM model_registry WHERE model_id=?", (model_id,)).fetchone()
+        return self._decode_model_row(row) if row is not None else None
+
+    def get_active_model(
+        self,
+        point_id: str | None,
+        target_kind: str,
+        horizon: str,
+        object_id: str | None = None,
+    ) -> dict[str, object] | None:
+        """查询指定点位、业务域与周期的当前生效（active）模型，优先精确匹配点位与目标域。"""
+        with self.connection() as conn:
+            rows = conn.execute(
+                """SELECT * FROM model_registry
+                   WHERE status='active' AND horizon=?
+                     AND (target_kind=? OR target_kind='combined')
+                     AND (point_id=? OR point_id IS NULL)
+                   ORDER BY
+                     CASE WHEN point_id=? THEN 0 ELSE 1 END,
+                     CASE WHEN ? IS NOT NULL AND object_id=? THEN 0 ELSE 1 END,
+                     CASE WHEN target_kind=? THEN 0 ELSE 1 END,
+                     updated_at DESC
+                   LIMIT 5""",
+                (horizon, target_kind, point_id, point_id, object_id, object_id, target_kind),
+            ).fetchall()
+        decoded = [self._decode_model_row(r) for r in rows]
+        for item in decoded:
+            if item.get("artifact_exists"):
+                return item
+        return decoded[0] if decoded else None
+
+    def activate_model(self, model_id: str) -> dict[str, object]:
+        """将指定模型设为当前同组（point_id/target_kind/horizon）的唯一生效模型。"""
+        now = utc_now()
+        with self.connection() as conn:
+            row = conn.execute("SELECT * FROM model_registry WHERE model_id=?", (model_id,)).fetchone()
+            if row is None:
+                raise ValueError(f"unknown model_id: {model_id}")
+            conn.execute(
+                """UPDATE model_registry SET status='retired', updated_at=?
+                   WHERE model_id != ? AND status='active'
+                     AND COALESCE(point_id, '') = COALESCE(?, '')
+                     AND target_kind = ? AND horizon = ?""",
+                (now, model_id, row["point_id"], row["target_kind"], row["horizon"]),
+            )
+            conn.execute(
+                "UPDATE model_registry SET status='active', updated_at=? WHERE model_id=?",
+                (now, model_id),
+            )
+            updated = conn.execute("SELECT * FROM model_registry WHERE model_id=?", (model_id,)).fetchone()
+        return self._decode_model_row(updated)
+
+    def delete_model(self, model_id: str) -> dict[str, object] | None:
+        """删除指定模型台账并解除历史关联引用（返回被删记录以便清理权重文件）。"""
+        with self.connection() as conn:
+            row = conn.execute("SELECT * FROM model_registry WHERE model_id=?", (model_id,)).fetchone()
+            if row is None:
+                return None
+            decoded = self._decode_model_row(row)
+            conn.execute("UPDATE training_runs SET model_id=NULL WHERE model_id=?", (model_id,))
+            conn.execute("DELETE FROM model_updates WHERE model_id=?", (model_id,))
+            conn.execute("DELETE FROM model_registry WHERE model_id=?", (model_id,))
+        return decoded
 
     def list_models(
         self,
@@ -1041,14 +1162,11 @@ class ForecastDB:
             clauses.append("(target_kind=? OR target_kind='combined')"); params.append(target_kind)
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         with self.connection() as conn:
-            rows = conn.execute(f"SELECT * FROM model_registry {where} ORDER BY updated_at DESC LIMIT ?", (*params, limit)).fetchall()
-        result = []
-        for row in rows:
-            item = dict(row)
-            item["hyperparams"] = json.loads(item.pop("hyperparams_json") or "{}")
-            item["metrics"] = json.loads(item.pop("metrics_json") or "{}")
-            result.append(item)
-        return result
+            rows = conn.execute(
+                f"SELECT * FROM model_registry {where} ORDER BY CASE WHEN status='active' THEN 0 ELSE 1 END, updated_at DESC LIMIT ?",
+                (*params, limit),
+            ).fetchall()
+        return [self._decode_model_row(row) for row in rows]
 
     def create_training_run(self, training_id: str, point_id: str | None, target_kind: str, horizon: str, mode: str, window_size: int | None = None, model_id: str | None = None, object_id: str | None = None) -> None:
         with self.connection() as conn:

@@ -43,6 +43,7 @@
     sampDbPath: "",
     activeDomain: savedDomain,
     selectedPointByDomain: { weather: "P008", renewable: "P001", load: "P001" },
+    pointsSubTabByDomain: { weather: "config", renewable: "config", load: "config" },
     selectedPoint: savedDomain === "weather" ? "P008" : "P001",
     activeHorizon: "day_ahead",
     pointScopeFilter: "all",
@@ -161,7 +162,7 @@
    * - 新能源预测域：仅出现光伏/风电装机 + 气象输入条件
    * - 负荷预测域：仅出现额定负荷 + 气象输入条件
    */
-  function openPointModal(existing, domainHint, onSaved, coordOverride = null) {
+  function openPointModal(existing, domainHint, onSaved, coordOverride = null, scopeOverride = null) {
     const dom = domainHint || state.activeDomain || "renewable";
     const meta = DOMAIN_META[dom] || DOMAIN_META.renewable;
     const isNew = !existing;
@@ -169,6 +170,7 @@
     const defaultId = existing?.id || `P${String(state.points.length + 1).padStart(3, "0")}`;
     const initLat = coordOverride?.lat ?? existing?.lat ?? -74.9369;
     const initLon = coordOverride?.lon ?? existing?.lon ?? 163.7145;
+    const defaultScope = existing?.scope_level || scopeOverride || "grid";
     const sampPrefix = dom === "weather" ? "weather" : dom === "load" ? "load" : "renewgen";
     const defaultSamp = existing?.samp_point_id || `samp_${sampPrefix}_${defaultId.toLowerCase()}`;
     const sampCandidates = (() => {
@@ -196,9 +198,9 @@
       domainFieldsHtml = `
         <label class="field"><span>预测粒度</span>
           <select id="mPtScope" class="ctrl">
-            <option value="grid" ${(existing?.scope_level || "grid") === "grid" ? "selected" : ""}>全网</option>
-            <option value="group" ${existing?.scope_level === "group" ? "selected" : ""}>场群</option>
-            <option value="unit" ${existing?.scope_level === "unit" ? "selected" : ""}>单机</option>
+            <option value="grid" ${defaultScope === "grid" ? "selected" : ""}>全网</option>
+            <option value="group" ${defaultScope === "group" ? "selected" : ""}>场群</option>
+            <option value="unit" ${defaultScope === "unit" ? "selected" : ""}>单机</option>
           </select>
         </label>
         <label class="field"><span>气象输入条件</span>
@@ -217,9 +219,9 @@
       domainFieldsHtml = `
         <label class="field"><span>预测粒度</span>
           <select id="mPtScope" class="ctrl">
-            <option value="grid" ${(existing?.scope_level || "grid") === "grid" ? "selected" : ""}>全站负荷</option>
-            <option value="group" ${existing?.scope_level === "group" ? "selected" : ""}>分区负荷</option>
-            <option value="unit" ${existing?.scope_level === "unit" ? "selected" : ""}>单体负荷</option>
+            <option value="grid" ${defaultScope === "grid" ? "selected" : ""}>全站负荷</option>
+            <option value="group" ${defaultScope === "group" ? "selected" : ""}>分区负荷</option>
+            <option value="unit" ${defaultScope === "unit" ? "selected" : ""}>单体负荷</option>
           </select>
         </label>
         <label class="field"><span>气象输入条件</span>
@@ -274,7 +276,7 @@
           domain: targetDomain,
           scope_level,
           weather_point_id: weatherPt,
-          parent_point_id: existing?.parent_point_id || null,
+          parent_point_id: null,
           samp_point_id: sampPointId,
           lat: Number(document.getElementById("mPtLat")?.value ?? initLat),
           lon: Number(document.getElementById("mPtLon")?.value ?? initLon),
@@ -501,9 +503,21 @@
     try {
       if (route.id === "home") {
         await window.ForecastHomeView.renderDomainHome(ctx);
-      } else if (route.id === "datasources") {
-        await window.ForecastDataSourcesViews.renderDomainDataSources(ctx);
       } else if (route.id === "points") {
+        if (route.initialPointsTab) {
+          if (route.initialPointsTab === "nwp" && state.activeDomain !== "weather") {
+            state.activeDomain = "weather";
+            try { localStorage.setItem(DOMAIN_KEY, "weather"); } catch (_) {}
+            state.ensureDomainPoint();
+            syncDomainSwitcherUI();
+            ctx.domain = "weather";
+            ctx.domainMeta = state.domainMeta("weather");
+          }
+          state.pointsSubTabByDomain[state.activeDomain] = route.initialPointsTab;
+          if (location.pathname !== "/points") {
+            try { history.replaceState(null, "", "/points"); } catch (_) {}
+          }
+        }
         await window.ForecastModelingViews.renderDomainPoints(ctx);
       } else if (route.id === "training") {
         await window.ForecastModelingViews.renderDomainTraining(ctx);

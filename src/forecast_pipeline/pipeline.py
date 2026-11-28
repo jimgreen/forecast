@@ -31,6 +31,31 @@ class IntegratedForecastPipeline:
         self.model = Ridge15MinForecaster(targets=targets, capacity_limits=self.capacity_limits).fit(data)
         return self
 
+    @classmethod
+    def from_artifact(
+        cls,
+        observations: pd.DataFrame,
+        artifact: Mapping[str, object],
+        *,
+        targets: tuple[str, ...] | None = None,
+        capacity_limits: Mapping[str, float] | None = None,
+        timezone: str = "Pacific/Auckland",
+    ) -> "IntegratedForecastPipeline":
+        """仅标准化历史上下文并直接挂载已落盘模型权重，跳过重训即可执行推理。"""
+        model = Ridge15MinForecaster.from_artifact(
+            artifact,
+            targets=targets,
+            capacity_limits=capacity_limits,
+        )
+        data = to_15min(canonicalize_columns(observations), timestamp_col="timestamp", timezone=timezone)
+        require_columns(data, [*WEATHER_COLUMNS, *model.targets], "observations")
+        return cls(
+            timezone=timezone,
+            model=model,
+            history=data,
+            capacity_limits=dict(model.capacity_limits),
+        )
+
     def fit_csv(self, path: str | Path, targets: tuple[str, ...] = TARGET_COLUMNS) -> "IntegratedForecastPipeline":
         return self.fit(pd.read_csv(path), targets=targets)
 
