@@ -50,11 +50,12 @@
   function syncSidebarHealth(domain, primaryText, passRate) {
     const set = (id, txt) => { const el = document.getElementById(id); if (el) el.textContent = txt; };
     if (primaryText != null) set("shPrimaryVal", primaryText);
-    if (passRate != null) set("shPass", `${num(passRate, 1)}%`);
+    set("shPass", passRate == null ? "—" : `${num(passRate, 1)}%`);
   }
 
   const homeState = {
     dayMode: "today",
+    targetDate: "",
     weatherTab: "wind_speed_mps",
     renewableTab: "renewable_power_kw",
   };
@@ -63,7 +64,8 @@
     return list
       .map((s) => {
         const m = s.metrics || {};
-        const prVal = Math.max(0, Math.min(100, Number(m.pass_rate ?? 0)));
+        const hasPr = m.pass_rate != null && Number.isFinite(Number(m.pass_rate));
+        const prVal = hasPr ? Math.max(0, Math.min(100, Number(m.pass_rate))) : 0;
         const dig = s.unit === "W/m²" ? 0 : 1;
         return `<tr>
           <td><b>${esc(s.label)}</b> <small style="color:var(--text-tertiary)">${esc(s.unit)}</small></td>
@@ -72,10 +74,12 @@
           <td class="num">${num(s.avg, dig)}</td>
           <td class="num">${num(m.mae, 2)}</td>
           <td class="num">
-            <div class="inline-pass-bar">
-              <span class="ipb-track"><i style="width:${prVal.toFixed(0)}%;background:${prVal >= 85 ? "var(--ok)" : "var(--warn)"}"></i></span>
-              <b>${num(prVal, 1)}%</b>
-            </div>
+            ${hasPr
+              ? `<div class="inline-pass-bar">
+                  <span class="ipb-track"><i style="width:${prVal.toFixed(0)}%;background:${prVal >= 85 ? "var(--ok)" : "var(--warn)"}"></i></span>
+                  <b>${num(prVal, 1)}%</b>
+                </div>`
+              : "—"}
           </td>
         </tr>`;
       })
@@ -92,7 +96,8 @@
     const pointId = activePt?.id || (domain === "weather" ? "P008" : "P001");
     state.selectedPoint = pointId;
 
-    const data = await api.get(`/api/daily-dashboard?point_id=${encodeURIComponent(pointId)}&day=${encodeURIComponent(homeState.dayMode)}`);
+    const dateQs = homeState.targetDate ? `&date=${encodeURIComponent(homeState.targetDate)}` : "";
+    const data = await api.get(`/api/daily-dashboard?point_id=${encodeURIComponent(pointId)}&day=${encodeURIComponent(homeState.dayMode)}${dateQs}`);
     if (ctx.isStale && ctx.isStale()) return;
 
     const rows = data.series || [];
@@ -100,7 +105,15 @@
     const allStats = data.stats || [];
     const byKey = Object.fromEntries(allStats.map((s) => [s.key, s]));
     const pr = data.pass_rates || {};
-    const dayLabel = homeState.dayMode === "tomorrow" ? `次日 ${data.date_str}` : `当日 ${data.date_str}`;
+    const dayLabel = homeState.targetDate
+      ? homeState.targetDate
+      : homeState.dayMode === "tomorrow"
+      ? `次日 ${data.date_str}`
+      : `当日 ${data.date_str}`;
+    const latestDbDate = data.available_date_range?.obs_max_date || data.available_date_range?.max_date || "";
+    const jumpBtnHtml = !data.has_data && latestDbDate
+      ? `<button type="button" class="btn" id="homeJumpDbBtn" data-db-date="${esc(latestDbDate)}" title="当前日期在数据库中暂无记录，点击查看库内最新真实日期">库内最新 ${esc(latestDbDate)}</button>`
+      : "";
 
     const stage = document.getElementById("viewStage");
     const p = C().palette();
@@ -112,14 +125,15 @@
         ? `<span class="pill" style="margin-right:2px">气象输入 ${esc(activePt?.weather_point_id || data.weather_point_id || "P008")}</span>`
         : "";
       ctxControls.innerHTML = `
+        ${jumpBtnHtml}
         <span class="pill accent">${esc(dayLabel)}</span>
         ${wxChip}
         <select id="homePtSel" class="ctrl" style="width:196px" aria-label="预测点位">
           ${pts.map((pt) => `<option value="${esc(pt.id)}" ${pt.id === pointId ? "selected" : ""}>${esc(pt.id)} · ${esc(pt.name)}</option>`).join("")}
         </select>
         <div class="seg-group" id="homeDaySeg">
-          <button type="button" class="seg-btn ${homeState.dayMode === "today" ? "active" : ""}" data-hday="today">当日</button>
-          <button type="button" class="seg-btn ${homeState.dayMode === "tomorrow" ? "active" : ""}" data-hday="tomorrow">次日</button>
+          <button type="button" class="seg-btn ${!homeState.targetDate && homeState.dayMode === "today" ? "active" : ""}" data-hday="today">当日</button>
+          <button type="button" class="seg-btn ${!homeState.targetDate && homeState.dayMode === "tomorrow" ? "active" : ""}" data-hday="tomorrow">次日</button>
         </div>
       `;
     }
@@ -131,9 +145,9 @@
       const stTemp = byKey.temperature_c || {};
       const stSolar = byKey.solar_radiation_wm2 || {};
       const wcTemp = calcWindChill(snap.temperature_c, snap.wind_speed_mps);
-      const wxPass = pr.weather ?? 0;
+      const wxPass = pr.weather ?? null;
       const wxStats = [stWind, stTemp, stSolar].filter((x) => x.key);
-      syncSidebarHealth("weather", `${num(snap.wind_speed_mps, 1)} m/s`, wxPass);
+      syncSidebarHealth("weather", snap.wind_speed_mps == null ? "—" : `${num(snap.wind_speed_mps, 1)} m/s`, wxPass);
 
       stage.innerHTML = `
         <div class="domain-home-wrap">
@@ -230,13 +244,13 @@
           .map((s) => `<span class="chart-legend-item"><i class="legend-swatch" style="background:${s.color}"></i>${s.label}</span>`)
           .join("");
         C().renderLineChart(document.getElementById("homeMainChart"), rows, cfg.specs, {
-          width: 860, height: 320, smooth: true, tightY: cfg.tightY, readoutEl: document.getElementById("homeMainReadout"),
+          width: 860, height: 320, smooth: true, tightY: cfg.tightY, xAxisMode: "day", readoutEl: document.getElementById("homeMainReadout"),
         });
       };
       drawWx();
-      C().renderGauge(document.getElementById("homeG1"), stWind.metrics?.pass_rate ?? 0, { unit: "%", label: "风速", color: p.c1 });
-      C().renderGauge(document.getElementById("homeG2"), stTemp.metrics?.pass_rate ?? 0, { unit: "%", label: "气温", color: p.accent });
-      C().renderGauge(document.getElementById("homeG3"), stSolar.metrics?.pass_rate ?? 0, { unit: "%", label: "辐射", color: p.c2 });
+      C().renderGauge(document.getElementById("homeG1"), stWind.metrics?.pass_rate ?? null, { unit: "%", label: "风速", color: p.c1 });
+      C().renderGauge(document.getElementById("homeG2"), stTemp.metrics?.pass_rate ?? null, { unit: "%", label: "气温", color: p.accent });
+      C().renderGauge(document.getElementById("homeG3"), stSolar.metrics?.pass_rate ?? null, { unit: "%", label: "辐射", color: p.c2 });
       stage.querySelectorAll("#homeWxSeg [data-wx]").forEach((btn) => {
         btn.addEventListener("click", () => {
           homeState.weatherTab = btn.dataset.wx;
@@ -249,9 +263,9 @@
       const stRen = byKey.renewable_power_kw || {};
       const stWindP = byKey.wind_power_kw || {};
       const stPvP = byKey.pv_power_kw || {};
-      const renPass = pr.renewable ?? 0;
+      const renPass = pr.renewable ?? null;
       const renStats = [stRen, stWindP, stPvP].filter((x) => x.key);
-      syncSidebarHealth("renewable", `${num(snap.renewable_power_kw, 1)} kW`, renPass);
+      syncSidebarHealth("renewable", snap.renewable_power_kw == null ? "—" : `${num(snap.renewable_power_kw, 1)} kW`, renPass);
 
       stage.innerHTML = `
         <div class="domain-home-wrap">
@@ -346,7 +360,7 @@
           .map((s) => `<span class="chart-legend-item"><i class="legend-swatch ${s.dashed ? "dashed" : ""}" style="${s.dashed ? `color:${s.color}` : `background:${s.color}`}"></i>${s.label}</span>`)
           .join("");
         C().renderLineChart(document.getElementById("homeMainChart"), rows, cfg.specs, {
-          width: 860, height: 320, smooth: true, readoutEl: document.getElementById("homeMainReadout"),
+          width: 860, height: 320, smooth: true, xAxisMode: "day", readoutEl: document.getElementById("homeMainReadout"),
         });
       };
       drawRen();
@@ -369,9 +383,9 @@
     } else {
       // ==================== 3. 负荷预测总览（零风光、气象仅作输入） ====================
       const stLoad = byKey.load_kw || {};
-      const loadPass = pr.load ?? 0;
+      const loadPass = pr.load ?? null;
       const lm = stLoad.metrics || {};
-      syncSidebarHealth("load", `${num(snap.load_kw, 1)} kW`, loadPass);
+      syncSidebarHealth("load", snap.load_kw == null ? "—" : `${num(snap.load_kw, 1)} kW`, loadPass);
 
       stage.innerHTML = `
         <div class="domain-home-wrap">
@@ -440,7 +454,7 @@
           { key: "load_kw", label: "负荷预测", unit: "kW", color: p.warn, width: 2.3, area: true },
           { key: "load_actual", label: "负荷实测", unit: "kW", color: p.ok, width: 2.2 },
         ],
-        { width: 860, height: 320, smooth: true, readoutEl: document.getElementById("homeMainReadout") }
+        { width: 860, height: 320, smooth: true, xAxisMode: "day", readoutEl: document.getElementById("homeMainReadout") }
       );
       C().renderGauge(document.getElementById("homeG1"), loadPass, { unit: "%", label: "负荷", color: p.ok });
       C().renderCompareBars(
@@ -455,6 +469,10 @@
     }
 
     // 绑定公共点位切换 & 当日/次日切换（零跨模块跳转）
+    document.getElementById("homeJumpDbBtn")?.addEventListener("click", (e) => {
+      homeState.targetDate = e.currentTarget.dataset.dbDate || "";
+      renderDomainHome(ctx);
+    });
     document.getElementById("homePtSel")?.addEventListener("change", (e) => {
       state.selectedPoint = e.target.value;
       state.selectedPointByDomain[domain] = e.target.value;
@@ -462,6 +480,7 @@
     });
     document.querySelectorAll("#homeDaySeg [data-hday]").forEach((btn) => {
       btn.addEventListener("click", () => {
+        homeState.targetDate = "";
         homeState.dayMode = btn.dataset.hday;
         renderDomainHome(ctx);
       });

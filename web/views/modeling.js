@@ -381,12 +381,14 @@
 
   /**
    * 渲染标准两级点位分类树（第 1 级为网/群/机类型，第 2 级为平级点位，名称完整展示）
+   * 支持三种交互模式：editable（预测点增删改）、单选（训练/监视/统计/评价）、checkable（算法启动多选）
    * @param {Object} options 配置项
    * @returns {string} HTML 字符串
    */
-  function buildDomainPointTreeHtml({ domain, points, selectedId, keyword = "", editable = false, metaFormatter = null }) {
+  function buildDomainPointTreeHtml({ domain, points, selectedId = null, checkedIds = null, keyword = "", editable = false, checkable = false, metaFormatter = null }) {
     const scopeGroupDefs = getScopeGroupDefs(domain);
     const needle = String(keyword || "").trim().toLowerCase();
+    const checkedSet = checkedIds instanceof Set ? checkedIds : new Set(Array.isArray(checkedIds) ? checkedIds : []);
     const filtered = (points || []).filter((p) => {
       if (!needle) return true;
       return (
@@ -405,7 +407,7 @@
     const getMeta = typeof metaFormatter === "function" ? metaFormatter : defaultMetaText;
 
     const renderPointItem = (node, idx, total) => {
-      const isSel = node.id === selectedId;
+      const isSel = checkable ? checkedSet.has(node.id) : node.id === selectedId;
       const scopeCls = domain === "weather" ? "grid" : (node.scope_level || "grid");
       const isLast = idx === total - 1;
       const opsHtml = editable
@@ -414,10 +416,14 @@
             <button type="button" class="pt-tree-op danger" data-del-pt="${esc(node.id)}" title="删除 ${esc(node.id)}">×</button>
           </span>`
         : "";
+      const cbHtml = checkable
+        ? `<input type="checkbox" class="pt-tree-cb" data-tree-cb="${esc(node.id)}" ${isSel ? "checked" : ""} ${node.enabled === false ? "disabled" : ""}>`
+        : "";
       return `
         <div class="pt-tree-leaf ${isLast ? "is-last" : ""}" role="treeitem" aria-selected="${isSel ? "true" : "false"}">
-          <div class="pt-tree-row ${isSel ? "is-selected" : ""} ${node.enabled === false ? "is-disabled" : ""}" data-tree-pt="${esc(node.id)}">
+          <div class="pt-tree-row ${checkable ? "is-checkable" : ""} ${isSel ? "is-selected" : ""} ${node.enabled === false ? "is-disabled" : ""}" data-tree-pt="${esc(node.id)}">
             <div class="pt-tree-line1">
+              ${cbHtml}
               <span class="pt-tree-dot scope-${esc(scopeCls)}"></span>
               <span class="pt-tree-name">${esc(node.name)}</span>
             </div>
@@ -437,15 +443,21 @@
             ? filtered
             : filtered.filter((p) => (p.scope_level || "grid") === grp.id);
         if (needle && !items.length) return "";
+        const enabledItems = items.filter((n) => n.enabled !== false);
+        const pickedInGrp = enabledItems.filter((n) => checkedSet.has(n.id)).length;
+        const grpCbHtml = checkable
+          ? `<input type="checkbox" class="pt-tree-cb" data-tree-grp-cb="${esc(grp.id)}" ${enabledItems.length > 0 && pickedInGrp === enabledItems.length ? "checked" : ""} ${enabledItems.length === 0 ? "disabled" : ""}>`
+          : "";
         const grpAddHtml = editable
           ? `<button type="button" class="pt-tree-op pt-grp-add" data-tree-add-scope="${esc(grp.scope)}" title="新增${esc(grp.label)}点位">＋</button>`
           : "";
         return `
           <details class="pt-tree-group" open role="treeitem" aria-expanded="true">
             <summary class="pt-tree-group-head">
+              ${grpCbHtml}
               <span class="pt-tree-dot scope-${esc(grp.dot)}"></span>
               <span class="pt-tree-group-title">${esc(grp.label)}</span>
-              <span class="pt-tree-group-cnt">${items.length}</span>
+              <span class="pt-tree-group-cnt">${checkable ? `${pickedInGrp}/${items.length}` : items.length}</span>
               ${grpAddHtml}
             </summary>
             <div class="pt-tree-group-items" role="group">
@@ -496,6 +508,78 @@
     colResizer.addEventListener("pointercancel", stopCol);
     colResizer.addEventListener("dblclick", () => applyTreeW(264));
   }
+
+  /**
+   * 为任意单选工作台页面（训练 / 预测监视 / 周期统计 / 精度评价）生成左侧分类点位树 HTML 与交互绑定
+   */
+  function renderSingleSelectTreeShell({ idPrefix, domain, domainMeta, points, selectedId, keyword = "" }) {
+    const treeHtml = buildDomainPointTreeHtml({
+      domain,
+      points,
+      selectedId,
+      keyword,
+      editable: false,
+    });
+    return `
+      <aside class="panel points-tree-panel" aria-label="${esc(domainMeta.shortLabel)}点位分类树">
+        <div class="panel-head">
+          <h2>${esc(domainMeta.shortLabel)}点位树 (${points.length})</h2>
+        </div>
+        <div class="pt-tree-toolbar">
+          <input id="${esc(idPrefix)}TreeSearch" class="ctrl" type="search" value="${esc(keyword)}" placeholder="搜索点位编号 / 名称 / SAMP">
+        </div>
+        <div class="pt-tree-scroll" id="${esc(idPrefix)}TreeScroll">
+          ${treeHtml}
+        </div>
+      </aside>
+      <button type="button" class="points-col-resizer" id="${esc(idPrefix)}ColResizer" role="separator" aria-orientation="vertical" title="拖动调节左侧点位树宽度 · 双击复位"></button>
+    `;
+  }
+
+  function bindSingleSelectTreeShell({ idPrefix, domain, points, selectedId, searchStoreKey, state, onSelect }) {
+    bindWorkspaceColResizer(
+      document.getElementById(`${idPrefix}Workspace`),
+      document.getElementById(`${idPrefix}ColResizer`)
+    );
+    const scrollEl = document.getElementById(`${idPrefix}TreeScroll`);
+    const searchEl = document.getElementById(`${idPrefix}TreeSearch`);
+    const bindRows = () => {
+      if (!scrollEl) return;
+      scrollEl.querySelectorAll("[data-tree-pt]").forEach((row) => {
+        row.addEventListener("click", () => {
+          const pid = row.dataset.treePt;
+          if (!pid || pid === state.selectedPoint) return;
+          state.selectedPoint = pid;
+          state.selectedPointByDomain[domain] = pid;
+          onSelect?.(pid);
+        });
+      });
+    };
+    bindRows();
+    searchEl?.addEventListener("input", (e) => {
+      const kw = e.target.value || "";
+      if (!state._treeSearchByKey) state._treeSearchByKey = {};
+      state._treeSearchByKey[searchStoreKey] = kw;
+      if (scrollEl) {
+        scrollEl.innerHTML = buildDomainPointTreeHtml({
+          domain,
+          points,
+          selectedId: state.selectedPoint || selectedId,
+          keyword: kw,
+          editable: false,
+        });
+        bindRows();
+      }
+    });
+  }
+
+  window.ForecastPointTree = {
+    getScopeGroupDefs,
+    buildDomainPointTreeHtml,
+    bindWorkspaceColResizer,
+    renderSingleSelectTreeShell,
+    bindSingleSelectTreeShell,
+  };
 
   /* ==================== 1. 预测点定义 (/points) ==================== */
   async function renderDomainPoints(ctx) {
@@ -1446,7 +1530,8 @@
   async function renderDomainLaunch(ctx) {
     const { state, api, domain, domainMeta } = ctx;
     const backendKind = domain === "weather" ? "weather" : "energy";
-    const enabledPts = state.pointsForDomain(domain).filter((p) => p.enabled);
+    const domainPoints = state.pointsForDomain(domain);
+    const enabledPts = domainPoints.filter((p) => p.enabled !== false);
     const allowedIds = new Set(enabledPts.map((p) => p.id));
     const horizon = state.activeHorizon || "day_ahead";
     const [runsRes, schRes, modelsRes] = await Promise.all([
@@ -1454,6 +1539,8 @@
       api.get("/api/schedules"),
       api.get(`/api/models?horizon=${encodeURIComponent(horizon)}&limit=100`),
     ]);
+    if (ctx.isStale?.()) return;
+
     const runs = (runsRes.runs || []).filter((r) => (r.forecast_kind === backendKind || r.forecast_kind === "combined") && (!allowedIds.size || allowedIds.has(r.point_id)));
     const schedules = (schRes.schedules || []).filter((s) => s.forecast_kind === backendKind || s.forecast_kind === "combined");
     const availModels = (modelsRes.models || []).filter(
@@ -1467,6 +1554,21 @@
       }
     });
 
+    if (!state._launchCheckedByDomain) state._launchCheckedByDomain = {};
+    let checkedSet = state._launchCheckedByDomain[domain];
+    if (!(checkedSet instanceof Set)) {
+      checkedSet = new Set(enabledPts.slice(0, 3).map((p) => p.id));
+      state._launchCheckedByDomain[domain] = checkedSet;
+    } else {
+      // 剔除已不存在或停用的点位
+      checkedSet = new Set([...checkedSet].filter((id) => allowedIds.has(id)));
+      if (!checkedSet.size && enabledPts.length) checkedSet.add(enabledPts[0].id);
+      state._launchCheckedByDomain[domain] = checkedSet;
+    }
+    if (!state._treeSearchByKey) state._treeSearchByKey = {};
+    const searchKey = `launch:${domain}`;
+    let searchKw = state._treeSearchByKey[searchKey] || "";
+
     U().renderKpiStrip([
       { label: "库", value: domainMeta.dbName, tone: "accent" },
       { label: "可启动点位", value: String(enabledPts.length), tone: "ok" },
@@ -1474,13 +1576,46 @@
       { label: "定时计划", value: `${schedules.filter((s) => s.enabled).length}/${schedules.length}` },
     ]);
 
+    const buildLaunchTree = () =>
+      buildDomainPointTreeHtml({
+        domain,
+        points: domainPoints,
+        checkedIds: checkedSet,
+        keyword: searchKw,
+        editable: false,
+        checkable: true,
+        metaFormatter: (pt) => {
+          if (pt.enabled === false) return `${pt.id} · 已停用`;
+          const am = activeByPt.get(pt.id);
+          const shortCode = am ? String(am.model_id || "").split("-").pop() : "";
+          return shortCode ? `${pt.id} · 生效模 ${shortCode}` : `${pt.id} · 在线兜底`;
+        },
+      });
+
     const stage = document.getElementById("viewStage");
     stage.innerHTML = `
-      <div class="stack-top-bottom">
-        <section class="panel compact-form-panel">
+      <div class="points-workspace" id="launchWorkspace">
+        <aside class="panel points-tree-panel" aria-label="${esc(domainMeta.shortLabel)}启动点位树">
           <div class="panel-head">
-            <h2>${esc(domainMeta.label)}手动启动</h2>
+            <h2>${esc(domainMeta.shortLabel)}点位树 (<span id="launchPickedCnt">${checkedSet.size}</span>/${enabledPts.length})</h2>
             <div class="panel-head-actions">
+              <button type="button" class="btn-link" id="launchSelAllBtn">全选</button>
+              <button type="button" class="btn-link" id="launchClrAllBtn">清空</button>
+            </div>
+          </div>
+          <div class="pt-tree-toolbar">
+            <input id="launchTreeSearch" class="ctrl" type="search" value="${esc(searchKw)}" placeholder="搜索点位编号 / 名称 / SAMP">
+          </div>
+          <div class="pt-tree-scroll" id="launchTreeScroll">
+            ${buildLaunchTree()}
+          </div>
+        </aside>
+
+        <button type="button" class="points-col-resizer" id="launchColResizer" role="separator" aria-orientation="vertical" title="拖动调节左侧点位树宽度 · 双击复位"></button>
+
+        <div class="points-main-col">
+          <section class="panel compact-form-panel">
+            <div class="panel-head" style="margin:0">
               <div class="seg-group" id="launchHorSeg">
                 ${[
                   { id: "week_ahead", label: "周前 7d" },
@@ -1488,93 +1623,157 @@
                   { id: "ultrashort", label: "日内 4h" },
                 ].map((h) => `<button type="button" class="seg-btn ${horizon === h.id ? "active" : ""}" data-lh="${h.id}">${h.label}</button>`).join("")}
               </div>
-              <select id="launchModelSel" class="ctrl" style="min-width:210px;max-width:290px" aria-label="推理模型">
-                <option value="">自动读取各点生效模型 (active)</option>
-                ${availModels
-                  .map((m) => `<option value="${esc(m.model_id)}">${m.is_active ? "★ " : ""}${esc(m.point_id || "通用")} · ${esc((m.model_id || "").slice(-10))} (${esc(m.model_name || m.strategy)})</option>`)
-                  .join("")}
-              </select>
-              <button type="button" class="btn btn-primary" id="launchExecBtn">▶ 启动所选点预测</button>
-            </div>
-          </div>
-          <div class="check-grid" id="launchGrid">
-            ${enabledPts
-              .map((pt, i) => {
-                const am = activeByPt.get(pt.id);
-                const shortCode = am ? String(am.model_id || "").split("-").pop() : "";
-                const modelHint = shortCode ? `生效模 ${shortCode}` : "无模型(在线兜底)";
-                return `<label class="check-tile ${i < 3 ? "is-checked" : ""}">
-                  <input type="checkbox" value="${esc(pt.id)}" ${i < 3 ? "checked" : ""}>
-                  <span class="tile-text">
-                    <b>${esc(pt.name)}</b>
-                    <small>${esc(pt.id)} · ${esc(modelHint)}</small>
-                  </span>
-                </label>`;
-              })
-              .join("") || `<div style="color:var(--text-secondary)">当前域无可用启用点位</div>`}
-          </div>
-        </section>
-
-        <div class="split-2">
-          <section class="panel">
-            <div class="panel-head">
-              <h2>自动定时计划 (${schedules.length})</h2>
-              <button type="button" class="btn" id="launchAddSchBtn">＋ 新增定时</button>
-            </div>
-            <div class="table-wrap">
-              <table class="data-table">
-                <thead><tr><th>任务名称</th><th>周期</th><th class="num">频率</th><th>状态</th><th>操作</th></tr></thead>
-                <tbody>
-                  ${schedules
-                    .map((s) => `<tr>
-                      <td><b>${esc(s.name)}</b></td>
-                      <td>${esc(t(`horizon.${s.horizon}`))}</td>
-                      <td class="num">${s.cadence_minutes}m</td>
-                      <td><span class="pill ${s.enabled ? "ok" : "danger"}">${s.enabled ? "启用" : "停用"}</span></td>
-                      <td>
-                        <button type="button" class="btn-link" data-tog-sch="${esc(s.schedule_id)}" data-en="${s.enabled ? "0" : "1"}">${s.enabled ? "停用" : "启用"}</button>
-                        <button type="button" class="btn-link danger" data-del-sch="${esc(s.schedule_id)}">删除</button>
-                      </td>
-                    </tr>`)
-                    .join("") || `<tr><td colspan="5" class="empty-cell">暂无定时计划</td></tr>`}
-                </tbody>
-              </table>
+              <div class="panel-head-actions">
+                <select id="launchModelSel" class="ctrl" style="min-width:210px;max-width:290px" aria-label="推理模型">
+                  <option value="">自动读取各点生效模型 (active)</option>
+                  ${availModels
+                    .map((m) => `<option value="${esc(m.model_id)}">${m.is_active ? "★ " : ""}${esc(m.point_id || "通用")} · ${esc((m.model_id || "").slice(-10))} (${esc(m.model_name || m.strategy)})</option>`)
+                    .join("")}
+                </select>
+                <button type="button" class="btn btn-primary" id="launchExecBtn">▶ 启动预测 (${checkedSet.size})</button>
+              </div>
             </div>
           </section>
 
-          <section class="panel">
-            <div class="panel-head"><h2>近期执行记录 (${runs.length})</h2></div>
-            <div class="table-wrap">
-              <table class="data-table">
-                <thead><tr><th>点位</th><th>周期</th><th>使用模型</th><th>状态</th><th class="num">入库行</th><th>时间</th></tr></thead>
-                <tbody>
-                  ${runs
-                    .slice(0, 18)
-                    .map((r) => {
-                      const mCell = r.model_id
-                        ? `<span class="pill ok mono" title="${esc(r.model_id)} · ${esc(r.model_name || "")}">${esc(String(r.model_id).slice(-10))}</span>`
-                        : `<span class="pill">${esc(r.model_name || "在线基线")}</span>`;
-                      return `<tr>
-                        <td><b>${esc(state.pointName(r.point_id))}</b></td>
-                        <td>${esc(t(`horizon.${r.horizon}`))}</td>
-                        <td>${mCell}</td>
-                        <td>${U().statusPill(r.status)}</td>
-                        <td class="num">${r.rows_written ?? 0}</td>
-                        <td class="num">${U().fmtTs(r.finished_at || r.started_at)}</td>
-                      </tr>`;
-                    })
-                    .join("") || `<tr><td colspan="6" class="empty-cell">暂无执行记录</td></tr>`}
-                </tbody>
-              </table>
-            </div>
-          </section>
+          <div class="split-2">
+            <section class="panel">
+              <div class="panel-head">
+                <h2>自动定时计划 (${schedules.length})</h2>
+                <button type="button" class="btn" id="launchAddSchBtn">＋ 新增定时</button>
+              </div>
+              <div class="table-wrap">
+                <table class="data-table">
+                  <thead><tr><th>任务名称</th><th>周期</th><th class="num">频率</th><th>状态</th><th>操作</th></tr></thead>
+                  <tbody>
+                    ${schedules
+                      .map((s) => `<tr>
+                        <td><b>${esc(s.name)}</b></td>
+                        <td>${esc(t(`horizon.${s.horizon}`))}</td>
+                        <td class="num">${s.cadence_minutes}m</td>
+                        <td><span class="pill ${s.enabled ? "ok" : "danger"}">${s.enabled ? "启用" : "停用"}</span></td>
+                        <td>
+                          <button type="button" class="btn-link" data-tog-sch="${esc(s.schedule_id)}" data-en="${s.enabled ? "0" : "1"}">${s.enabled ? "停用" : "启用"}</button>
+                          <button type="button" class="btn-link danger" data-del-sch="${esc(s.schedule_id)}">删除</button>
+                        </td>
+                      </tr>`)
+                      .join("") || `<tr><td colspan="5" class="empty-cell">暂无定时计划</td></tr>`}
+                  </tbody>
+                </table>
+              </div>
+            </section>
+
+            <section class="panel">
+              <div class="panel-head"><h2>近期执行记录 (${runs.length})</h2></div>
+              <div class="table-wrap">
+                <table class="data-table">
+                  <thead><tr><th>点位</th><th>周期</th><th>使用模型</th><th>状态</th><th class="num">入库行</th><th>时间</th></tr></thead>
+                  <tbody>
+                    ${runs
+                      .slice(0, 18)
+                      .map((r) => {
+                        const mCell = r.model_id
+                          ? `<span class="pill ok mono" title="${esc(r.model_id)} · ${esc(r.model_name || "")}">${esc(String(r.model_id).slice(-10))}</span>`
+                          : `<span class="pill">${esc(r.model_name || "在线基线")}</span>`;
+                        return `<tr>
+                          <td><b>${esc(state.pointName(r.point_id))}</b></td>
+                          <td>${esc(t(`horizon.${r.horizon}`))}</td>
+                          <td>${mCell}</td>
+                          <td>${U().statusPill(r.status)}</td>
+                          <td class="num">${r.rows_written ?? 0}</td>
+                          <td class="num">${U().fmtTs(r.finished_at || r.started_at)}</td>
+                        </tr>`;
+                      })
+                      .join("") || `<tr><td colspan="6" class="empty-cell">暂无执行记录</td></tr>`}
+                  </tbody>
+                </table>
+              </div>
+            </section>
+          </div>
         </div>
       </div>
     `;
 
-    stage.querySelectorAll("#launchGrid input[type=checkbox]").forEach((cb) => {
-      cb.addEventListener("change", () => cb.closest(".check-tile")?.classList.toggle("is-checked", cb.checked));
+    bindWorkspaceColResizer(document.getElementById("launchWorkspace"), document.getElementById("launchColResizer"));
+
+    const syncLaunchPickedUI = () => {
+      const cntEl = document.getElementById("launchPickedCnt");
+      if (cntEl) cntEl.textContent = String(checkedSet.size);
+      const execBtn = document.getElementById("launchExecBtn");
+      if (execBtn) execBtn.textContent = `▶ 启动预测 (${checkedSet.size})`;
+    };
+
+    const redrawLaunchTree = () => {
+      const scroll = document.getElementById("launchTreeScroll");
+      if (!scroll) return;
+      scroll.innerHTML = buildLaunchTree();
+      bindLaunchTreeEvents();
+      syncLaunchPickedUI();
+    };
+
+    const bindLaunchTreeEvents = () => {
+      const scroll = document.getElementById("launchTreeScroll");
+      if (!scroll) return;
+      // 更新分组复选框半选态
+      getScopeGroupDefs(domain).forEach((grp) => {
+        const gCb = scroll.querySelector(`[data-tree-grp-cb="${CSS.escape(grp.id)}"]`);
+        if (!gCb) return;
+        const items = (domain === "weather" ? domainPoints : domainPoints.filter((p) => (p.scope_level || "grid") === grp.id)).filter((p) => p.enabled !== false);
+        const picked = items.filter((p) => checkedSet.has(p.id)).length;
+        gCb.checked = items.length > 0 && picked === items.length;
+        gCb.indeterminate = picked > 0 && picked < items.length;
+      });
+
+      scroll.querySelectorAll("[data-tree-grp-cb]").forEach((cb) => {
+        cb.addEventListener("click", (e) => e.stopPropagation());
+        cb.addEventListener("change", () => {
+          const gid = cb.dataset.treeGrpCb;
+          const items = (domain === "weather" ? domainPoints : domainPoints.filter((p) => (p.scope_level || "grid") === gid)).filter((p) => p.enabled !== false);
+          items.forEach((p) => {
+            if (cb.checked) checkedSet.add(p.id);
+            else checkedSet.delete(p.id);
+          });
+          redrawLaunchTree();
+        });
+      });
+
+      scroll.querySelectorAll("[data-tree-cb]").forEach((cb) => {
+        cb.addEventListener("click", (e) => e.stopPropagation());
+        cb.addEventListener("change", () => {
+          const pid = cb.dataset.treeCb;
+          if (!allowedIds.has(pid)) return;
+          if (cb.checked) checkedSet.add(pid);
+          else checkedSet.delete(pid);
+          redrawLaunchTree();
+        });
+      });
+
+      scroll.querySelectorAll("[data-tree-pt]").forEach((row) => {
+        row.addEventListener("click", (e) => {
+          if (e.target.closest("input")) return;
+          const pid = row.dataset.treePt;
+          if (!allowedIds.has(pid)) return;
+          if (checkedSet.has(pid)) checkedSet.delete(pid);
+          else checkedSet.add(pid);
+          redrawLaunchTree();
+        });
+      });
+    };
+    bindLaunchTreeEvents();
+
+    document.getElementById("launchTreeSearch")?.addEventListener("input", (e) => {
+      searchKw = e.target.value || "";
+      state._treeSearchByKey[searchKey] = searchKw;
+      redrawLaunchTree();
     });
+    document.getElementById("launchSelAllBtn")?.addEventListener("click", () => {
+      enabledPts.forEach((p) => checkedSet.add(p.id));
+      redrawLaunchTree();
+    });
+    document.getElementById("launchClrAllBtn")?.addEventListener("click", () => {
+      checkedSet.clear();
+      redrawLaunchTree();
+    });
+
     stage.querySelectorAll("#launchHorSeg [data-lh]").forEach((btn) => {
       btn.addEventListener("click", () => {
         state.activeHorizon = btn.dataset.lh;
@@ -1583,8 +1782,8 @@
     });
     document.getElementById("launchExecBtn")?.addEventListener("click", async (e) => {
       const btn = e.currentTarget;
-      const picked = [...stage.querySelectorAll("#launchGrid input:checked")].map((cb) => cb.value);
-      if (!picked.length) { ctx.toast("请至少勾选 1 个预测点", "warn"); return; }
+      const picked = [...checkedSet].filter((id) => allowedIds.has(id));
+      if (!picked.length) { ctx.toast("请先在左侧点位树勾选至少 1 个预测点", "warn"); return; }
       const chosenModelId = document.getElementById("launchModelSel")?.value || "";
       if (btn) btn.disabled = true;
       try {

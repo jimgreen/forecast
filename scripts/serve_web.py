@@ -118,8 +118,9 @@ def build_history_center_payload(
 def build_daily_dashboard_payload(
     point_id: str = "P001",
     day: str = "today",
+    target_date: str | None = None,
 ) -> dict[str, object]:
-    return _ANALYTICS.build_daily_dashboard_payload(point_id, day)
+    return _ANALYTICS.build_daily_dashboard_payload(point_id, day, target_date)
 
 
 def build_period_stats_payload(
@@ -998,8 +999,9 @@ def compare_and_ensemble_models(
     object_id: str | None = None,
     strategies: list[str] | None = None,
     custom_weights: dict[str, float] | None = None,
+    target_date: str | None = None,
 ) -> dict[str, object]:
-    """对同一预测点运行多种已训练/候选模型，横向比较误差并生成加权平均集成结果。"""
+    """对同一预测点运行多种已训练/候选模型，横向比较误差并生成加权平均集成结果（支持指定查询日期）。"""
     if horizon not in HORIZONS:
         raise ValueError("unsupported horizon")
     kind = resolve_domain_kind(domain, None) or "combined"
@@ -1007,49 +1009,92 @@ def compare_and_ensemble_models(
     if not selected_strategies:
         selected_strategies = ["hybrid_ridge", "ridge_baseline"]
 
+    date_str = str(target_date).strip()[:10] if target_date else None
+    if date_str and len(date_str) != 10:
+        date_str = None
+
     limits = capacity_limits(point_id, object_id)
     local_weather, _ = resolve_weather_observation_frame(point_id)
+    bounds = DB.get_data_date_bounds(point_id, "weather" if kind == "weather" else domain)
     if kind == "weather":
         frame, _ = load_weather_training_frame(point_id)
-        if len(frame) < 64:
-            frame = load_demo_frame()[["timestamp", *WEATHER_TARGETS]]
         targets = WEATHER_TARGETS
     else:
         frame = load_power_training_frame(point_id)
-        if len(frame) < 64:
-            frame = load_demo_frame()
-        frame, _ = prepare_power_training_frame(frame)
-        settings = DB.get_settings()
-        frame, _ = clean_unknown_curtailment_training_frame(
-            frame,
-            policy=str(settings.get("curtailmentCleaningPolicy", "upper_envelope_filter")),
-            quantile=float(settings.get("curtailmentEnvelopeQuantile", 0.85) or 0.85),
-            drop_ratio=float(settings.get("curtailmentDropRatio", 0.45) or 0.45),
-        )
+        if not frame.empty:
+            frame, _ = prepare_power_training_frame(frame)
+            settings = DB.get_settings()
+            frame, _ = clean_unknown_curtailment_training_frame(
+                frame,
+                policy=str(settings.get("curtailmentCleaningPolicy", "upper_envelope_filter")),
+                quantile=float(settings.get("curtailmentEnvelopeQuantile", 0.85) or 0.85),
+                drop_ratio=float(settings.get("curtailmentDropRatio", 0.45) or 0.45),
+            )
         targets = ("load_kw",) if domain == "load" else ("pv_power_kw", "wind_power_kw") if domain == "renewable" else energy_targets_for(frame)
 
-    holdout = min(horizon_count(horizon), max(16, len(frame) // 5))
-    train_df = frame.iloc[:-holdout].copy().set_index("timestamp")
-    val_df = frame.iloc[-holdout:].copy().set_index("timestamp")
-    val_weather = val_df[list(WEATHER_TARGETS)] if all(c in val_df.columns for c in WEATHER_TARGETS) else fused_future_weather(point_id, horizon, val_df.index, local=local_weather)
+    def _empty_compare_result(reason: str) -> dict[str, object]:
+        return {
+            "point_id": point_id,
+            "object_id": object_id,
+            "horizon": horizon,
+            "target_date": date_str,
+            "domain": domain,
+            "primary_target": targets[0] if targets else "renewable_power_kw",
+            "has_data": False,
+            "reason": reason,
+            "available_date_range": bounds,
+            "weights": {},
+            "models": [],
+            "ensemble": {
+                "strategy": "weighted_ensemble",
+                "name": MODEL_STRATEGIES["weighted_ensemble"],
+                "metrics": {},
+                "series": [],
+            },
+            "validation_scatter": [],
+        }
 
-    future_index = make_future_index(forecast_anchor(frame), horizon)
-    if kind == "weather":
+    if frame.empty or len(frame) < 32:
+        return _empty_compare_result("数据库暂无该点位足够的历史实测数据")
+
+    steps = horizon_count(horizon)
+    holdout = min(steps, max(16, len(frame) // 5))
+    frame = frame.sort_values("timestamp").reset_index(drop=True)
+    ts_series = pd.to_datetime(frame["timestamp"], utc=True, format="ISO8601")
+
+    if date_str:
+        day_start = pd.Timestamp(f"{date_str}T00:00:00Z")
+        day_end = day_start + pd.Timedelta(minutes=15 * (steps - 1))
+        in_day_mask = (ts_series >= day_start) & (ts_series <= day_end)
+        before_mask = ts_series < day_start
+        if int(in_day_mask.sum()) < 8 or int(before_mask.sum()) < 24:
+            return _empty_compare_result(f"数据库在 {date_str} 暂无该点位可验证的实测记录")
+        train_df = frame.loc[before_mask].copy().set_index("timestamp")
+        val_df = frame.loc[in_day_mask].copy().set_index("timestamp")
+        future_index = val_df.index
+    else:
+        train_df = frame.iloc[:-holdout].copy().set_index("timestamp")
+        val_df = frame.iloc[-holdout:].copy().set_index("timestamp")
+        future_index = make_future_index(forecast_anchor(frame), horizon)
+    val_weather = val_df[list(WEATHER_TARGETS)] if all(c in val_df.columns for c in WEATHER_TARGETS) else fused_future_weather(point_id, horizon, val_df.index, local=local_weather)
+    if date_str:
+        future_weather = val_weather
+    elif kind == "weather":
         future_weather = fused_future_weather(point_id, horizon, future_index, local=local_weather)
     else:
         linked_weather, _, _ = load_linked_weather_forecast(point_id, horizon, future_index)
         future_weather = linked_weather if linked_weather is not None else fused_future_weather(point_id, horizon, future_index, local=local_weather)
 
-    saved_weights = DB.get_settings().get(ensemble_weight_key(point_id, horizon, domain))
+    saved_weights = DB.get_ensemble_weights(point_id, horizon, domain) or DB.get_settings().get(ensemble_weight_key(point_id, horizon, domain))
     model_results: list[dict[str, object]] = []
     val_preds: dict[str, pd.DataFrame] = {}
     fut_preds: dict[str, pd.DataFrame] = {}
     inv_rmse_scores: dict[str, float] = {}
 
     for strat in selected_strategies:
-        val_pred = predict_with_strategy(train_df, targets, len(val_df), val_weather, limits, strat, f"val:{point_id}:{object_id}:{domain}")
+        val_pred = predict_with_strategy(train_df, targets, len(val_df), val_weather, limits, strat, f"val:{point_id}:{object_id}:{domain}:{date_str}")
         val_pred.index = val_df.index
-        fut_pred = predict_with_strategy(frame.set_index("timestamp"), targets, horizon_count(horizon), future_weather, limits, strat, f"fut:{point_id}:{object_id}:{domain}")
+        fut_pred = val_pred.copy() if date_str else predict_with_strategy(frame.set_index("timestamp"), targets, len(future_weather), future_weather, limits, strat, f"fut:{point_id}:{object_id}:{domain}")
         val_preds[strat] = val_pred
         fut_preds[strat] = fut_pred
         per_target = {col: metric_values(val_df[col], val_pred[col]) for col in targets if col in val_df.columns and col in val_pred.columns}
@@ -1114,10 +1159,28 @@ def compare_and_ensemble_models(
     for item in model_results:
         item["weight"] = weights[str(item["strategy"])]
 
+    eff_date = date_str or (pd.Timestamp(val_df.index[0]).strftime("%Y-%m-%d") if len(val_df.index) else utc_now()[:10])
+    try:
+        DB.save_ensemble_comparisons(
+            point_id,
+            horizon,
+            domain,
+            eff_date,
+            [
+                *[{"strategy": m["strategy"], "metrics": m["metrics"], "weight": m["weight"], "sample_count": len(val_df)} for m in model_results],
+                {"strategy": "weighted_ensemble", "metrics": ens_metrics, "weight": 1.0, "sample_count": len(val_df)},
+            ],
+        )
+    except Exception:
+        pass
+
     return {
         "point_id": point_id,
         "object_id": object_id,
         "horizon": horizon,
+        "target_date": eff_date,
+        "has_data": True,
+        "available_date_range": bounds,
         "domain": domain,
         "targets": list(targets),
         "primary_target": primary_target,
@@ -1792,6 +1855,7 @@ class Handler(BaseHTTPRequestHandler):
                     cached_payload = build_daily_dashboard_payload(
                         point_id=query.get("point_id", ["P001"])[0],
                         day=query.get("day", ["today"])[0],
+                        target_date=query.get("date", [None])[0],
                     )
                     _HOT_CACHE.set(cache_key, cached_payload)
                 self.json_response(cached_payload)
@@ -1848,6 +1912,7 @@ class Handler(BaseHTTPRequestHandler):
                     horizons=horizons,
                     kind=kind,
                     object_id=query.get("object_id", [None])[0],
+                    target_date=query.get("date", [None])[0],
                 )})
             elif parsed.path == "/api/weather-observations":
                 start_utc = query_time_bound(query, "start")
@@ -1885,17 +1950,21 @@ class Handler(BaseHTTPRequestHandler):
                 object_id = str(payload["object_id"]) if payload.get("object_id") else None
                 strategies = payload.get("strategies") if isinstance(payload.get("strategies"), list) else None
                 weights = payload.get("weights") if isinstance(payload.get("weights"), dict) else None
+                target_date = str(payload.get("target_date") or "").strip()[:10] or None
                 is_read_only = not payload.get("save_weights") and not payload.get("publish_ensemble")
-                cache_key = f"ens:{point_id}:{horizon}:{domain}:{object_id}:{strategies}:{weights}"
+                cache_key = f"ens:{point_id}:{horizon}:{domain}:{object_id}:{strategies}:{weights}:{target_date}"
                 result = _HOT_CACHE.get(cache_key) if is_read_only else None
                 if result is None:
-                    result = compare_and_ensemble_models(point_id, horizon, domain, object_id, strategies, weights)
+                    result = compare_and_ensemble_models(point_id, horizon, domain, object_id, strategies, weights, target_date=target_date)
                     if is_read_only:
                         _HOT_CACHE.set(cache_key, result)
-                if payload.get("save_weights") and isinstance(result.get("weights"), dict):
+                if payload.get("save_weights") and isinstance(result.get("weights"), dict) and result["weights"]:
+                    DB.save_ensemble_weights(point_id, horizon, domain, result["weights"])
                     DB.save_settings({ensemble_weight_key(point_id, horizon, domain): result["weights"]})
                     _HOT_CACHE.invalidate()
                 if payload.get("publish_ensemble"):
+                    if not result.get("has_data") or not result.get("ensemble", {}).get("series"):
+                        raise ValueError("数据库暂无该时段有效对比数据，无法发布加权集成")
                     run_id = new_id("ENS")
                     kind = resolve_domain_kind(domain, None) or "combined"
                     DB.create_run(run_id, point_id, kind, horizon, "manual", object_id=object_id or point_id)

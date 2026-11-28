@@ -475,9 +475,29 @@
       { id: "day_ahead", label: "日前 24h" },
       { id: "ultrashort", label: "日内 4h" },
     ];
-    const showHorizon = ctxMode === "point_horizon" || ctxMode === "horizon_only";
+    const todayIso = () => {
+      const d = new Date();
+      return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+    };
+    const shiftIsoDay = (iso, delta) => {
+      const m = String(iso || "").match(/^(\d{4})-(\d{2})-(\d{2})$/);
+      const dt = m ? new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3])) : new Date();
+      dt.setDate(dt.getDate() + delta);
+      return `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, "0")}-${String(dt.getDate()).padStart(2, "0")}`;
+    };
+    if (!state.evalDate) state.evalDate = todayIso();
+
+    const showDate = ctxMode === "horizon_date";
+    const showHorizon = ctxMode === "point_horizon" || ctxMode === "horizon_only" || ctxMode === "horizon_date";
     const showPointSelect = ctxMode === "point_only" || ctxMode === "point_horizon";
     ctrlEl.innerHTML =
+      (showDate
+        ? `<div class="time-stepper" aria-label="查询日期">
+            <button type="button" class="btn time-step-btn" id="ctxEvalDatePrev" title="前一天">◀</button>
+            <input type="date" id="ctxEvalDate" class="ctrl time-step-input" value="${esc(state.evalDate)}" aria-label="评价查询日期">
+            <button type="button" class="btn time-step-btn" id="ctxEvalDateNext" title="后一天">▶</button>
+          </div>`
+        : "") +
       (showHorizon
         ? `<div class="seg-group" id="ctxHorizonSeg">${horizons.map((h) => `<button type="button" class="seg-btn ${state.activeHorizon === h.id ? "active" : ""}" data-ctx-h="${h.id}">${h.label}</button>`).join("")}</div>`
         : "") +
@@ -492,6 +512,20 @@
         state.activeHorizon = btn.dataset.ctxH;
         renderCurrentRoute();
       });
+    });
+    document.getElementById("ctxEvalDate")?.addEventListener("change", (e) => {
+      if (e.target.value) {
+        state.evalDate = e.target.value;
+        renderCurrentRoute();
+      }
+    });
+    document.getElementById("ctxEvalDatePrev")?.addEventListener("click", () => {
+      state.evalDate = shiftIsoDay(state.evalDate, -1);
+      renderCurrentRoute();
+    });
+    document.getElementById("ctxEvalDateNext")?.addEventListener("click", () => {
+      state.evalDate = shiftIsoDay(state.evalDate, 1);
+      renderCurrentRoute();
     });
     document.getElementById("ctxPointSelect")?.addEventListener("change", (e) => {
       state.selectedPoint = e.target.value;

@@ -36,15 +36,13 @@
   };
 
   const TIME_MODES = [
-    { id: "today", label: "当日" },
-    { id: "this_month", label: "当月" },
-    { id: "this_year", label: "当年" },
-    { id: "date", label: "指定日期" },
-    { id: "month", label: "指定月份" },
+    { id: "day", label: "当日" },
+    { id: "month", label: "当月" },
+    { id: "year", label: "当年" },
   ];
 
   const monitorState = {
-    windowMode: "today",
+    granularity: "day", // "day" | "month" | "year"
     metric: "",
     targetValue: "",
     errMetric: "mae",
@@ -54,31 +52,50 @@
     timer: null,
   };
 
-  function defaultTargetFor(mode) {
+  function defaultTargetFor(gran) {
     const now = new Date();
     const pad = (n) => String(n).padStart(2, "0");
     const yyyy = now.getFullYear();
     const mm = pad(now.getMonth() + 1);
     const dd = pad(now.getDate());
-    const hh = pad(now.getHours());
-    const mi = pad(Math.floor(now.getMinutes() / 15) * 15);
-    if (mode === "at_time") return `${yyyy}-${mm}-${dd}T${hh}:${mi}`;
-    if (mode === "date") return `${yyyy}-${mm}-${dd}`;
-    if (mode === "month") return `${yyyy}-${mm}`;
-    if (mode === "year") return String(yyyy);
-    return "";
+    if (gran === "month") return `${yyyy}-${mm}`;
+    if (gran === "year") return String(yyyy);
+    return `${yyyy}-${mm}-${dd}`;
   }
 
-  function renderTargetPicker(mode, currentVal) {
-    const val = currentVal || defaultTargetFor(mode);
-    if (mode === "at_time") return `<input type="datetime-local" id="monTargetInput" class="ctrl" value="${esc(val.slice(0, 16))}">`;
-    if (mode === "date") return `<input type="date" id="monTargetInput" class="ctrl" value="${esc(val.slice(0, 10))}">`;
-    if (mode === "month") return `<input type="month" id="monTargetInput" class="ctrl" value="${esc(val.slice(0, 7))}">`;
-    if (mode === "year") {
-      const y = Number(val) || new Date().getFullYear();
-      return `<select id="monTargetInput" class="ctrl">${[y - 2, y - 1, y, y + 1].map((yr) => `<option value="${yr}" ${yr === y ? "selected" : ""}>${yr} 年</option>`).join("")}</select>`;
+  function shiftTargetValue(gran, val, delta) {
+    const pad = (n) => String(n).padStart(2, "0");
+    const cur = val || defaultTargetFor(gran);
+    if (gran === "year") {
+      const y = Number(String(cur).slice(0, 4)) || new Date().getFullYear();
+      return String(y + delta);
     }
-    return "";
+    if (gran === "month") {
+      const m = String(cur).match(/^(\d{4})-(\d{2})/);
+      const dt = m ? new Date(Number(m[1]), Number(m[2]) - 1 + delta, 1) : new Date();
+      return `${dt.getFullYear()}-${pad(dt.getMonth() + 1)}`;
+    }
+    const m = String(cur).match(/^(\d{4})-(\d{2})-(\d{2})/);
+    const dt = m ? new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]) + delta) : new Date();
+    return `${dt.getFullYear()}-${pad(dt.getMonth() + 1)}-${pad(dt.getDate())}`;
+  }
+
+  function formatPeriodText(gran, val) {
+    const v = val || defaultTargetFor(gran);
+    if (gran === "year") return `${String(v).slice(0, 4)}年`;
+    if (gran === "month") return String(v).slice(0, 7);
+    return String(v).slice(0, 10);
+  }
+
+  function renderTargetPicker(gran, currentVal) {
+    const val = currentVal || defaultTargetFor(gran);
+    if (gran === "month") return `<input type="month" id="monTargetInput" class="ctrl time-step-input" value="${esc(val.slice(0, 7))}" aria-label="当前月份">`;
+    if (gran === "year") {
+      const y = Number(String(val).slice(0, 4)) || new Date().getFullYear();
+      const yrs = [y - 3, y - 2, y - 1, y, y + 1, y + 2];
+      return `<select id="monTargetInput" class="ctrl time-step-input" aria-label="当前年份">${yrs.map((yr) => `<option value="${yr}" ${yr === y ? "selected" : ""}>${yr} 年</option>`).join("")}</select>`;
+    }
+    return `<input type="date" id="monTargetInput" class="ctrl time-step-input" value="${esc(val.slice(0, 10))}" aria-label="当前日期">`;
   }
 
   /* ==================== 实时监视 · 大屏主页面 ==================== */
@@ -113,9 +130,9 @@
     U().renderKpiStrip([
       { label: "监视主点", value: monToday.point_name, tone: "accent" },
       { label: "实时值", value: num(monToday.latest?.actual, 2), unit, tone: "ok" },
-      { label: "日内合格率", value: `${num(mI.pass_rate, 1)}%`, tone: "ok" },
-      { label: "日前合格率", value: `${num(mD.pass_rate, 1)}%`, tone: "accent" },
-      { label: "周前合格率", value: `${num(mW.pass_rate, 1)}%`, tone: "warn" },
+      { label: "日内合格率", value: mI.pass_rate != null ? `${num(mI.pass_rate, 1)}%` : "—", tone: "ok" },
+      { label: "日前合格率", value: mD.pass_rate != null ? `${num(mD.pass_rate, 1)}%` : "—", tone: "accent" },
+      { label: "周前合格率", value: mW.pass_rate != null ? `${num(mW.pass_rate, 1)}%` : "—", tone: "warn" },
       { label: "日/月/年 MAE", value: `${num(mI.mae, 2)} / ${num(monMonth.metrics?.intraday?.mae, 2)} / ${num(monYear.metrics?.intraday?.mae, 2)}`, unit },
     ]);
 
@@ -244,16 +261,16 @@
       e.currentTarget.classList.toggle("active", monOverlayWeather);
       drawMonScrChart();
     });
-    C().renderGauge(document.getElementById("monScrG1"), mI.pass_rate ?? 0, { unit: "%", label: "日内", color: p.ok });
-    C().renderGauge(document.getElementById("monScrG2"), mD.pass_rate ?? 0, { unit: "%", label: "日前", color: p.c1 });
-    C().renderGauge(document.getElementById("monScrG3"), mW.pass_rate ?? 0, { unit: "%", label: "周前", color: p.c2 });
+    C().renderGauge(document.getElementById("monScrG1"), mI.pass_rate ?? null, { unit: "%", label: "日内", color: p.ok });
+    C().renderGauge(document.getElementById("monScrG2"), mD.pass_rate ?? null, { unit: "%", label: "日前", color: p.c1 });
+    C().renderGauge(document.getElementById("monScrG3"), mW.pass_rate ?? null, { unit: "%", label: "周前", color: p.c2 });
     C().renderColumnChart(
       document.getElementById("monScrTimeCols"),
       ["当日", "当月", "当年"],
       [
-        { label: "日内", color: p.ok, values: [mI.mae || 0, monMonth.metrics?.intraday?.mae || 0, monYear.metrics?.intraday?.mae || 0] },
-        { label: "日前", color: p.c1, values: [mD.mae || 0, monMonth.metrics?.day_ahead?.mae || 0, monYear.metrics?.day_ahead?.mae || 0] },
-        { label: "周前", color: p.c2, values: [mW.mae || 0, monMonth.metrics?.week_ahead?.mae || 0, monYear.metrics?.week_ahead?.mae || 0] },
+        { label: "日内", color: p.ok, values: [mI.mae ?? null, monMonth.metrics?.intraday?.mae ?? null, monYear.metrics?.intraday?.mae ?? null] },
+        { label: "日前", color: p.c1, values: [mD.mae ?? null, monMonth.metrics?.day_ahead?.mae ?? null, monYear.metrics?.day_ahead?.mae ?? null] },
+        { label: "周前", color: p.c2, values: [mW.mae ?? null, monMonth.metrics?.week_ahead?.mae ?? null, monYear.metrics?.week_ahead?.mae ?? null] },
       ],
       { width: 460, height: 130, unit }
     );
@@ -281,17 +298,23 @@
       monitorState.metric = metricChoices[0].id;
     }
 
-    const needTarget = ["at_time", "date", "month", "year"].includes(monitorState.windowMode);
-    if (needTarget && !monitorState.targetValue) {
-      monitorState.targetValue = defaultTargetFor(monitorState.windowMode);
+    const gran = monitorState.granularity || "day";
+    if (
+      !monitorState.targetValue ||
+      (gran === "day" && monitorState.targetValue.length !== 10) ||
+      (gran === "month" && monitorState.targetValue.length !== 7) ||
+      (gran === "year" && monitorState.targetValue.length !== 4)
+    ) {
+      monitorState.targetValue = defaultTargetFor(gran);
     }
+    const apiWindowMode = gran === "day" ? "date" : gran === "month" ? "month" : "year";
 
     const qs = new URLSearchParams({
       point_id: pointId,
       metric: monitorState.metric,
-      window_mode: monitorState.windowMode,
+      window_mode: apiWindowMode,
+      target_value: monitorState.targetValue,
     });
-    if (needTarget && monitorState.targetValue) qs.set("target_value", monitorState.targetValue);
 
     const data = await api.get(`/api/realtime-monitor?${qs}`);
     if (ctx.isStale && ctx.isStale()) return;
@@ -301,139 +324,172 @@
     const mI = data.metrics?.intraday || {};
     const latest = data.latest || {};
     const unit = data.unit || "";
+    const periodText = formatPeriodText(gran, monitorState.targetValue);
+    const stepUnitHint = gran === "day" ? "一天" : gran === "month" ? "一月" : "一年";
+    const availMax = data.available_date_range?.obs_max_date || data.available_date_range?.max_date || "";
 
     U().renderKpiStrip([
       { label: "实时值", value: num(latest.actual, 2), unit, tone: "ok" },
       { label: "日内/日前/周前", value: `${num(latest.intraday, 1)}/${num(latest.day_ahead, 1)}/${num(latest.week_ahead, 1)}`, unit },
       { label: "日内 MAE", value: num(mI.mae, 2), unit, tone: "ok" },
       { label: "日前 MAE", value: num(mD.mae, 2), unit },
-      { label: "合格率", value: `${num(mI.pass_rate, 1)}%`, tone: "ok" },
+      { label: "合格率", value: mI.pass_rate != null ? `${num(mI.pass_rate, 1)}%` : "—", tone: "ok" },
     ]);
+
+    const domMeta = ctx.domainMeta || state.domainMeta(activeDom);
+    const searchKey = `monitor:${activeDom}`;
+    const prevKw = state._treeSearchByKey?.[searchKey] || "";
+    const PT = () => window.ForecastPointTree;
 
     const stage = document.getElementById("viewStage");
     stage.innerHTML = `
-      <div class="stack-top-bottom">
-        <section class="panel compact-form-panel" style="padding:5px 9px">
-          <div class="panel-head" style="margin:0;flex-wrap:wrap;gap:6px">
-            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
-              <select id="monMetricSel" class="ctrl" aria-label="监测变量">
-                ${metricChoices.map((m) => `<option value="${m.id}" ${m.id === monitorState.metric ? "selected" : ""}>${esc(m.label)}</option>`).join("")}
-              </select>
-              <div class="seg-group" id="monTimeModeSeg">
-                ${TIME_MODES.map((tm) => `<button type="button" class="seg-btn ${monitorState.windowMode === tm.id ? "active" : ""}" data-tmode="${tm.id}">${esc(tm.label)}</button>`).join("")}
+      <div class="points-workspace" id="monitorWorkspace">
+        ${PT().renderSingleSelectTreeShell({
+          idPrefix: "monitor",
+          domain: activeDom,
+          domainMeta: domMeta,
+          points: domPts,
+          selectedId: pointId,
+          keyword: prevKw,
+        })}
+        <div class="points-main-col">
+          <section class="panel compact-form-panel" style="padding:5px 9px">
+            <div class="panel-head" style="margin:0;flex-wrap:nowrap;gap:6px">
+              <div style="display:flex;align-items:center;gap:6px;flex-wrap:nowrap;min-width:0">
+                <select id="monMetricSel" class="ctrl" style="max-width:150px" aria-label="监测变量">
+                  ${metricChoices.map((m) => `<option value="${m.id}" ${m.id === monitorState.metric ? "selected" : ""}>${esc(m.label)}</option>`).join("")}
+                </select>
+                <div class="time-stepper" aria-label="时间单位步进">
+                  <button type="button" class="btn time-step-btn" id="monStepPrevBtn" title="左移${stepUnitHint}">◀</button>
+                  <div class="seg-group" id="monTimeModeSeg">
+                    ${TIME_MODES.map((tm) => `<button type="button" class="seg-btn ${gran === tm.id ? "active" : ""}" data-tmode="${tm.id}">${esc(tm.label)}</button>`).join("")}
+                  </div>
+                  <button type="button" class="btn time-step-btn" id="monStepNextBtn" title="右移${stepUnitHint}">▶</button>
+                </div>
+                <div id="monTargetWrap" style="display:inline-flex;align-items:center;gap:4px">
+                  ${renderTargetPicker(gran, monitorState.targetValue)}
+                </div>
+                ${!data.has_data && availMax ? `<button type="button" class="btn" id="monJumpDbBtn" title="跳转至数据库最新有记录日期">库内最新 ${esc(availMax)}</button>` : ""}
               </div>
-              <div id="monTargetWrap" style="display:inline-flex;align-items:center;gap:4px">
-                ${needTarget ? renderTargetPicker(monitorState.windowMode, monitorState.targetValue) : ""}
+              <div class="panel-head-actions" style="flex-wrap:nowrap;flex-shrink:0">
+                <label style="display:inline-flex;align-items:center;gap:4px;font-size:12px;color:var(--text-secondary);cursor:pointer;white-space:nowrap">
+                  <input type="checkbox" id="monAutoChk" ${monitorState.autoRefresh ? "checked" : ""}> 15s 刷新
+                </label>
+                <button type="button" class="btn btn-primary" id="monExportCsvBtn">${esc(t("action.exportCsv"))}</button>
               </div>
             </div>
-            <div class="panel-head-actions">
-              <label style="display:inline-flex;align-items:center;gap:5px;font-size:12px;color:var(--text-secondary);cursor:pointer">
-                <input type="checkbox" id="monAutoChk" ${monitorState.autoRefresh ? "checked" : ""}> 15s 自动刷新
-              </label>
-              <button type="button" class="btn btn-primary" id="monExportCsvBtn">${esc(t("action.exportCsv"))}</button>
-            </div>
+          </section>
+
+          <div class="dash-grid-sys">
+            <section class="panel">
+              <div class="panel-head">
+                <h2>${esc(pt?.id || pointId)} · 四线监视 (${esc(periodText)})</h2>
+                <div class="preset-chips" id="monLineToggleChips">
+                  <button type="button" class="chip-btn ${monitorState.visibleLines.actual ? "active" : ""}" data-line="actual">实时值</button>
+                  <button type="button" class="chip-btn ${monitorState.visibleLines.intraday ? "active" : ""}" data-line="intraday">日内</button>
+                  <button type="button" class="chip-btn ${monitorState.visibleLines.day_ahead ? "active" : ""}" data-line="day_ahead">日前</button>
+                  <button type="button" class="chip-btn ${monitorState.visibleLines.week_ahead ? "active" : ""}" data-line="week_ahead">周前</button>
+                </div>
+              </div>
+              <div class="chart-wrap">
+                <div class="chart-legend">
+                  <div class="chart-legend-items" id="monFourLegend"></div>
+                  <span class="chart-readout" id="monFourReadout">—</span>
+                </div>
+                <svg class="chart-svg" id="monFourChart"></svg>
+              </div>
+            </section>
+
+            <section class="panel">
+              <div class="panel-head">
+                <h2>误差对比</h2>
+                <div class="seg-group" id="monErrMetricSeg">
+                  ${[["mae", "MAE"], ["rmse", "RMSE"], ["nmae", "nMAE%"], ["max_ae", "MaxAE"], ["r2", "R²"]].map(([k, lbl]) => `<button type="button" class="seg-btn ${monitorState.errMetric === k ? "active" : ""}" data-em="${k}">${lbl}</button>`).join("")}
+                </div>
+              </div>
+              <div class="visual-row-3" style="flex:0 0 112px">
+                <div class="sub-card-box"><h3><span>日内超短期</span><span class="pill ok">最优</span></h3><svg class="chart-svg" id="monGaugeIntra"></svg></div>
+                <div class="sub-card-box"><h3><span>日前短期</span><span class="pill accent">24h</span></h3><svg class="chart-svg" id="monGaugeDay"></svg></div>
+                <div class="sub-card-box"><h3><span>周前预测</span><span class="pill warn">7d</span></h3><svg class="chart-svg" id="monGaugeWeek"></svg></div>
+              </div>
+              <div class="sub-card-box" style="margin-top:6px;flex:1 1 auto">
+                <h3 id="monErrBarTitle">周前 / 日前 / 日内 误差指标对比</h3>
+                <svg class="chart-svg" id="monErrColChart"></svg>
+              </div>
+            </section>
+
+            <section class="panel">
+              <div class="panel-head">
+                <h2>瞬时误差追踪</h2>
+                <div class="seg-group" id="monBottomSeg">
+                  <button type="button" class="seg-btn ${monitorState.bottomMode === "err_lines" ? "active" : ""}" data-bm="err_lines">三尺度误差</button>
+                  <button type="button" class="seg-btn ${monitorState.bottomMode === "intra_bar" ? "active" : ""}" data-bm="intra_bar">日内残差</button>
+                  <button type="button" class="seg-btn ${monitorState.bottomMode === "day_bar" ? "active" : ""}" data-bm="day_bar">日前残差</button>
+                </div>
+              </div>
+              <div class="chart-wrap">
+                <div class="chart-legend">
+                  <div class="chart-legend-items" id="monErrTrendLegend"></div>
+                  <span class="chart-readout" id="monErrTrendReadout">—</span>
+                </div>
+                <svg class="chart-svg" id="monErrTrendChart"></svg>
+              </div>
+            </section>
+
+            <section class="panel">
+              <div class="panel-head">
+                <h2>误差矩阵 (${esc(unit || "无量纲")})</h2>
+                <span class="pill ok">RMSE 降幅 ${mW.rmse && mI.rmse ? `${num((1 - mI.rmse / mW.rmse) * 100, 1)}%` : "—"}</span>
+              </div>
+              <div class="table-wrap">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>尺度</th>
+                      <th class="num">MAE</th>
+                      <th class="num">RMSE</th>
+                      <th class="num">BIAS</th>
+                      <th class="num">nMAE%</th>
+                      <th class="num">R²</th>
+                      <th class="num">合格率</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    ${[
+                      { label: "日内", m: mI, cls: "selected", badge: "ok" },
+                      { label: "日前", m: mD, cls: "", badge: "accent" },
+                      { label: "周前", m: mW, cls: "", badge: "warn" },
+                    ]
+                      .map(
+                        ({ label, m, cls, badge }) => `<tr class="${cls}" title="MAPE ${num(m.mape, 2)}% · MaxAE ${num(m.max_ae, 3)} · 样本 ${m.sample_count ?? 0}">
+                          <td><span class="pill ${badge}">${esc(label)}</span></td>
+                          <td class="num"><b>${num(m.mae, 3)}</b></td>
+                          <td class="num"><b>${num(m.rmse, 3)}</b></td>
+                          <td class="num">${num(m.bias, 3)}</td>
+                          <td class="num">${m.nmae != null ? `${num(m.nmae, 1)}%` : "—"}</td>
+                          <td class="num">${num(m.r2, 3)}</td>
+                          <td class="num"><b>${m.pass_rate != null ? `${num(m.pass_rate, 1)}%` : "—"}</b></td>
+                        </tr>`
+                      )
+                      .join("")}
+                  </tbody>
+                </table>
+              </div>
+            </section>
           </div>
-        </section>
-
-        <div class="dash-grid-sys">
-          <section class="panel">
-            <div class="panel-head">
-              <h2>四线同图实时监视</h2>
-              <div class="preset-chips" id="monLineToggleChips">
-                <button type="button" class="chip-btn ${monitorState.visibleLines.actual ? "active" : ""}" data-line="actual">实时值</button>
-                <button type="button" class="chip-btn ${monitorState.visibleLines.intraday ? "active" : ""}" data-line="intraday">日内</button>
-                <button type="button" class="chip-btn ${monitorState.visibleLines.day_ahead ? "active" : ""}" data-line="day_ahead">日前</button>
-                <button type="button" class="chip-btn ${monitorState.visibleLines.week_ahead ? "active" : ""}" data-line="week_ahead">周前</button>
-              </div>
-            </div>
-            <div class="chart-wrap">
-              <div class="chart-legend">
-                <div class="chart-legend-items" id="monFourLegend"></div>
-                <span class="chart-readout" id="monFourReadout">—</span>
-              </div>
-              <svg class="chart-svg" id="monFourChart"></svg>
-            </div>
-          </section>
-
-          <section class="panel">
-            <div class="panel-head">
-              <h2>三尺度合格率与多维误差对比</h2>
-              <div class="seg-group" id="monErrMetricSeg">
-                ${[["mae", "MAE"], ["rmse", "RMSE"], ["nmae", "nMAE%"], ["max_ae", "MaxAE"], ["r2", "R²"]].map(([k, lbl]) => `<button type="button" class="seg-btn ${monitorState.errMetric === k ? "active" : ""}" data-em="${k}">${lbl}</button>`).join("")}
-              </div>
-            </div>
-            <div class="visual-row-3" style="flex:0 0 112px">
-              <div class="sub-card-box"><h3><span>日内超短期</span><span class="pill ok">最优</span></h3><svg class="chart-svg" id="monGaugeIntra"></svg></div>
-              <div class="sub-card-box"><h3><span>日前短期</span><span class="pill accent">24h</span></h3><svg class="chart-svg" id="monGaugeDay"></svg></div>
-              <div class="sub-card-box"><h3><span>周前预测</span><span class="pill warn">7d</span></h3><svg class="chart-svg" id="monGaugeWeek"></svg></div>
-            </div>
-            <div class="sub-card-box" style="margin-top:6px;flex:1 1 auto">
-              <h3 id="monErrBarTitle">周前 / 日前 / 日内 误差指标对比</h3>
-              <svg class="chart-svg" id="monErrColChart"></svg>
-            </div>
-          </section>
-
-          <section class="panel">
-            <div class="panel-head">
-              <h2>逐时段瞬时误差追踪</h2>
-              <div class="seg-group" id="monBottomSeg">
-                <button type="button" class="seg-btn ${monitorState.bottomMode === "err_lines" ? "active" : ""}" data-bm="err_lines">三尺度误差</button>
-                <button type="button" class="seg-btn ${monitorState.bottomMode === "intra_bar" ? "active" : ""}" data-bm="intra_bar">日内残差</button>
-                <button type="button" class="seg-btn ${monitorState.bottomMode === "day_bar" ? "active" : ""}" data-bm="day_bar">日前残差</button>
-              </div>
-            </div>
-            <div class="chart-wrap">
-              <div class="chart-legend">
-                <div class="chart-legend-items" id="monErrTrendLegend"></div>
-                <span class="chart-readout" id="monErrTrendReadout">—</span>
-              </div>
-              <svg class="chart-svg" id="monErrTrendChart"></svg>
-            </div>
-          </section>
-
-          <section class="panel">
-            <div class="panel-head">
-              <h2>全维误差对比矩阵 (${esc(data.point_id)} · ${esc(unit || "无量纲")})</h2>
-              <span class="pill ok">RMSE 降幅 ${mW.rmse && mI.rmse ? `${num((1 - mI.rmse / mW.rmse) * 100, 1)}%` : "—"}</span>
-            </div>
-            <div class="table-wrap">
-              <table class="data-table">
-                <thead>
-                  <tr>
-                    <th>预测尺度</th>
-                    <th class="num">MAE</th>
-                    <th class="num">RMSE</th>
-                    <th class="num">BIAS</th>
-                    <th class="num">nMAE%</th>
-                    <th class="num">R²</th>
-                    <th class="num">合格率</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  ${[
-                    { label: "日内 (4h)", m: mI, cls: "selected", badge: "ok" },
-                    { label: "日前 (24h)", m: mD, cls: "", badge: "accent" },
-                    { label: "周前 (7d)", m: mW, cls: "", badge: "warn" },
-                  ]
-                    .map(
-                      ({ label, m, cls, badge }) => `<tr class="${cls}" title="MAPE ${num(m.mape, 2)}% · MaxAE ${num(m.max_ae, 3)} · 样本 ${m.sample_count ?? 0}">
-                        <td><span class="pill ${badge}">${esc(label)}</span></td>
-                        <td class="num"><b>${num(m.mae, 3)}</b></td>
-                        <td class="num"><b>${num(m.rmse, 3)}</b></td>
-                        <td class="num">${num(m.bias, 3)}</td>
-                        <td class="num">${num(m.nmae, 1)}%</td>
-                        <td class="num">${num(m.r2, 3)}</td>
-                        <td class="num"><b>${num(m.pass_rate, 1)}%</b></td>
-                      </tr>`
-                    )
-                    .join("")}
-                </tbody>
-              </table>
-            </div>
-          </section>
         </div>
       </div>
     `;
+
+    PT().bindSingleSelectTreeShell({
+      idPrefix: "monitor",
+      domain: activeDom,
+      points: domPts,
+      selectedId: pointId,
+      searchStoreKey: searchKey,
+      state,
+      onSelect: () => renderRealtimeMonitor(ctx),
+    });
 
     function drawCharts() {
       const p = C().palette();
@@ -450,23 +506,27 @@
       C().renderLineChart(document.getElementById("monFourChart"), rows, activeSpecs, {
         width: 920,
         height: 255,
+        xAxisMode: gran,
         readoutEl: document.getElementById("monFourReadout"),
       });
 
-      C().renderGauge(document.getElementById("monGaugeIntra"), mI.pass_rate ?? 0, { unit: "%", label: "合格率", color: p.ok });
-      C().renderGauge(document.getElementById("monGaugeDay"), mD.pass_rate ?? 0, { unit: "%", label: "合格率", color: p.c1 });
-      C().renderGauge(document.getElementById("monGaugeWeek"), mW.pass_rate ?? 0, { unit: "%", label: "合格率", color: p.c2 });
+      C().renderGauge(document.getElementById("monGaugeIntra"), mI.pass_rate ?? null, { unit: "%", label: "合格率", color: p.ok });
+      C().renderGauge(document.getElementById("monGaugeDay"), mD.pass_rate ?? null, { unit: "%", label: "合格率", color: p.c1 });
+      C().renderGauge(document.getElementById("monGaugeWeek"), mW.pass_rate ?? null, { unit: "%", label: "合格率", color: p.c2 });
 
       const emKey = monitorState.errMetric;
       const emUnit = emKey === "nmae" ? "%" : emKey === "r2" ? "" : unit;
       document.getElementById("monErrBarTitle").textContent = `周前 / 日前 / 日内 · ${emKey.toUpperCase()} 对比`;
+      const hasErrBars = [mI[emKey], mD[emKey], mW[emKey]].some((v) => v !== null && v !== undefined && Number.isFinite(Number(v)));
       C().renderCompareBars(
         document.getElementById("monErrColChart"),
-        [
-          { label: "日内超短期", value: Math.max(0, Number(mI[emKey] || 0)), highlight: true },
-          { label: "日前短期", value: Math.max(0, Number(mD[emKey] || 0)) },
-          { label: "周前预测", value: Math.max(0, Number(mW[emKey] || 0)) },
-        ],
+        hasErrBars
+          ? [
+              { label: "日内超短期", value: Math.max(0, Number(mI[emKey] || 0)), highlight: true },
+              { label: "日前短期", value: Math.max(0, Number(mD[emKey] || 0)) },
+              { label: "周前预测", value: Math.max(0, Number(mW[emKey] || 0)) },
+            ]
+          : [],
         { width: 460, height: 120, digits: 3, unit: emUnit }
       );
 
@@ -480,13 +540,14 @@
           { key: "err_week", label: "周前误差", unit, color: p.c5, width: 1.5, dashed: true },
         ];
         errLegend.innerHTML = errSpecs.map((s) => `<span class="chart-legend-item"><i class="legend-swatch ${s.dashed ? "dashed" : ""}" style="${s.dashed ? `color:${s.color}` : `background:${s.color}`}"></i>${s.label}</span>`).join("");
-        C().renderLineChart(errSvg, rows, errSpecs, { width: 520, height: 175, tightY: true, readoutEl: errReadout });
+        C().renderLineChart(errSvg, rows, errSpecs, { width: 520, height: 175, tightY: true, xAxisMode: gran, readoutEl: errReadout });
       } else {
         const field = monitorState.bottomMode === "intra_bar" ? "err_intraday" : "err_day";
         const lbl = monitorState.bottomMode === "intra_bar" ? "日内瞬时残差" : "日前瞬时残差";
         errLegend.innerHTML = `<span class="chart-legend-item">${lbl} (${unit})</span>`;
         errReadout.textContent = `BIAS ${num((field === "err_intraday" ? mI : mD).bias, 3)} ${unit}`;
-        C().renderResidualBarChart(errSvg, rows.slice(-48).map((r) => ({ error: r[field] || 0 })), { width: 520, height: 175, title: `${lbl} (预测 - 实测)` });
+        const validErrs = rows.filter((r) => r[field] != null && Number.isFinite(Number(r[field]))).slice(-48).map((r) => ({ error: Number(r[field]) }));
+        C().renderResidualBarChart(errSvg, validErrs, { width: 520, height: 175, title: `${lbl} (预测 - 实测)` });
       }
     }
 
@@ -498,13 +559,28 @@
     });
     stage.querySelectorAll("#monTimeModeSeg [data-tmode]").forEach((btn) => {
       btn.addEventListener("click", () => {
-        monitorState.windowMode = btn.dataset.tmode;
-        monitorState.targetValue = defaultTargetFor(monitorState.windowMode);
+        monitorState.granularity = btn.dataset.tmode;
+        monitorState.targetValue = defaultTargetFor(monitorState.granularity);
         renderRealtimeMonitor(ctx);
       });
     });
+    document.getElementById("monStepPrevBtn")?.addEventListener("click", () => {
+      monitorState.targetValue = shiftTargetValue(gran, monitorState.targetValue, -1);
+      renderRealtimeMonitor(ctx);
+    });
+    document.getElementById("monStepNextBtn")?.addEventListener("click", () => {
+      monitorState.targetValue = shiftTargetValue(gran, monitorState.targetValue, 1);
+      renderRealtimeMonitor(ctx);
+    });
     document.getElementById("monTargetInput")?.addEventListener("change", (e) => {
-      monitorState.targetValue = e.target.value;
+      if (e.target.value) {
+        monitorState.targetValue = e.target.value;
+        renderRealtimeMonitor(ctx);
+      }
+    });
+    document.getElementById("monJumpDbBtn")?.addEventListener("click", () => {
+      if (!availMax) return;
+      monitorState.targetValue = gran === "year" ? availMax.slice(0, 4) : gran === "month" ? availMax.slice(0, 7) : availMax.slice(0, 10);
       renderRealtimeMonitor(ctx);
     });
     stage.querySelectorAll("#monLineToggleChips [data-line]").forEach((btn) => {
@@ -545,7 +621,7 @@
       }, 15000);
     }
     document.getElementById("monExportCsvBtn").addEventListener("click", () => {
-      Q().downloadCSV(rows, ["timestamp", "actual", "intraday", "day_ahead", "week_ahead", "err_intraday", "err_day", "err_week"], `realtime-monitor-${pointId}-${monitorState.windowMode}`);
+      Q().downloadCSV(rows, ["timestamp", "actual", "intraday", "day_ahead", "week_ahead", "err_intraday", "err_day", "err_week"], `realtime-monitor-${pointId}-${gran}-${monitorState.targetValue}`);
     });
   }
 

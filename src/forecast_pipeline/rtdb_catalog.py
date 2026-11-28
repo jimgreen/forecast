@@ -37,6 +37,8 @@ TABLE_LABELS: dict[str, str] = {
     "model_updates": "模型滚动修正记录",
     "forecast_schedules": "自动定时调度计划",
     "forecast_evaluations": "预测精度评价结果",
+    "ensemble_weights": "多模型集成权重配置",
+    "ensemble_comparisons": "多模型精度评价对比",
     "renewgen_forecasts": "新能源出力预测曲线",
     "renewgen_measurements": "新能源实测与限电数据",
     "curtailment_events": "新能源弃电事件记录",

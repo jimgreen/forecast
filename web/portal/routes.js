@@ -12,6 +12,7 @@
    *  - "none"          : 隐藏上下文栏（仅全局系统设置与运行日志）
    *  - "domain_only"   : 左侧固定三域切换器，右侧不额外渲染全局控件
    *  - "horizon_only"  : 左侧三域切换器 + 右侧周期选择器（点位改由左侧点位树选择）
+   *  - "horizon_date"  : 左侧三域切换器 + 右侧查询日期步进选择器与周期选择器
    *  - "point_only"    : 左侧三域切换器 + 右侧当前域点位选择器
    *  - "point_horizon" : 左侧三域切换器 + 右侧当前域点位与周期选择器
    */
@@ -20,9 +21,9 @@
     { group: "core", path: "/points", id: "points", icon: "points", label: "预测点", ctxMode: "domain_only" },
     { group: "core", path: "/training", id: "training", icon: "training", label: "模型训练", ctxMode: "horizon_only" },
     { group: "core", path: "/launch", id: "launch", icon: "launch", label: "算法启动", ctxMode: "domain_only" },
-    { group: "analytics", path: "/realtime-monitor", id: "monitor", icon: "monitor", label: "预测监视", ctxMode: "point_only" },
-    { group: "analytics", path: "/stats", id: "stats", icon: "stats", label: "周期统计", ctxMode: "point_only" },
-    { group: "analytics", path: "/evaluation", id: "evaluation", icon: "evaluation", label: "精度评价", ctxMode: "point_horizon" },
+    { group: "analytics", path: "/realtime-monitor", id: "monitor", icon: "monitor", label: "预测监视", ctxMode: "domain_only" },
+    { group: "analytics", path: "/stats", id: "stats", icon: "stats", label: "周期统计", ctxMode: "domain_only" },
+    { group: "analytics", path: "/evaluation", id: "evaluation", icon: "evaluation", label: "精度评价", ctxMode: "horizon_date" },
     { group: "admin", path: "/settings", id: "settings", icon: "settings", label: "数据仓与设置", ctxMode: "none" },
     { group: "admin", path: "/logs", id: "logs", icon: "logs", label: "运行日志", ctxMode: "none" },
   ];

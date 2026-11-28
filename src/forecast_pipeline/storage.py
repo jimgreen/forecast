@@ -27,7 +27,7 @@ from .rtdb_catalog import (
     rtdb_upsert_rows,
 )
 
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 UTC_FORMAT = "%Y-%m-%dT%H:%M:%S.%fZ"
 
 DEFAULT_DB_DIR = Path(os.environ.get("FORECAST_DB_DIR", r"D:\codex\workspace\realtime\qinling\sqldb\forecast"))
@@ -270,6 +270,32 @@ CREATE TABLE IF NOT EXISTS curtailment_events (
     created_at TEXT NOT NULL,
     FOREIGN KEY(point_id) REFERENCES forecast_points(point_id)
 );
+CREATE TABLE IF NOT EXISTS ensemble_weights (
+    point_id TEXT NOT NULL,
+    horizon TEXT NOT NULL CHECK(horizon IN ('hour_ahead', 'ultrashort', 'day_ahead', 'week_ahead')),
+    domain TEXT NOT NULL DEFAULT 'all',
+    strategy TEXT NOT NULL,
+    weight REAL NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY(point_id, horizon, domain, strategy)
+);
+CREATE TABLE IF NOT EXISTS ensemble_comparisons (
+    point_id TEXT NOT NULL,
+    horizon TEXT NOT NULL CHECK(horizon IN ('hour_ahead', 'ultrashort', 'day_ahead', 'week_ahead')),
+    domain TEXT NOT NULL DEFAULT 'all',
+    target_date TEXT NOT NULL,
+    strategy TEXT NOT NULL,
+    mae REAL,
+    rmse REAL,
+    bias REAL,
+    nmae REAL,
+    r2 REAL,
+    pass_rate REAL,
+    weight REAL,
+    sample_count INTEGER NOT NULL DEFAULT 0,
+    evaluated_at TEXT NOT NULL,
+    PRIMARY KEY(point_id, horizon, domain, target_date, strategy)
+);
 CREATE INDEX IF NOT EXISTS idx_renewgen_meas_point_time ON renewgen_measurements(point_id, timestamp_utc);
 CREATE INDEX IF NOT EXISTS idx_renewgen_fc_point_target ON renewgen_forecasts(point_id, target_time_utc);
 CREATE INDEX IF NOT EXISTS idx_runs_point_started ON forecast_runs(point_id, started_at DESC);
@@ -281,6 +307,7 @@ CREATE INDEX IF NOT EXISTS idx_schedule_next_run ON forecast_schedules(enabled, 
 CREATE INDEX IF NOT EXISTS idx_eval_run ON forecast_evaluations(run_id, evaluated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_eval_point_object ON forecast_evaluations(point_id, object_id, evaluated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_curtailment_point_time ON curtailment_events(point_id, start_time_utc);
+CREATE INDEX IF NOT EXISTS idx_ens_cmp_lookup ON ensemble_comparisons(point_id, horizon, domain, target_date);
 """
 
 # ==================== 2. 负荷预测数据库（load.db） ====================
@@ -1337,6 +1364,7 @@ class ForecastDB:
         horizons: Sequence[str] | None = None,
         kind: str | None = None,
         object_id: str | None = None,
+        target_date: str | None = None,
     ) -> list[dict[str, object]]:
         with self.connection() as conn:
             clauses = []
@@ -1354,6 +1382,10 @@ class ForecastDB:
                 clauses.append("horizon=?"); params.append(horizon)
             if kind:
                 clauses.append("(forecast_kind=? OR forecast_kind='combined')"); params.append(kind)
+            if target_date:
+                day_prefix = str(target_date).strip()[:10]
+                if len(day_prefix) == 10:
+                    clauses.append("substr(evaluated_at, 1, 10)=?"); params.append(day_prefix)
             where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
             rows = conn.execute(
                 f"""SELECT * FROM (
@@ -1636,6 +1668,219 @@ class ForecastDB:
             "schema_version": SCHEMA_VERSION,
             "tables": tables,
         }
+
+    # ==================== 严格真库直读：实测 / 预测范围查询与多模型权重持久化 ====================
+
+    def query_measurements_in_range(
+        self,
+        point_id: str,
+        metric: str,
+        start_utc: str,
+        end_utc: str,
+    ) -> list[dict[str, object]]:
+        """严格按点位与时间区间从三库物理实测表查询真实观测记录（零合成、零跨点借用）。"""
+        start_norm = str(start_utc).replace(" ", "T")[:19]
+        end_norm = str(end_utc).replace(" ", "T")[:19]
+        with self.connection() as conn:
+            if metric in {"wind_speed_mps", "temperature_c", "solar_radiation_wm2"}:
+                rows = conn.execute(
+                    f"""SELECT timestamp_utc, {metric} AS val, received_at
+                        FROM weather_db.weather_observations
+                        WHERE point_id=?
+                          AND {metric} IS NOT NULL
+                          AND substr(replace(timestamp_utc, ' ', 'T'), 1, 19) >= ?
+                          AND substr(replace(timestamp_utc, ' ', 'T'), 1, 19) <= ?
+                        ORDER BY substr(replace(timestamp_utc, ' ', 'T'), 1, 19) ASC, received_at ASC""",
+                    (point_id, start_norm, end_norm),
+                ).fetchall()
+            elif metric == "load_kw":
+                rows = conn.execute(
+                    """SELECT timestamp_utc, load_kw AS val, received_at
+                       FROM load_db.load_measurements
+                       WHERE point_id=?
+                         AND load_kw IS NOT NULL
+                         AND substr(replace(timestamp_utc, ' ', 'T'), 1, 19) >= ?
+                         AND substr(replace(timestamp_utc, ' ', 'T'), 1, 19) <= ?
+                       ORDER BY substr(replace(timestamp_utc, ' ', 'T'), 1, 19) ASC, received_at ASC""",
+                    (point_id, start_norm, end_norm),
+                ).fetchall()
+            elif metric == "renewable_power_kw":
+                rows = conn.execute(
+                    """SELECT timestamp_utc,
+                              COALESCE(renewable_power_kw, COALESCE(pv_power_kw, 0.0) + COALESCE(wind_power_kw, 0.0)) AS val,
+                              received_at
+                       FROM main.renewgen_measurements
+                       WHERE point_id=?
+                         AND (renewable_power_kw IS NOT NULL OR pv_power_kw IS NOT NULL OR wind_power_kw IS NOT NULL)
+                         AND substr(replace(timestamp_utc, ' ', 'T'), 1, 19) >= ?
+                         AND substr(replace(timestamp_utc, ' ', 'T'), 1, 19) <= ?
+                       ORDER BY substr(replace(timestamp_utc, ' ', 'T'), 1, 19) ASC, received_at ASC""",
+                    (point_id, start_norm, end_norm),
+                ).fetchall()
+            elif metric in {"pv_power_kw", "wind_power_kw"}:
+                rows = conn.execute(
+                    f"""SELECT timestamp_utc, {metric} AS val, received_at
+                        FROM main.renewgen_measurements
+                        WHERE point_id=?
+                          AND {metric} IS NOT NULL
+                          AND substr(replace(timestamp_utc, ' ', 'T'), 1, 19) >= ?
+                          AND substr(replace(timestamp_utc, ' ', 'T'), 1, 19) <= ?
+                        ORDER BY substr(replace(timestamp_utc, ' ', 'T'), 1, 19) ASC, received_at ASC""",
+                    (point_id, start_norm, end_norm),
+                ).fetchall()
+            else:
+                return []
+        return [{"timestamp_utc": r["timestamp_utc"], "value": float(r["val"])} for r in rows if r["val"] is not None]
+
+    def query_forecasts_in_range(
+        self,
+        point_id: str,
+        metric: str,
+        horizon: str,
+        start_utc: str,
+        end_utc: str,
+    ) -> list[dict[str, object]]:
+        """严格按点位、周期与时间区间从三库物理预测表查询真实预测记录（同一时刻取最新成功发布值）。"""
+        start_norm = str(start_utc).replace(" ", "T")[:19]
+        end_norm = str(end_utc).replace(" ", "T")[:19]
+        with self.connection() as conn:
+            if metric in {"wind_speed_mps", "temperature_c", "solar_radiation_wm2"}:
+                table_expr = "weather_db.weather_forecasts"
+                val_expr = metric
+                not_null = f"{metric} IS NOT NULL"
+            elif metric == "load_kw":
+                table_expr = "load_db.load_forecasts"
+                val_expr = "load_kw"
+                not_null = "load_kw IS NOT NULL"
+            elif metric == "renewable_power_kw":
+                table_expr = "main.renewgen_forecasts"
+                val_expr = "COALESCE(renewable_power_kw, COALESCE(pv_power_kw, 0.0) + COALESCE(wind_power_kw, 0.0))"
+                not_null = "(renewable_power_kw IS NOT NULL OR pv_power_kw IS NOT NULL OR wind_power_kw IS NOT NULL)"
+            elif metric in {"pv_power_kw", "wind_power_kw"}:
+                table_expr = "main.renewgen_forecasts"
+                val_expr = metric
+                not_null = f"{metric} IS NOT NULL"
+            else:
+                return []
+
+            rows = conn.execute(
+                f"""SELECT f.target_time_utc, {val_expr} AS val, f.issued_at_utc, f.run_id
+                    FROM {table_expr} f
+                    JOIN main.forecast_runs r ON r.run_id = f.run_id AND r.status = 'success'
+                    WHERE f.point_id = ?
+                      AND f.horizon = ?
+                      AND {not_null}
+                      AND substr(replace(f.target_time_utc, ' ', 'T'), 1, 19) >= ?
+                      AND substr(replace(f.target_time_utc, ' ', 'T'), 1, 19) <= ?
+                    ORDER BY substr(replace(f.target_time_utc, ' ', 'T'), 1, 19) ASC,
+                             COALESCE(r.finished_at, r.started_at) ASC,
+                             f.issued_at_utc ASC""",
+                (point_id, horizon, start_norm, end_norm),
+            ).fetchall()
+        dedup: dict[str, dict[str, object]] = {}
+        for r in rows:
+            if r["val"] is None:
+                continue
+            key = str(r["target_time_utc"]).replace(" ", "T")[:19]
+            dedup[key] = {"timestamp_utc": r["target_time_utc"], "value": float(r["val"]), "run_id": r["run_id"]}
+        return list(dedup.values())
+
+    def get_data_date_bounds(self, point_id: str, metric: str = "renewable_power_kw") -> dict[str, str | None]:
+        """如实查询指定点位在数据库中存在的最早/最晚观测与预测日期（YYYY-MM-DD）。"""
+        with self.connection() as conn:
+            if metric in {"wind_speed_mps", "temperature_c", "solar_radiation_wm2", "weather"}:
+                m_row = conn.execute(
+                    "SELECT MIN(substr(replace(timestamp_utc,' ','T'),1,10)), MAX(substr(replace(timestamp_utc,' ','T'),1,10)) FROM weather_db.weather_observations WHERE point_id=?",
+                    (point_id,),
+                ).fetchone()
+                f_row = conn.execute(
+                    "SELECT MIN(substr(replace(target_time_utc,' ','T'),1,10)), MAX(substr(replace(target_time_utc,' ','T'),1,10)) FROM weather_db.weather_forecasts WHERE point_id=?",
+                    (point_id,),
+                ).fetchone()
+            elif metric in {"load_kw", "load"}:
+                m_row = conn.execute(
+                    "SELECT MIN(substr(replace(timestamp_utc,' ','T'),1,10)), MAX(substr(replace(timestamp_utc,' ','T'),1,10)) FROM load_db.load_measurements WHERE point_id=?",
+                    (point_id,),
+                ).fetchone()
+                f_row = conn.execute(
+                    "SELECT MIN(substr(replace(target_time_utc,' ','T'),1,10)), MAX(substr(replace(target_time_utc,' ','T'),1,10)) FROM load_db.load_forecasts WHERE point_id=?",
+                    (point_id,),
+                ).fetchone()
+            else:
+                m_row = conn.execute(
+                    "SELECT MIN(substr(replace(timestamp_utc,' ','T'),1,10)), MAX(substr(replace(timestamp_utc,' ','T'),1,10)) FROM main.renewgen_measurements WHERE point_id=?",
+                    (point_id,),
+                ).fetchone()
+                f_row = conn.execute(
+                    "SELECT MIN(substr(replace(target_time_utc,' ','T'),1,10)), MAX(substr(replace(target_time_utc,' ','T'),1,10)) FROM main.renewgen_forecasts WHERE point_id=?",
+                    (point_id,),
+                ).fetchone()
+        mins = [x for x in (m_row[0] if m_row else None, f_row[0] if f_row else None) if x]
+        maxs = [x for x in (m_row[1] if m_row else None, f_row[1] if f_row else None) if x]
+        return {
+            "min_date": min(mins) if mins else None,
+            "max_date": max(maxs) if maxs else None,
+            "obs_min_date": m_row[0] if m_row else None,
+            "obs_max_date": m_row[1] if m_row else None,
+            "fc_min_date": f_row[0] if f_row else None,
+            "fc_max_date": f_row[1] if f_row else None,
+        }
+
+    def get_ensemble_weights(self, point_id: str, horizon: str, domain: str = "all") -> dict[str, float]:
+        """从 ensemble_weights 物理表读取指定点位×周期×域的多模型集成权重。"""
+        with self.connection() as conn:
+            rows = conn.execute(
+                "SELECT strategy, weight FROM main.ensemble_weights WHERE point_id=? AND horizon=? AND domain=?",
+                (point_id, horizon, domain),
+            ).fetchall()
+        return {str(r["strategy"]): float(r["weight"]) for r in rows}
+
+    def save_ensemble_weights(self, point_id: str, horizon: str, domain: str, weights: Mapping[str, float]) -> int:
+        """持久化多模型集成权重至 ensemble_weights 物理表。"""
+        now = utc_now()
+        with self.connection() as conn:
+            conn.execute(
+                "DELETE FROM main.ensemble_weights WHERE point_id=? AND horizon=? AND domain=?",
+                (point_id, horizon, domain),
+            )
+            for strat, w in weights.items():
+                conn.execute(
+                    """INSERT INTO main.ensemble_weights (point_id, horizon, domain, strategy, weight, updated_at)
+                       VALUES (?, ?, ?, ?, ?, ?)""",
+                    (point_id, horizon, domain, str(strat), float(w), now),
+                )
+        return len(weights)
+
+    def save_ensemble_comparisons(
+        self,
+        point_id: str,
+        horizon: str,
+        domain: str,
+        target_date: str,
+        rows: Sequence[Mapping[str, object]],
+    ) -> int:
+        """持久化多模型精度评价对比结果至 ensemble_comparisons 物理表。"""
+        now = utc_now()
+        with self.connection() as conn:
+            for r in rows:
+                met = r.get("metrics") if isinstance(r.get("metrics"), Mapping) else r
+                conn.execute(
+                    """INSERT INTO main.ensemble_comparisons
+                       (point_id, horizon, domain, target_date, strategy, mae, rmse, bias, nmae, r2, pass_rate, weight, sample_count, evaluated_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                       ON CONFLICT(point_id, horizon, domain, target_date, strategy) DO UPDATE SET
+                         mae=excluded.mae, rmse=excluded.rmse, bias=excluded.bias, nmae=excluded.nmae,
+                         r2=excluded.r2, pass_rate=excluded.pass_rate, weight=excluded.weight,
+                         sample_count=excluded.sample_count, evaluated_at=excluded.evaluated_at""",
+                    (
+                        point_id, horizon, domain, target_date, str(r.get("strategy") or "ensemble"),
+                        _float_or_none(met.get("mae")), _float_or_none(met.get("rmse")),
+                        _float_or_none(met.get("bias")), _float_or_none(met.get("nmae")),
+                        _float_or_none(met.get("r2")), _float_or_none(met.get("pass_rate")),
+                        _float_or_none(r.get("weight")), int(r.get("sample_count") or 0), now,
+                    ),
+                )
+        return len(rows)
 
 
 def seed_from_demo_csv(db: ForecastDB, csv_path: str | Path, point_id: str = "P001") -> int:

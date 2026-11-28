@@ -42,6 +42,7 @@
     metric: "renewable_power_kw",
     horizon: "day_ahead",
     chartType: "cols",
+    aggMode: "energy", // 按月/按年功率类统计口径："energy"（电量 kWh）| "power"（平均功率 kW）
   };
 
   function defaultTargetFor(gran) {
@@ -55,12 +56,39 @@
     return `${y}-${m}-${d}`;
   }
 
+  function shiftPeriodTarget(gran, val, delta) {
+    const pad = (n) => String(n).padStart(2, "0");
+    const cur = val || defaultTargetFor(gran);
+    if (gran === "year") return String((Number(String(cur).slice(0, 4)) || new Date().getFullYear()) + delta);
+    if (gran === "month") {
+      const m = String(cur).match(/^(\d{4})-(\d{2})/);
+      const dt = m ? new Date(Number(m[1]), Number(m[2]) - 1 + delta, 1) : new Date();
+      return `${dt.getFullYear()}-${pad(dt.getMonth() + 1)}`;
+    }
+    const m = String(cur).match(/^(\d{4})-(\d{2})-(\d{2})/);
+    const dt = m ? new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]) + delta) : new Date();
+    return `${dt.getFullYear()}-${pad(dt.getMonth() + 1)}-${pad(dt.getDate())}`;
+  }
+
+  function formatBucketAxisLabel(gran, bucketStr) {
+    const s = String(bucketStr || "");
+    if (gran === "month") {
+      const d = Number(s.slice(-2));
+      return Number.isFinite(d) && d > 0 ? `${d}日` : s;
+    }
+    if (gran === "year") {
+      const m = Number(s.slice(-2));
+      return Number.isFinite(m) && m > 0 ? `${m}月` : s;
+    }
+    return s;
+  }
+
   function renderPeriodPicker(gran, val) {
     const v = val || defaultTargetFor(gran);
-    if (gran === "day") return `<input type="date" id="stTargetInput" class="ctrl" value="${esc(v.slice(0, 10))}">`;
-    if (gran === "month") return `<input type="month" id="stTargetInput" class="ctrl" value="${esc(v.slice(0, 7))}">`;
+    if (gran === "day") return `<input type="date" id="stTargetInput" class="ctrl time-step-input" value="${esc(v.slice(0, 10))}">`;
+    if (gran === "month") return `<input type="month" id="stTargetInput" class="ctrl time-step-input" value="${esc(v.slice(0, 7))}">`;
     const y = Number(v) || new Date().getFullYear();
-    return `<select id="stTargetInput" class="ctrl">${[y - 2, y - 1, y, y + 1].map((yr) => `<option value="${yr}" ${yr === y ? "selected" : ""}>${yr} 年</option>`).join("")}</select>`;
+    return `<select id="stTargetInput" class="ctrl time-step-input">${[y - 2, y - 1, y, y + 1].map((yr) => `<option value="${yr}" ${yr === y ? "selected" : ""}>${yr} 年</option>`).join("")}</select>`;
   }
 
   /* ==================== 1. 统计分析 · 专属大屏 (/stats/overview) ==================== */
@@ -89,9 +117,9 @@
 
     U().renderKpiStrip([
       { label: "统计点位", value: `${ov.point_id} · ${ov.point_name}`, tone: "accent" },
-      { label: "当日合格率", value: `${num(dm.pass_rate, 1)}%`, tone: "ok" },
-      { label: "当月合格率", value: `${num(mm.pass_rate, 1)}%`, tone: "ok" },
-      { label: "当年合格率", value: `${num(ym.pass_rate, 1)}%`, tone: "accent" },
+      { label: "当日合格率", value: dm.pass_rate != null ? `${num(dm.pass_rate, 1)}%` : "—", tone: "ok" },
+      { label: "当月合格率", value: mm.pass_rate != null ? `${num(mm.pass_rate, 1)}%` : "—", tone: "ok" },
+      { label: "当年合格率", value: ym.pass_rate != null ? `${num(ym.pass_rate, 1)}%` : "—", tone: "accent" },
       { label: "当日均值", value: `${num(dayP.summary?.actual_avg, 1)}/${num(dayP.summary?.pred_avg, 1)}`, unit },
       { label: "月MAE · 年R²", value: `${num(mm.mae, 2)} · ${num(ym.r2, 3)}` },
     ]);
@@ -174,7 +202,7 @@
                       <td class="num"><b>${num(row.m.mae, 2)}</b></td>
                       <td class="num">${num(row.m.rmse, 2)}</td>
                       <td class="num">${num(row.m.r2, 3)}</td>
-                      <td class="num"><span class="pill ${(row.m.pass_rate ?? 0) >= 85 ? "ok" : "warn"}">${num(row.m.pass_rate, 1)}%</span></td>
+                      <td class="num">${row.m.pass_rate != null ? `<span class="pill ${row.m.pass_rate >= 85 ? "ok" : "warn"}">${num(row.m.pass_rate, 1)}%</span>` : "—"}</td>
                     </tr>`
                   )
                   .join("")}
@@ -219,9 +247,9 @@
       { width: 900, height: 245, tightY: statsState.metric === "temperature_c", readoutEl: document.getElementById("stOvDayReadout") }
     );
 
-    C().renderGauge(document.getElementById("stOvGDay"), dm.pass_rate ?? 0, { unit: "%", label: "当日", color: p.ok });
-    C().renderGauge(document.getElementById("stOvGMonth"), mm.pass_rate ?? 0, { unit: "%", label: "当月", color: p.c1 });
-    C().renderGauge(document.getElementById("stOvGYear"), ym.pass_rate ?? 0, { unit: "%", label: "当年", color: p.c2 });
+    C().renderGauge(document.getElementById("stOvGDay"), dm.pass_rate ?? null, { unit: "%", label: "当日", color: p.ok });
+    C().renderGauge(document.getElementById("stOvGMonth"), mm.pass_rate ?? null, { unit: "%", label: "当月", color: p.c1 });
+    C().renderGauge(document.getElementById("stOvGYear"), ym.pass_rate ?? null, { unit: "%", label: "当年", color: p.c2 });
 
     const mBuckets = monthP.buckets || [];
     const mShown = mBuckets.length > 16 ? mBuckets.filter((_, i) => i % 2 === 0) : mBuckets;
@@ -229,8 +257,8 @@
       document.getElementById("stOvMonthChart"),
       mShown.map((b) => b.bucket),
       [
-        { label: "实时均值", color: p.ok, values: mShown.map((b) => b.actual_avg ?? 0) },
-        { label: "预测均值", color: p.c1, values: mShown.map((b) => b.pred_avg ?? 0) },
+        { label: "实时均值", color: p.ok, values: mShown.map((b) => b.actual_avg ?? null) },
+        { label: "预测均值", color: p.c1, values: mShown.map((b) => b.pred_avg ?? null) },
       ],
       { width: 720, height: 205, unit }
     );
@@ -240,8 +268,8 @@
       document.getElementById("stOvYearChart"),
       yBuckets.map((b) => b.bucket),
       [
-        { label: "实时均值", color: p.ok, values: yBuckets.map((b) => b.actual_avg ?? 0) },
-        { label: "预测均值", color: p.c2, values: yBuckets.map((b) => b.pred_avg ?? 0) },
+        { label: "实时均值", color: p.ok, values: yBuckets.map((b) => b.actual_avg ?? null) },
+        { label: "预测均值", color: p.c2, values: yBuckets.map((b) => b.pred_avg ?? null) },
       ],
       { width: 720, height: 205, unit }
     );
@@ -298,156 +326,225 @@
     const buckets = data.buckets || [];
     const sum = data.summary || {};
     const om = sum.metrics || {};
-    const unit = data.unit || "";
-    const granTitle = gran === "day" ? `按日统计各时刻 (${data.target})` : gran === "month" ? `按月统计各日 (${data.target})` : `按年统计各月 (${data.target})`;
+    const rawUnit = data.unit || "";
+    const isPowerMetric = ["renewable_power_kw", "pv_power_kw", "wind_power_kw", "load_kw"].includes(statsState.metric);
+    const supportEnergyAgg = (gran === "month" || gran === "year") && isPowerMetric;
+    const useEnergy = supportEnergyAgg && statsState.aggMode !== "power";
+    const displayUnit = useEnergy ? "kWh" : rawUnit;
+    const aggTitleLabel = useEnergy ? "电量" : supportEnergyAgg ? "平均功率" : "各时刻";
+    const granTitle =
+      gran === "day"
+        ? `按日各时刻 (${data.target})`
+        : gran === "month"
+        ? `按月各日${aggTitleLabel} (${data.target})`
+        : `按年各月${aggTitleLabel} (${data.target})`;
     const bucketColTitle = gran === "day" ? "时刻" : gran === "month" ? "日期" : "月份";
-    const shortGran = gran === "day" ? `日 · ${data.target}` : gran === "month" ? `月 · ${data.target}` : `年 · ${data.target}`;
+    const actColLabel = useEnergy ? "实测电量" : supportEnergyAgg ? "实测均功" : "实时均";
+    const prdColLabel = useEnergy ? "预测电量" : supportEnergyAgg ? "预测均功" : "预测均";
+    const biasColLabel = useEnergy ? "电量偏差" : "BIAS";
+    const valDigits = useEnergy ? (gran === "year" ? 0 : 1) : 2;
+    const bucketActVal = (b) => (useEnergy ? (b.actual_kwh ?? null) : (b.actual_avg ?? null));
+    const bucketPrdVal = (b) => (useEnergy ? (b.pred_kwh ?? null) : (b.pred_avg ?? null));
+    const bucketErrVal = (b) => (useEnergy ? (b.error_kwh ?? null) : (b.error ?? b.bias ?? null));
+    const availMax = data.available_date_range?.obs_max_date || data.available_date_range?.max_date || "";
 
-    U().renderKpiStrip([
-      { label: "实/预均值", value: `${num(sum.actual_avg, 1)}/${num(sum.pred_avg, 1)}`, unit, tone: "ok" },
-      { label: "MAE", value: num(om.mae, 2), unit, tone: "accent" },
-      { label: "RMSE", value: num(om.rmse, 2), unit },
-      { label: "合格率", value: `${num(om.pass_rate, 1)}%`, tone: "ok" },
-    ]);
+    if (supportEnergyAgg) {
+      U().renderKpiStrip([
+        { label: "实/预电量", value: `${num(sum.actual_kwh, 0)}/${num(sum.pred_kwh, 0)}`, unit: "kWh", tone: "ok" },
+        { label: "实/预均功", value: `${num(sum.actual_avg, 1)}/${num(sum.pred_avg, 1)}`, unit: rawUnit, tone: "accent" },
+        { label: useEnergy ? "均日/月MAE" : "MAE", value: useEnergy ? num(sum.kwh_mae, 1) : num(om.mae, 2), unit: displayUnit },
+        { label: "合格率", value: om.pass_rate != null ? `${num(om.pass_rate, 1)}%` : "—", tone: "ok" },
+      ]);
+    } else {
+      U().renderKpiStrip([
+        { label: "实/预均值", value: `${num(sum.actual_avg, 1)}/${num(sum.pred_avg, 1)}`, unit: rawUnit, tone: "ok" },
+        { label: "MAE", value: num(om.mae, 2), unit: rawUnit, tone: "accent" },
+        { label: "RMSE", value: num(om.rmse, 2), unit: rawUnit },
+        { label: "合格率", value: om.pass_rate != null ? `${num(om.pass_rate, 1)}%` : "—", tone: "ok" },
+      ]);
+    }
+
+    const domMeta = ctx.domainMeta || state.domainMeta(activeDom);
+    const searchKey = `stats:${activeDom}`;
+    const prevKw = state._treeSearchByKey?.[searchKey] || "";
+    const PT = () => window.ForecastPointTree;
 
     const stage = document.getElementById("viewStage");
     stage.innerHTML = `
-      <div class="stack-top-bottom">
-        <section class="panel compact-form-panel" style="padding:5px 9px">
-          <div class="panel-head" style="margin:0;flex-wrap:wrap;gap:6px">
-            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
-              <div class="seg-group" id="psGranSeg">
-                <button type="button" class="seg-btn ${gran === "day" ? "active" : ""}" data-gran="day">按日·各时刻</button>
-                <button type="button" class="seg-btn ${gran === "month" ? "active" : ""}" data-gran="month">按月·各日</button>
-                <button type="button" class="seg-btn ${gran === "year" ? "active" : ""}" data-gran="year">按年·各月</button>
-              </div>
-              <div id="psTargetWrap">${renderPeriodPicker(gran, statsState.target)}</div>
-              <select id="psMetricSel" class="ctrl" aria-label="统计要素">
-                ${metricChoices.map((m) => `<option value="${m.id}" ${m.id === statsState.metric ? "selected" : ""}>${esc(m.label)}</option>`).join("")}
-              </select>
-              <select id="psHorizonSel" class="ctrl" aria-label="对比尺度">
-                <option value="ultrashort" ${statsState.horizon === "ultrashort" ? "selected" : ""}>日内超短期</option>
-                <option value="day_ahead" ${statsState.horizon === "day_ahead" ? "selected" : ""}>日前短期</option>
-                <option value="week_ahead" ${statsState.horizon === "week_ahead" ? "selected" : ""}>周前预测</option>
-              </select>
-            </div>
-            <div class="panel-head-actions">
-              <div class="seg-group" id="psChartTypeSeg">
-                <button type="button" class="seg-btn ${statsState.chartType === "cols" ? "active" : ""}" data-pct="cols">柱图</button>
-                <button type="button" class="seg-btn ${statsState.chartType === "lines" ? "active" : ""}" data-pct="lines">曲线</button>
-              </div>
-              <button type="button" class="btn btn-primary" id="psExportCsvBtn">${esc(t("action.exportCsv"))}</button>
-            </div>
-          </div>
-        </section>
-
-        <div class="dash-grid-sys">
-          <section class="panel">
-            <div class="panel-head">
-              <h2>${esc(granTitle)} (${esc(unit)})</h2>
-            </div>
-            <div class="chart-wrap">
-              <div class="chart-legend">
-                <div class="chart-legend-items">
-                  <span class="chart-legend-item"><i class="legend-swatch" style="background:var(--ok)"></i>实时值</span>
-                  <span class="chart-legend-item"><i class="legend-swatch" style="background:var(--chart-c1)"></i>预测值</span>
+      <div class="points-workspace" id="statsWorkspace">
+        ${PT().renderSingleSelectTreeShell({
+          idPrefix: "stats",
+          domain: activeDom,
+          domainMeta: domMeta,
+          points: domPts,
+          selectedId: pointId,
+          keyword: prevKw,
+        })}
+        <div class="points-main-col">
+          <section class="panel compact-form-panel" style="padding:5px 9px">
+            <div class="panel-head" style="margin:0;flex-wrap:nowrap;gap:6px">
+              <div style="display:flex;align-items:center;gap:6px;flex-wrap:nowrap;min-width:0">
+                <div class="time-stepper">
+                  <button type="button" class="btn time-step-btn" id="psStepPrevBtn" title="上一个周期">◀</button>
+                  <div class="seg-group" id="psGranSeg">
+                    <button type="button" class="seg-btn ${gran === "day" ? "active" : ""}" data-gran="day">按日</button>
+                    <button type="button" class="seg-btn ${gran === "month" ? "active" : ""}" data-gran="month">按月</button>
+                    <button type="button" class="seg-btn ${gran === "year" ? "active" : ""}" data-gran="year">按年</button>
+                  </div>
+                  <button type="button" class="btn time-step-btn" id="psStepNextBtn" title="下一个周期">▶</button>
                 </div>
-                <span class="chart-readout" id="psMainReadout">R² ${num(om.r2, 3)} · BIAS ${num(om.bias, 3)} ${esc(unit)}</span>
+                <div id="psTargetWrap">${renderPeriodPicker(gran, statsState.target)}</div>
+                ${!data.has_data && availMax ? `<button type="button" class="btn" id="psJumpDbBtn" title="跳转至数据库最新有记录周期">库内最新 ${esc(availMax)}</button>` : ""}
+                <select id="psMetricSel" class="ctrl" style="max-width:132px" aria-label="统计要素">
+                  ${metricChoices.map((m) => `<option value="${m.id}" ${m.id === statsState.metric ? "selected" : ""}>${esc(m.label)}</option>`).join("")}
+                </select>
+                <select id="psHorizonSel" class="ctrl" style="max-width:92px" aria-label="对比尺度">
+                  <option value="ultrashort" ${statsState.horizon === "ultrashort" ? "selected" : ""}>日内 4h</option>
+                  <option value="day_ahead" ${statsState.horizon === "day_ahead" ? "selected" : ""}>日前 24h</option>
+                  <option value="week_ahead" ${statsState.horizon === "week_ahead" ? "selected" : ""}>周前 7d</option>
+                </select>
+                ${supportEnergyAgg ? `
+                  <div class="seg-group" id="psAggModeSeg" aria-label="统计口径">
+                    <button type="button" class="seg-btn ${useEnergy ? "active" : ""}" data-agg="energy">电量</button>
+                    <button type="button" class="seg-btn ${!useEnergy ? "active" : ""}" data-agg="power">均功</button>
+                  </div>
+                ` : ""}
               </div>
-              <svg class="chart-svg" id="psMainChart"></svg>
+              <div class="panel-head-actions" style="flex-wrap:nowrap;flex-shrink:0">
+                <div class="seg-group" id="psChartTypeSeg">
+                  <button type="button" class="seg-btn ${statsState.chartType === "cols" ? "active" : ""}" data-pct="cols">柱图</button>
+                  <button type="button" class="seg-btn ${statsState.chartType === "lines" ? "active" : ""}" data-pct="lines">曲线</button>
+                </div>
+                <button type="button" class="btn btn-primary" id="psExportCsvBtn">${esc(t("action.exportCsv"))}</button>
+              </div>
             </div>
           </section>
 
-          <section class="panel">
-            <div class="panel-head">
-              <h2>周期合格率与拟合度</h2>
-              <span class="pill ok">nMAE ${num(om.nmae, 2)}%</span>
-            </div>
-            <div class="visual-row-2" style="flex:1 1 auto">
-              <div class="sub-card-box"><h3>周期总合格率</h3><svg class="chart-svg" id="psPassGauge"></svg></div>
-              <div class="sub-card-box"><h3>周期拟合度 R²</h3><svg class="chart-svg" id="psR2Gauge"></svg></div>
-            </div>
-          </section>
+          <div class="dash-grid-sys">
+            <section class="panel">
+              <div class="panel-head">
+                <h2>${esc(pt?.id || pointId)} · ${esc(granTitle)} (${esc(displayUnit)})</h2>
+              </div>
+              <div class="chart-wrap">
+                <div class="chart-legend">
+                  <div class="chart-legend-items">
+                    <span class="chart-legend-item"><i class="legend-swatch" style="background:var(--ok)"></i>${esc(actColLabel)}</span>
+                    <span class="chart-legend-item"><i class="legend-swatch" style="background:var(--chart-c1)"></i>${esc(prdColLabel)}</span>
+                  </div>
+                  <span class="chart-readout" id="psMainReadout">R² ${num(om.r2, 3)} · ${useEnergy ? `偏差 ${num(sum.kwh_bias, 1)}` : `BIAS ${num(om.bias, 3)}`} ${esc(displayUnit)}</span>
+                </div>
+                <svg class="chart-svg" id="psMainChart"></svg>
+              </div>
+            </section>
 
-          <section class="panel">
-            <div class="panel-head">
-              <h2>各${bucketColTitle}偏差残差分布 (预测 - 实时)</h2>
-              <span class="pill">BIAS ${num(om.bias, 3)} ${esc(unit)}</span>
-            </div>
-            <svg class="chart-svg" id="psResidualChart"></svg>
-          </section>
+            <section class="panel">
+              <div class="panel-head">
+                <h2>合格率与拟合度</h2>
+                <span class="pill ok">nMAE ${om.nmae != null ? `${num(om.nmae, 2)}%` : "—"}</span>
+              </div>
+              <div class="visual-row-2" style="flex:1 1 auto">
+                <div class="sub-card-box"><h3>周期总合格率</h3><svg class="chart-svg" id="psPassGauge"></svg></div>
+                <div class="sub-card-box"><h3>周期拟合度 R²</h3><svg class="chart-svg" id="psR2Gauge"></svg></div>
+              </div>
+            </section>
 
-          <section class="panel">
-            <div class="panel-head">
-              <h2>${esc(granTitle)} 统计明细</h2>
-              <span class="pill accent">${buckets.length} 桶${sum.actual_kwh != null ? ` · ${num(sum.actual_kwh, 0)} kWh` : ""}</span>
-            </div>
-            <div class="table-wrap">
-              <table class="data-table">
-                <thead>
-                  <tr>
-                    <th>${bucketColTitle}</th>
-                    <th class="num">实时均</th>
-                    <th class="num">预测均</th>
-                    <th class="num">BIAS</th>
-                    <th class="num">MAE</th>
-                    <th class="num">合格率</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  ${buckets
-                    .map(
-                      (b) => `<tr title="峰 ${num(b.actual_max, 2)}/${num(b.pred_max, 2)} · RMSE ${num(b.rmse, 3)} · R² ${num(b.r2, 3)}">
-                        <td class="num"><b>${esc(b.bucket)}</b></td>
-                        <td class="num" style="color:var(--ok)"><b>${num(b.actual_avg, 2)}</b></td>
-                        <td class="num" style="color:var(--accent)">${num(b.pred_avg, 2)}</td>
-                        <td class="num">${num(b.bias, 2)}</td>
-                        <td class="num"><b>${num(b.mae, 2)}</b></td>
-                        <td class="num"><span class="pill ${(b.pass_rate ?? 0) >= 85 ? "ok" : "warn"}">${num(b.pass_rate, 0)}%</span></td>
-                      </tr>`
-                    )
-                    .join("")}
-                </tbody>
-              </table>
-            </div>
-          </section>
+            <section class="panel">
+              <div class="panel-head">
+                <h2>各${bucketColTitle}${useEnergy ? "电量" : "功率"}偏差分布</h2>
+                <span class="pill">${useEnergy ? `均偏 ${num(sum.kwh_bias, 1)}` : `BIAS ${num(om.bias, 3)}`} ${esc(displayUnit)}</span>
+              </div>
+              <svg class="chart-svg" id="psResidualChart"></svg>
+            </section>
+
+            <section class="panel">
+              <div class="panel-head">
+                <h2>统计明细 (${esc(displayUnit)})</h2>
+                <span class="pill accent">${buckets.length} 桶${sum.actual_kwh != null ? ` · ${num(sum.actual_kwh, 0)} kWh` : ""}</span>
+              </div>
+              <div class="table-wrap">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>${bucketColTitle}</th>
+                      <th class="num">${esc(actColLabel)}</th>
+                      <th class="num">${esc(prdColLabel)}</th>
+                      <th class="num">${esc(biasColLabel)}</th>
+                      <th class="num">MAE</th>
+                      <th class="num">合格率</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    ${buckets
+                      .map(
+                        (b) => `<tr title="均功 ${num(b.actual_avg, 2)}/${num(b.pred_avg, 2)} ${esc(rawUnit)}${b.actual_kwh != null ? ` · 电量 ${num(b.actual_kwh, 1)}/${num(b.pred_kwh, 1)} kWh` : ""} · R² ${num(b.r2, 3)}">
+                          <td class="num"><b>${esc(b.bucket)}</b></td>
+                          <td class="num" style="color:var(--ok)"><b>${num(bucketActVal(b), valDigits)}</b></td>
+                          <td class="num" style="color:var(--accent)">${num(bucketPrdVal(b), valDigits)}</td>
+                          <td class="num">${num(bucketErrVal(b), valDigits)}</td>
+                          <td class="num"><b>${num(b.mae, 2)}</b></td>
+                          <td class="num">${b.pass_rate != null ? `<span class="pill ${b.pass_rate >= 85 ? "ok" : "warn"}">${num(b.pass_rate, 0)}%</span>` : "—"}</td>
+                        </tr>`
+                      )
+                      .join("")}
+                  </tbody>
+                </table>
+              </div>
+            </section>
+          </div>
         </div>
       </div>
     `;
+
+    PT().bindSingleSelectTreeShell({
+      idPrefix: "stats",
+      domain: activeDom,
+      points: domPts,
+      selectedId: pointId,
+      searchStoreKey: searchKey,
+      state,
+      onSelect: () => renderStatsWork(ctx),
+    });
 
     const p = C().palette();
     function drawPsMain() {
       const svg = document.getElementById("psMainChart");
       if (statsState.chartType === "cols") {
-        const shown = buckets.length > 16 ? buckets.filter((_, i) => i % Math.ceil(buckets.length / 15) === 0) : buckets;
+        let shown = buckets;
+        if (buckets.length > 16) {
+          const step = Math.ceil(buckets.length / 15);
+          shown = buckets.filter((_, i) => i % step === 0 || i === buckets.length - 1);
+        }
         C().renderColumnChart(
           svg,
-          shown.map((b) => b.bucket),
+          shown.map((b) => formatBucketAxisLabel(gran, b.bucket)),
           [
-            { label: "实时值", color: p.ok, values: shown.map((b) => b.actual_avg ?? 0) },
-            { label: "预测值", color: p.c1, values: shown.map((b) => b.pred_avg ?? 0) },
+            { label: actColLabel, color: p.ok, values: shown.map((b) => bucketActVal(b)) },
+            { label: prdColLabel, color: p.c1, values: shown.map((b) => bucketPrdVal(b)) },
           ],
-          { width: 880, height: 225, unit }
+          { width: 880, height: 225, unit: displayUnit }
         );
       } else {
         C().renderLineChart(
           svg,
-          buckets.map((b) => ({ timestamp: b.timestamp, actual_avg: b.actual_avg, pred_avg: b.pred_avg })),
+          buckets.map((b) => ({ timestamp: b.timestamp, axis_label: formatBucketAxisLabel(gran, b.bucket), act_v: bucketActVal(b), prd_v: bucketPrdVal(b) })),
           [
-            { key: "actual_avg", label: "实时值", unit, color: p.ok, width: 2.5, area: true },
-            { key: "pred_avg", label: "预测值", unit, color: p.c1, width: 2.1 },
+            { key: "act_v", label: actColLabel, unit: displayUnit, color: p.ok, width: 2.5, area: true },
+            { key: "prd_v", label: prdColLabel, unit: displayUnit, color: p.c1, width: 2.1 },
           ],
-          { width: 880, height: 225, tightY: statsState.metric === "temperature_c", readoutEl: document.getElementById("psMainReadout") }
+          { width: 880, height: 225, tightY: statsState.metric === "temperature_c", xAxisMode: gran, readoutEl: document.getElementById("psMainReadout") }
         );
       }
     }
     drawPsMain();
-    C().renderGauge(document.getElementById("psPassGauge"), om.pass_rate ?? 0, { unit: "%", label: "合格率", color: p.ok });
-    C().renderGauge(document.getElementById("psR2Gauge"), Math.max(0, Math.min(100, Number(om.r2 || 0) * 100)), { unit: "%", label: "R²×100", color: p.c1 });
+    C().renderGauge(document.getElementById("psPassGauge"), om.pass_rate ?? null, { unit: "%", label: "合格率", color: p.ok });
+    C().renderGauge(document.getElementById("psR2Gauge"), om.r2 != null ? Math.max(0, Math.min(100, Number(om.r2) * 100)) : null, { unit: "%", label: "R²×100", color: p.c1 });
+    const validResBuckets = buckets
+      .map((b) => ({ error: bucketErrVal(b) }))
+      .filter((x) => x.error !== null && x.error !== undefined && Number.isFinite(Number(x.error)));
     C().renderResidualBarChart(
       document.getElementById("psResidualChart"),
-      buckets.map((b) => ({ error: b.error || 0 })),
-      { width: 460, height: 130, title: `各${bucketColTitle}偏差 (${unit})` }
+      validResBuckets,
+      { width: 460, height: 130, title: `各${bucketColTitle}${useEnergy ? "电量" : ""}偏差 (${displayUnit})` }
     );
 
     stage.querySelectorAll("#psGranSeg [data-gran]").forEach((btn) => {
@@ -457,8 +554,27 @@
         renderStatsWork(ctx);
       });
     });
+    document.getElementById("psStepPrevBtn")?.addEventListener("click", () => {
+      statsState.target = shiftPeriodTarget(gran, statsState.target, -1);
+      renderStatsWork(ctx);
+    });
+    document.getElementById("psStepNextBtn")?.addEventListener("click", () => {
+      statsState.target = shiftPeriodTarget(gran, statsState.target, 1);
+      renderStatsWork(ctx);
+    });
+    stage.querySelectorAll("#psAggModeSeg [data-agg]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        statsState.aggMode = btn.dataset.agg;
+        renderStatsWork(ctx);
+      });
+    });
     document.getElementById("stTargetInput")?.addEventListener("change", (e) => {
       statsState.target = e.target.value;
+      renderStatsWork(ctx);
+    });
+    document.getElementById("psJumpDbBtn")?.addEventListener("click", () => {
+      if (!availMax) return;
+      statsState.target = gran === "year" ? availMax.slice(0, 4) : gran === "month" ? availMax.slice(0, 7) : availMax.slice(0, 10);
       renderStatsWork(ctx);
     });
     document.getElementById("psMetricSel")?.addEventListener("change", (e) => {
@@ -479,7 +595,7 @@
     document.getElementById("psExportCsvBtn")?.addEventListener("click", () => {
       Q().downloadCSV(
         buckets,
-        ["bucket", "actual_avg", "pred_avg", "actual_max", "pred_max", "actual_min", "pred_min", "bias", "mae", "rmse", "nmae", "r2", "pass_rate"],
+        ["bucket", "actual_kwh", "pred_kwh", "error_kwh", "actual_avg", "pred_avg", "actual_max", "pred_max", "actual_min", "pred_min", "bias", "mae", "rmse", "nmae", "r2", "pass_rate"],
         `period-stats-${gran}-${data.target}-${pointId}`
       );
     });

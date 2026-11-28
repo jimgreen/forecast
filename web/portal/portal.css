@@ -931,6 +931,40 @@ html[data-color-scheme="light"] .seg-btn.active {
   border-color: var(--accent);
   box-shadow: 0 0 0 2px var(--accent-ring);
 }
+/* 紧凑时间步进导航（◀ + 日期/月份/年份/粒度 + ▶） */
+.time-stepper {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex-shrink: 0;
+}
+.time-step-btn {
+  width: 26px;
+  height: var(--ctrl-h, 30px);
+  padding: 0;
+  font-size: 11px;
+  flex-shrink: 0;
+}
+.time-step-input {
+  height: var(--ctrl-h, 30px);
+  padding: 0 7px;
+  font-family: var(--font-mono);
+  font-size: var(--fs-sm, 12px);
+}
+.time-period-badge {
+  height: var(--ctrl-h, 30px);
+  padding: 0 9px;
+  border-radius: var(--radius-input);
+  border: 1px solid color-mix(in srgb, var(--accent) 42%, var(--border-strong));
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-family: var(--font-mono);
+  font-size: var(--fs-sm, 12px);
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  white-space: nowrap;
+}
 .ctrl:disabled { opacity: 0.55; }
 .ctrl.is-locked-field {
   opacity: 0.72;
@@ -2634,6 +2668,38 @@ html[data-color-scheme="light"] .dom-tab.active {
 .pt-tree-dot.scope-grid { background: var(--ok); }
 .pt-tree-dot.scope-group { background: var(--accent); }
 .pt-tree-dot.scope-unit { background: var(--warn); }
+.pt-tree-cb {
+  width: 14px;
+  height: 14px;
+  margin: 0;
+  accent-color: var(--accent);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.pt-tree-row.is-checkable .pt-tree-line2 {
+  padding-left: 26px;
+}
+.points-main-col > .dash-grid-sys {
+  flex: 1 1 0;
+  min-height: 0;
+  grid-template-columns: minmax(0, 1.18fr) minmax(360px, 1fr);
+}
+.points-main-col > .dash-grid-sub {
+  flex: 1 1 0;
+  min-height: 0;
+  grid-template-columns: minmax(0, 1.02fr) minmax(410px, 1fr);
+}
+.points-main-col .dash-grid-sys .data-table th,
+.points-main-col .dash-grid-sys .data-table td,
+.points-main-col .dash-grid-sub .data-table th,
+.points-main-col .dash-grid-sub .data-table td {
+  padding: 0 5px;
+  font-size: var(--fs-sm, 12px);
+}
+.points-main-col .dash-grid-sub .data-table td.cell-inline-host {
+  padding: 0;
+  width: 54px;
+}
 .pt-tree-ops {
   display: inline-flex;
   align-items: center;

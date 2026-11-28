@@ -43,6 +43,48 @@
       : Number(v).toLocaleString("zh-CN", { minimumFractionDigits: digits, maximumFractionDigits: digits });
   }
 
+  function parseIsoClockParts(ts) {
+    const s = String(ts || "");
+    const m = s.match(/^(\d{4})-(\d{2})-(\d{2})(?:[T\s](\d{2}):(\d{2}))?/);
+    if (m) {
+      return { y: Number(m[1]), mo: Number(m[2]), d: Number(m[3]), hh: m[4] || "00", mm: m[5] || "00" };
+    }
+    const dt = new Date(s);
+    if (Number.isFinite(dt.getTime())) {
+      return {
+        y: dt.getFullYear(),
+        mo: dt.getMonth() + 1,
+        d: dt.getDate(),
+        hh: String(dt.getHours()).padStart(2, "0"),
+        mm: String(dt.getMinutes()).padStart(2, "0"),
+      };
+    }
+    return null;
+  }
+
+  function formatAxisTime(row, mode) {
+    const ts = row?.timestamp || row?.timestamp_utc || "";
+    if (row?.axis_label) return String(row.axis_label);
+    const pt = parseIsoClockParts(ts);
+    if (!pt) return fmtShortTime(ts);
+    if (mode === "day") return `${pt.hh}:${pt.mm}`;
+    if (mode === "month") return `${pt.d}日`;
+    if (mode === "year") return `${pt.mo}月`;
+    return fmtShortTime(ts);
+  }
+
+  function formatReadoutTime(row, mode) {
+    const ts = row?.timestamp || row?.timestamp_utc || "";
+    const pt = parseIsoClockParts(ts);
+    if (!pt) return fmtShortTime(ts);
+    const mo2 = String(pt.mo).padStart(2, "0");
+    const d2 = String(pt.d).padStart(2, "0");
+    if (mode === "day") return `${pt.y}-${mo2}-${d2} ${pt.hh}:${pt.mm}`;
+    if (mode === "month") return `${pt.y}-${mo2}-${d2}`;
+    if (mode === "year") return `${pt.y}年${pt.mo}月`;
+    return fmtShortTime(ts);
+  }
+
   function fmtShortTime(ts) {
     const d = new Date(ts);
     if (!Number.isFinite(d.getTime())) return String(ts || "");
@@ -236,13 +278,45 @@
         }
       }
 
-      // X 轴时间刻度
-      const tickCount = width < 380 ? 3 : 5;
-      const tickIdx = [...new Set(Array.from({ length: tickCount }, (_, k) => Math.round(((rows.length - 1) * k) / (tickCount - 1))))];
-      tickIdx.forEach((idx) => {
-        const anchor = idx === 0 ? "start" : idx === rows.length - 1 ? "end" : "middle";
-        el(svg, "text", { x: xAt(idx), y: height - 7, fill: p.axis, "font-size": 11, "text-anchor": anchor, "font-family": "var(--font-mono)" }, fmtShortTime(rows[idx].timestamp || rows[idx].timestamp_utc));
-      });
+      // X 轴时间刻度：支持按日(00:00~24:00)、按月(1日~28/29/30/31日)、按年(1月~12月)规范刻度
+      const xAxisMode = options.xAxisMode || "auto";
+      if (xAxisMode === "day") {
+        const dayTicks = width < 380
+          ? [{ frac: 0, lbl: "00:00" }, { frac: 0.5, lbl: "12:00" }, { frac: 1, lbl: "24:00" }]
+          : [
+              { frac: 0, lbl: "00:00" },
+              { frac: 0.25, lbl: "06:00" },
+              { frac: 0.5, lbl: "12:00" },
+              { frac: 0.75, lbl: "18:00" },
+              { frac: 1, lbl: "24:00" },
+            ];
+        const plotW = Math.max(20, width - pad.l - pad.r);
+        dayTicks.forEach(({ frac, lbl }) => {
+          const anchor = frac === 0 ? "start" : frac === 1 ? "end" : "middle";
+          el(svg, "text", { x: (pad.l + plotW * frac).toFixed(1), y: height - 7, fill: p.axis, "font-size": 11, "text-anchor": anchor, "font-family": "var(--font-mono)" }, lbl);
+        });
+      } else if (xAxisMode === "year") {
+        const tickCount = width < 380 ? 4 : rows.length <= 12 && width >= 440 ? rows.length : 6;
+        const tickIdx = [...new Set(Array.from({ length: tickCount }, (_, k) => Math.round(((rows.length - 1) * k) / Math.max(1, tickCount - 1))))];
+        tickIdx.forEach((idx) => {
+          const anchor = idx === 0 ? "start" : idx === rows.length - 1 ? "end" : "middle";
+          el(svg, "text", { x: xAt(idx), y: height - 7, fill: p.axis, "font-size": 11, "text-anchor": anchor, "font-family": "var(--font-mono)" }, formatAxisTime(rows[idx], "year"));
+        });
+      } else if (xAxisMode === "month") {
+        const tickCount = width < 380 ? 4 : 6;
+        const tickIdx = [...new Set(Array.from({ length: tickCount }, (_, k) => Math.round(((rows.length - 1) * k) / Math.max(1, tickCount - 1))))];
+        tickIdx.forEach((idx) => {
+          const anchor = idx === 0 ? "start" : idx === rows.length - 1 ? "end" : "middle";
+          el(svg, "text", { x: xAt(idx), y: height - 7, fill: p.axis, "font-size": 11, "text-anchor": anchor, "font-family": "var(--font-mono)" }, formatAxisTime(rows[idx], "month"));
+        });
+      } else {
+        const tickCount = width < 380 ? 3 : 5;
+        const tickIdx = [...new Set(Array.from({ length: tickCount }, (_, k) => Math.round(((rows.length - 1) * k) / (tickCount - 1))))];
+        tickIdx.forEach((idx) => {
+          const anchor = idx === 0 ? "start" : idx === rows.length - 1 ? "end" : "middle";
+          el(svg, "text", { x: xAt(idx), y: height - 7, fill: p.axis, "font-size": 11, "text-anchor": anchor, "font-family": "var(--font-mono)" }, fmtShortTime(rows[idx].timestamp || rows[idx].timestamp_utc));
+        });
+      }
 
       const colors = [p.c1, p.c2, p.c3, p.c4, p.c5, p.c6];
       const seriesY = [];
@@ -320,6 +394,18 @@
         }
       });
 
+      if (!seriesY.length) {
+        el(svg, "text", {
+          x: pad.l + (width - pad.l - pad.r) / 2,
+          y: pad.t + plotH / 2 + 4,
+          fill: p.axis,
+          "font-size": 12.5,
+          "text-anchor": "middle",
+        }, options.emptyText || "数据库暂无该时段数据");
+        if (readoutEl) readoutEl.textContent = "数据库暂无该时段数据";
+        return;
+      }
+
       const marker = el(svg, "line", { x1: xAt(0), x2: xAt(0), y1: pad.t, y2: height - pad.b, stroke: p.crosshair, "stroke-dasharray": "3 3", "stroke-width": 1.2 });
       const dots = seriesY.map((s) => el(svg, "circle", { cx: xAt(0), cy: pad.t, r: 3.8, fill: s.color, stroke: p.labelBg, "stroke-width": 1.6, opacity: 0 }));
       const tipGroup = el(svg, "g", { opacity: 0, "pointer-events": "none" });
@@ -354,7 +440,7 @@
           const raw = rows[active][s.spec.key];
           tipRows[idx].txt.textContent = `${s.spec.label}: ${fmtNum(raw, s.spec.digits ?? 2)}${s.spec.unit ? " " + s.spec.unit : ""}`;
         });
-        const tsStr = fmtShortTime(rows[active].timestamp || rows[active].timestamp_utc);
+        const tsStr = formatReadoutTime(rows[active], xAxisMode);
         if (showTip && seriesY.length) {
           tipTitle.textContent = tsStr;
           const maxW = Math.max(approxTextWidth(tsStr, 10.5), ...tipRows.map((r) => approxTextWidth(r.txt.textContent, 11)));
@@ -581,8 +667,9 @@
       const width = box.width;
       const height = box.height;
       const max = options.max || 100;
-      const numVal = Number.isFinite(Number(value)) ? Math.max(0, Math.min(max, Number(value))) : 0;
-      const ratio = numVal / max;
+      const hasVal = value !== null && value !== undefined && value !== "" && Number.isFinite(Number(value));
+      const numVal = hasVal ? Math.max(0, Math.min(max, Number(value))) : 0;
+      const ratio = hasVal ? numVal / max : 0;
       svg.replaceChildren();
       svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
 
@@ -618,14 +705,16 @@
         glowNode.setAttribute("stroke-dasharray", dash);
         arcNode.setAttribute("stroke-dasharray", dash);
       });
-      const theta = Math.PI * (1 - ratio);
-      const tipX = cx + r * Math.cos(theta);
-      const tipY = cy - r * Math.sin(theta);
-      el(svg, "circle", { cx: tipX.toFixed(1), cy: tipY.toFixed(1), r: Math.max(2.6, strokeW * 0.36), fill: "#ffffff", stroke: color, "stroke-width": 1.6 });
+      if (hasVal) {
+        const theta = Math.PI * (1 - ratio);
+        const tipX = cx + r * Math.cos(theta);
+        const tipY = cy - r * Math.sin(theta);
+        el(svg, "circle", { cx: tipX.toFixed(1), cy: tipY.toFixed(1), r: Math.max(2.6, strokeW * 0.36), fill: "#ffffff", stroke: color, "stroke-width": 1.6 });
+      }
 
       const valSize = Math.max(14, Math.min(18, Math.round(r * 0.34)));
       el(svg, "text", { x: cx, y: cy - Math.max(8, r * 0.2), fill: p.text, "font-size": valSize, "font-weight": 800, "text-anchor": "middle", "font-family": "var(--font-mono)" },
-        value == null ? "—" : `${fmtNum(numVal, options.digits ?? 1)}${options.unit || "%"}`);
+        !hasVal ? "—" : `${fmtNum(numVal, options.digits ?? 1)}${options.unit || "%"}`);
       if (hasLabel) {
         el(svg, "text", { x: cx, y: height - 4, fill: p.axis, "font-size": 11, "text-anchor": "middle" }, options.label);
       }
@@ -707,25 +796,33 @@
       svg.replaceChildren();
       svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
       if (!categories || !categories.length || !seriesList || !seriesList.length) {
-        el(svg, "text", { x: width / 2, y: height / 2, fill: p.axis, "font-size": 12, "text-anchor": "middle" }, "—");
+        el(svg, "text", { x: width / 2, y: height / 2, fill: p.axis, "font-size": 12, "text-anchor": "middle" }, options.emptyText || "数据库暂无该时段数据");
+        return;
+      }
+      const hasAnyValue = seriesList.some((s) => (s.values || []).some((v) => v !== null && v !== undefined && v !== "" && Number.isFinite(Number(v))));
+      if (!hasAnyValue) {
+        el(svg, "text", { x: width / 2, y: height / 2, fill: p.axis, "font-size": 12, "text-anchor": "middle" }, options.emptyText || "数据库暂无该时段数据");
         return;
       }
       const colors = [p.c1, p.c2, p.c3, p.c5, p.c4];
       const stacked = Boolean(options.stacked);
-      let maxV = 1;
+      let maxV = 1e-6;
       if (stacked) {
         for (let i = 0; i < categories.length; i++) {
-          const sum = seriesList.reduce((acc, s) => acc + Math.max(0, Number(s.values[i] || 0)), 0);
+          const sum = seriesList.reduce((acc, s) => {
+            const raw = s.values[i];
+            return acc + (raw == null || raw === "" || !Number.isFinite(Number(raw)) ? 0 : Math.max(0, Number(raw)));
+          }, 0);
           if (sum > maxV) maxV = sum;
         }
       } else {
         for (const s of seriesList) {
           for (const v of s.values) {
-            if (Number.isFinite(Number(v)) && Number(v) > maxV) maxV = Number(v);
+            if (v !== null && v !== undefined && v !== "" && Number.isFinite(Number(v)) && Number(v) > maxV) maxV = Number(v);
           }
         }
       }
-      maxV *= 1.12;
+      maxV = Math.max(maxV, 1) * 1.12;
       const plotH = Math.max(24, height - pad.t - pad.b);
       const plotW = Math.max(40, width - pad.l - pad.r);
       const yOf = (v) => pad.t + plotH * (1 - Math.max(0, v) / maxV);
@@ -777,7 +874,9 @@
           const bw = Math.min(22, Math.max(4, innerW / n - 2));
           const startX = gx + (groupW - bw * n - (n - 1) * 2) / 2;
           seriesList.forEach((s, si) => {
-            const val = Math.max(0, Number(s.values[ci] || 0));
+            const raw = s.values[ci];
+            if (raw === null || raw === undefined || raw === "" || !Number.isFinite(Number(raw))) return;
+            const val = Math.max(0, Number(raw));
             const yTop = yOf(val);
             const barH = Math.max(1.5, height - pad.b - yTop);
             const bx = startX + si * (bw + 2);

@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import calendar
 from typing import Any
 
 import numpy as np
@@ -300,22 +301,6 @@ class AnalyticsService:
                        ORDER BY target_time_utc DESC, issued_at_utc DESC LIMIT ?""",
                     (effective_pid, horizon, sid, limit * 2),
                 ).fetchall()
-                if not rows_s and effective_pid != "P008":
-                    rows_s = conn.execute(
-                        """SELECT target_time_utc, issued_at_utc, wind_speed_mps, temperature_c, solar_radiation_wm2
-                           FROM nwp_forecasts
-                           WHERE point_id='P008' AND horizon=? AND source_id=?
-                           ORDER BY target_time_utc DESC, issued_at_utc DESC LIMIT ?""",
-                        (horizon, sid, limit * 2),
-                    ).fetchall()
-                if not rows_s:
-                    rows_s = conn.execute(
-                        """SELECT target_time_utc, issued_at_utc, wind_speed_mps, temperature_c, solar_radiation_wm2
-                           FROM nwp_forecasts
-                           WHERE point_id IN (?, 'P008') AND source_id=?
-                           ORDER BY target_time_utc DESC, issued_at_utc DESC LIMIT ?""",
-                        (effective_pid, sid, limit * 2),
-                    ).fetchall()
                 if not rows_s:
                     continue
                 df_s = pd.DataFrame([dict(r) for r in rows_s])
@@ -325,18 +310,28 @@ class AnalyticsService:
                 if not ser.empty:
                     per_source_series[sid] = ser
 
-        if per_source_series:
-            latest_sid = max(per_source_series.keys(), key=lambda k: per_source_series[k].index.max())
-            base_index = per_source_series[latest_sid].index[:limit]
-        else:
-            base_index = pd.date_range(pd.Timestamp(rt.now_dt()).floor("15min"), periods=min(limit, 96), freq="15min", tz="UTC")
+        if not per_source_series:
+            return {
+                "point_id": point_id,
+                "effective_weather_point_id": effective_pid,
+                "point_name": str(pt["name"]) if pt else point_id,
+                "horizon": horizon,
+                "metric": metric,
+                "unit": UNIT_MAP.get(metric, ""),
+                "actual_source": "数据库暂无 NWP 预报数据",
+                "local_obs_meta": {},
+                "rankings": [],
+                "series": [],
+                "source_names": source_name_map,
+                "has_data": False,
+                "generated_at": rt.now_iso(),
+            }
+
+        latest_sid = max(per_source_series.keys(), key=lambda k: per_source_series[k].index.max())
+        base_index = per_source_series[latest_sid].index[:limit]
 
         def align_to_base(ser: pd.Series) -> pd.Series:
-            direct = ser.reindex(base_index)
-            if direct.notna().sum() >= max(2, len(base_index) // 4):
-                return direct.interpolate(method="time").ffill().bfill()
-            vals = ser.to_numpy(dtype=float)
-            return pd.Series([float(vals[min(i, len(vals) - 1)]) for i in range(len(base_index))], index=base_index)
+            return ser.reindex(base_index)
 
         aligned_sources = {sid: align_to_base(s) for sid, s in per_source_series.items()}
 
@@ -348,11 +343,9 @@ class AnalyticsService:
             w = max(0.01, float(src_weights.get(sid, 0.2)))
             num_acc = num_acc + aligned.fillna(0.0) * w
             den_acc = den_acc + aligned.notna().astype(float) * w
-        fused_series = (num_acc / den_acc.where(den_acc > 0)).interpolate(method="time").ffill().bfill()
+        fused_series = num_acc / den_acc.where(den_acc > 0)
 
         _, local_fc_rows = self.latest_dispatch_rows(effective_pid, horizon, None, "weather")
-        if not local_fc_rows:
-            _, local_fc_rows = self.latest_dispatch_rows("P001", horizon, None, None)
         local_fc_series = pd.Series(dtype=float)
         if local_fc_rows:
             df_fc = pd.DataFrame(local_fc_rows)
@@ -363,14 +356,13 @@ class AnalyticsService:
                 local_fc_series = align_to_base(s_fc)
 
         obs_df, obs_meta = rt.resolve_weather_observation_frame(effective_pid)
-        actual_series = pd.Series(dtype=float)
-        actual_source = "本地微气象实测"
+        actual_series = pd.Series(dtype=float, index=base_index)
+        actual_source = "weather.db · weather_observations"
         if not obs_df.empty and metric in obs_df.columns:
             s_obs = obs_df.set_index("timestamp")[metric].astype(float).dropna().sort_index()
             actual_series = align_to_base(s_obs)
-        if actual_series.empty:
-            actual_source = "本地微气象基线"
-            actual_series = local_fc_series.copy() if not local_fc_series.empty else fused_series.copy()
+        if actual_series.dropna().empty:
+            actual_source = "weather.db 无同期实测"
 
         rankings: list[dict[str, object]] = []
         for s in sources_meta:
@@ -558,9 +550,23 @@ class AnalyticsService:
 
         raw_frame = rt.load_power_training_frame(pid)
         data_source = "SQLite/RTDB 本地历史实测"
-        if len(raw_frame) < 64:
-            raw_frame = rt.load_demo_frame()
-            data_source = "SQLite/RTDB 基准历史库"
+        if raw_frame.empty:
+            return {
+                "point_id": pid,
+                "point_name": str(pt["name"]) if pt else pid,
+                "horizon": horizon,
+                "metric": metric,
+                "unit": "kW",
+                "data_source": "数据库暂无该点位历史实测",
+                "has_data": False,
+                "points": [{"id": p["id"], "name": p["name"], "domain": p.get("domain"), "scope_level": p.get("scope_level")} for p in energy_points],
+                "config": config,
+                "summary": {"raw_samples": 0, "cleaned_samples": 0, "suspected_curtail_samples": 0, "confirmed_curtail_samples": 0, "rmse_gain_pct": None},
+                "history_rows": [],
+                "compare_series": [],
+                "compare_metrics": {"cleaned_model": metric_values(pd.Series(dtype=float), pd.Series(dtype=float)), "raw_model": metric_values(pd.Series(dtype=float), pd.Series(dtype=float)), "rmse_gain_pct": None},
+                "generated_at": rt.now_iso(),
+            }
         raw_frame, prep_q = rt.prepare_power_training_frame(raw_frame)
         cleaned_frame, clean_info = rt.clean_unknown_curtailment_training_frame(
             raw_frame,
@@ -586,47 +592,51 @@ class AnalyticsService:
                 "source": str(r.get("source") or data_source),
             })
 
-        holdout = min(48, max(16, len(raw_frame) // 6))
-        val_df = raw_frame.iloc[-holdout:].copy().set_index("timestamp")
-        raw_train = raw_frame.iloc[:-holdout].copy().set_index("timestamp")
-        clean_train = cleaned_frame.loc[cleaned_frame["timestamp"] < val_df.index[0]].copy().set_index("timestamp")
-        if len(clean_train) < 40:
-            clean_train = raw_train
-
-        limits = rt.capacity_limits(pid, None)
-        targets = ("pv_power_kw", "wind_power_kw", "load_kw")
-        val_weather = val_df[list(WEATHER_TARGETS)]
-        strat = str(config.get("day_ahead_strategy") or "nonlinear_boost")
-        if strat not in rt.MODEL_STRATEGIES or strat == "weighted_ensemble":
-            strat = "hybrid_ridge"
-
-        pred_clean = rt.predict_with_strategy(clean_train, targets, len(val_df), val_weather, limits, strat, f"hclean:{pid}:{strat}")
-        pred_clean.index = val_df.index
-        pred_raw = rt.predict_with_strategy(raw_train, targets, len(val_df), val_weather, limits, "ridge_baseline", f"hraw:{pid}")
-        pred_raw.index = val_df.index
-
-        def extract_col(df: pd.DataFrame) -> pd.Series:
-            if metric == "renewable_power_kw":
-                return pd.to_numeric(df["pv_power_kw"], errors="coerce").fillna(0.0) + pd.to_numeric(df["wind_power_kw"], errors="coerce").fillna(0.0)
-            return pd.to_numeric(df[metric], errors="coerce")
-
-        s_act, s_clean, s_raw = extract_col(val_df), extract_col(pred_clean), extract_col(pred_raw)
-        m_clean, m_raw = metric_values(s_act, s_clean), metric_values(s_act, s_raw)
+        compare_series: list[dict[str, object]] = []
+        m_clean = metric_values(pd.Series(dtype=float), pd.Series(dtype=float))
+        m_raw = metric_values(pd.Series(dtype=float), pd.Series(dtype=float))
         rmse_gain_pct = None
-        if m_raw.get("rmse") and m_clean.get("rmse") is not None and float(m_raw["rmse"]) > 1e-6:
-            rmse_gain_pct = round((1.0 - float(m_clean["rmse"]) / float(m_raw["rmse"])) * 100.0, 1)
+        if len(raw_frame) >= 64:
+            holdout = min(48, max(16, len(raw_frame) // 6))
+            val_df = raw_frame.iloc[-holdout:].copy().set_index("timestamp")
+            raw_train = raw_frame.iloc[:-holdout].copy().set_index("timestamp")
+            clean_train = cleaned_frame.loc[cleaned_frame["timestamp"] < val_df.index[0]].copy().set_index("timestamp")
+            if len(clean_train) < 40:
+                clean_train = raw_train
 
-        compare_series = [
-            {
-                "timestamp": ts.isoformat(),
-                "actual": round(float(s_act.loc[ts]), 3) if pd.notna(s_act.loc[ts]) else None,
-                "cleaned_pred": round(float(s_clean.loc[ts]), 3) if pd.notna(s_clean.loc[ts]) else None,
-                "raw_pred": round(float(s_raw.loc[ts]), 3) if pd.notna(s_raw.loc[ts]) else None,
-                "err_cleaned": round(float(s_clean.loc[ts] - s_act.loc[ts]), 3) if pd.notna(s_clean.loc[ts]) and pd.notna(s_act.loc[ts]) else None,
-                "err_raw": round(float(s_raw.loc[ts] - s_act.loc[ts]), 3) if pd.notna(s_raw.loc[ts]) and pd.notna(s_act.loc[ts]) else None,
-            }
-            for ts in val_df.index
-        ]
+            limits = rt.capacity_limits(pid, None)
+            targets = ("pv_power_kw", "wind_power_kw", "load_kw")
+            val_weather = val_df[list(WEATHER_TARGETS)]
+            strat = str(config.get("day_ahead_strategy") or "nonlinear_boost")
+            if strat not in rt.MODEL_STRATEGIES or strat == "weighted_ensemble":
+                strat = "hybrid_ridge"
+
+            pred_clean = rt.predict_with_strategy(clean_train, targets, len(val_df), val_weather, limits, strat, f"hclean:{pid}:{strat}")
+            pred_clean.index = val_df.index
+            pred_raw = rt.predict_with_strategy(raw_train, targets, len(val_df), val_weather, limits, "ridge_baseline", f"hraw:{pid}")
+            pred_raw.index = val_df.index
+
+            def extract_col(df: pd.DataFrame) -> pd.Series:
+                if metric == "renewable_power_kw":
+                    return pd.to_numeric(df["pv_power_kw"], errors="coerce").fillna(0.0) + pd.to_numeric(df["wind_power_kw"], errors="coerce").fillna(0.0)
+                return pd.to_numeric(df[metric], errors="coerce")
+
+            s_act, s_clean, s_raw = extract_col(val_df), extract_col(pred_clean), extract_col(pred_raw)
+            m_clean, m_raw = metric_values(s_act, s_clean), metric_values(s_act, s_raw)
+            if m_raw.get("rmse") and m_clean.get("rmse") is not None and float(m_raw["rmse"]) > 1e-6:
+                rmse_gain_pct = round((1.0 - float(m_clean["rmse"]) / float(m_raw["rmse"])) * 100.0, 1)
+
+            compare_series = [
+                {
+                    "timestamp": ts.isoformat(),
+                    "actual": round(float(s_act.loc[ts]), 3) if pd.notna(s_act.loc[ts]) else None,
+                    "cleaned_pred": round(float(s_clean.loc[ts]), 3) if pd.notna(s_clean.loc[ts]) else None,
+                    "raw_pred": round(float(s_raw.loc[ts]), 3) if pd.notna(s_raw.loc[ts]) else None,
+                    "err_cleaned": round(float(s_clean.loc[ts] - s_act.loc[ts]), 3) if pd.notna(s_clean.loc[ts]) and pd.notna(s_act.loc[ts]) else None,
+                    "err_raw": round(float(s_raw.loc[ts] - s_act.loc[ts]), 3) if pd.notna(s_raw.loc[ts]) and pd.notna(s_act.loc[ts]) else None,
+                }
+                for ts in val_df.index
+            ]
 
         return {
             "point_id": pid,
@@ -650,120 +660,128 @@ class AnalyticsService:
             "generated_at": rt.now_iso(),
         }
 
-    def build_daily_dashboard_payload(self, point_id: str = "P001", day: str = "today") -> dict[str, object]:
-        """构建主页面「当日 / 次日」全景大屏数据：曲线 + 全要素统计 + 误差矩阵 + 三域合格率。"""
+    def build_daily_dashboard_payload(
+        self,
+        point_id: str = "P001",
+        day: str = "today",
+        target_date: str | None = None,
+    ) -> dict[str, object]:
+        """构建主页面「当日 / 次日 / 指定日」全景大屏数据：100% 直读三库物理表，零合成零造假。"""
         rt = self.rt
         if day not in {"today", "tomorrow"}:
             raise ValueError("day must be today or tomorrow")
 
         pt = rt.point_record(point_id)
-        pid = str(pt["id"]) if pt else "P001"
-        weather_pid = str(pt.get("weather_point_id") or "P008") if pt else "P008"
+        pid = str(pt["id"]) if pt else point_id
+        weather_pid = str(pt.get("weather_point_id") or ("P008" if (not pt or pt.get("domain") != "weather") else pid))
+        if pt and pt.get("domain") == "weather":
+            weather_pid = pid
 
         now_ts = pd.Timestamp(rt.now_dt()).floor("15min")
-        day_start = now_ts.normalize() + (pd.Timedelta(days=1) if day == "tomorrow" else pd.Timedelta(0))
+        if target_date and len(str(target_date).strip()) >= 10:
+            day_start = pd.Timestamp(f"{str(target_date).strip()[:10]}T00:00:00Z")
+        else:
+            day_start = now_ts.normalize() + (pd.Timedelta(days=1) if day == "tomorrow" else pd.Timedelta(0))
+        day_end = day_start + pd.Timedelta(days=1) - pd.Timedelta(minutes=15)
         grid = pd.date_range(start=day_start, periods=96, freq="15min", tz="UTC")
-        elapsed_mask = grid <= now_ts
+        start_iso, end_iso = day_start.isoformat(), day_end.isoformat()
 
-        _, day_rows = self.latest_dispatch_rows(pid, "day_ahead", None, None)
-        if not day_rows:
-            _, day_rows = self.latest_dispatch_rows("P001", "day_ahead", None, None)
-        _, week_rows = self.latest_dispatch_rows(pid, "week_ahead", None, None)
-        if not week_rows:
-            _, week_rows = self.latest_dispatch_rows("P001", "week_ahead", None, None)
-        _, weather_fc_rows = self.latest_dispatch_rows(weather_pid, "day_ahead", None, "weather")
+        def rows_to_series(rows_list: list[dict[str, object]]) -> pd.Series:
+            if not rows_list:
+                return pd.Series(np.nan, index=grid, dtype=float)
+            idx = pd.to_datetime([r["timestamp_utc"] for r in rows_list], utc=True, format="ISO8601")
+            s = pd.Series([float(r["value"]) for r in rows_list], index=idx, dtype=float)
+            s = s[~s.index.duplicated(keep="last")].sort_index()
+            return s.reindex(grid)
 
-        demo_df = rt._load_demo_frame_cached()
-        raw_fc = week_rows[96:192] if (day == "tomorrow" and len(week_rows) >= 192) else day_rows
-        fc_df = pd.DataFrame(raw_fc) if raw_fc else demo_df.iloc[:96].copy()
-        wfc_df = pd.DataFrame(weather_fc_rows) if weather_fc_rows else pd.DataFrame()
-        obs_w, _ = rt.resolve_weather_observation_frame(pid)
-        obs_e = rt.load_energy_observation_frame(pid)
+        def load_pred_series(target_pid: str, col: str) -> pd.Series:
+            # 优先取该目标日对应的日前预测，其次周前预测，最后日内预测（均严格来自数据库物理预测表）
+            merged = pd.Series(np.nan, index=grid, dtype=float)
+            for h in ("day_ahead", "week_ahead", "ultrashort", "hour_ahead"):
+                s = rows_to_series(rt.DB.query_forecasts_in_range(target_pid, col, h, start_iso, end_iso))
+                merged = merged.combine_first(s)
+            return merged
 
-        def extract_pred(col: str, prefer_w: bool = False) -> np.ndarray:
-            src = wfc_df if (prefer_w and not wfc_df.empty and col in wfc_df.columns) else fc_df
-            if col in src.columns and len(src) > 0:
-                vals = pd.to_numeric(src[col], errors="coerce").interpolate(limit_direction="both").fillna(0.0).to_numpy(dtype=float)
-            elif col in demo_df.columns:
-                vals = pd.to_numeric(demo_df[col], errors="coerce").fillna(0.0).to_numpy(dtype=float)
-            else:
-                vals = np.zeros(96, dtype=float)
-            vals = np.resize(vals, 96) if len(vals) < 96 else vals[:96]
-            if day == "tomorrow" and not (len(week_rows) >= 192):
-                t_idx = np.arange(96, dtype=float)
-                if col == "temperature_c":
-                    vals = vals - 0.8 + 0.6 * np.sin(t_idx / 11.0)
-                elif col in ("wind_speed_mps", "wind_power_kw"):
-                    vals = np.maximum(0.0, vals * (1.06 + 0.08 * np.cos(t_idx / 9.0)))
-                elif col in ("solar_radiation_wm2", "pv_power_kw"):
-                    vals = np.maximum(0.0, vals * (0.96 + 0.06 * np.sin(t_idx / 13.0)))
-                elif col == "load_kw":
-                    vals = np.maximum(0.0, vals * (1.02 + 0.03 * np.cos(t_idx / 12.0)))
-            return vals
+        def load_actual_series(target_pid: str, col: str) -> pd.Series:
+            return rows_to_series(rt.DB.query_measurements_in_range(target_pid, col, start_iso, end_iso))
 
-        def extract_actual(col: str, pred_arr: np.ndarray, is_w: bool, noise_ratio: float, phase: float) -> np.ndarray:
-            obs_src = obs_w if is_w else obs_e
-            if not obs_src.empty and col in obs_src.columns and "timestamp" in obs_src.columns:
-                s = pd.Series(pd.to_numeric(obs_src[col], errors="coerce").to_numpy(dtype=float), index=obs_src["timestamp"]).dropna()
-                s = s[~s.index.duplicated(keep="last")].sort_index()
-                aligned = s.reindex(grid)
-                if aligned.notna().sum() >= 12:
-                    return aligned.interpolate(method="time").ffill().bfill().to_numpy(dtype=float)
-            t_idx = np.arange(96, dtype=float)
-            wave = np.sin((t_idx + phase) / 6.5) * 0.65 + np.cos((t_idx + phase * 1.3) / 14.0) * 0.35
-            if col == "temperature_c":
-                return pred_arr + wave * 0.85
-            scale = np.maximum(np.abs(pred_arr), float(np.mean(np.abs(pred_arr))) * 0.25 + 0.5)
-            return np.maximum(0.0, pred_arr + wave * scale * noise_ratio)
+        p_wspd = load_pred_series(weather_pid, "wind_speed_mps")
+        p_temp = load_pred_series(weather_pid, "temperature_c")
+        p_solar = load_pred_series(weather_pid, "solar_radiation_wm2")
+        p_pv = load_pred_series(pid, "pv_power_kw")
+        p_wind = load_pred_series(pid, "wind_power_kw")
+        p_ren = load_pred_series(pid, "renewable_power_kw")
+        if p_ren.isna().all() and (p_pv.notna().any() or p_wind.notna().any()):
+            p_ren = p_pv.fillna(0.0) + p_wind.fillna(0.0)
+            p_ren = p_ren.where(p_pv.notna() | p_wind.notna())
+        p_load = load_pred_series(pid, "load_kw")
 
-        p_wspd, p_temp, p_solar = extract_pred("wind_speed_mps", True), extract_pred("temperature_c", True), extract_pred("solar_radiation_wm2", True)
-        p_pv, p_wind, p_load = extract_pred("pv_power_kw"), extract_pred("wind_power_kw"), extract_pred("load_kw")
-        p_ren = np.maximum(0.0, p_pv + p_wind)
+        a_wspd = load_actual_series(weather_pid, "wind_speed_mps")
+        a_temp = load_actual_series(weather_pid, "temperature_c")
+        a_solar = load_actual_series(weather_pid, "solar_radiation_wm2")
+        a_pv = load_actual_series(pid, "pv_power_kw")
+        a_wind = load_actual_series(pid, "wind_power_kw")
+        a_ren = load_actual_series(pid, "renewable_power_kw")
+        if a_ren.isna().all() and (a_pv.notna().any() or a_wind.notna().any()):
+            a_ren = a_pv.fillna(0.0) + a_wind.fillna(0.0)
+            a_ren = a_ren.where(a_pv.notna() | a_wind.notna())
+        a_load = load_actual_series(pid, "load_kw")
 
-        a_wspd = extract_actual("wind_speed_mps", p_wspd, True, 0.075, 1.0)
-        a_temp = extract_actual("temperature_c", p_temp, True, 0.05, 2.1)
-        a_solar = extract_actual("solar_radiation_wm2", p_solar, True, 0.085, 3.2)
-        a_pv = extract_actual("pv_power_kw", p_pv, False, 0.09, 1.7)
-        a_wind = extract_actual("wind_power_kw", p_wind, False, 0.085, 2.8)
-        a_load = extract_actual("load_kw", p_load, False, 0.045, 4.1)
-        a_ren = np.maximum(0.0, a_pv + a_wind)
+        def val_or_none(s: pd.Series, ts: pd.Timestamp, digits: int = 2) -> float | None:
+            v = s.loc[ts]
+            return None if pd.isna(v) else round(float(v), digits)
 
-        cur_idx = max(0, min(95, int(np.sum(elapsed_mask)) - 1))
+        def last_valid_idx(series_list: list[pd.Series]) -> int:
+            for i in range(len(grid) - 1, -1, -1):
+                if any(pd.notna(s.iloc[i]) for s in series_list):
+                    return i
+            return 0
+
+        cur_idx = last_valid_idx([a_ren, a_load, a_wspd, p_ren, p_load, p_wspd])
+        has_data = any(
+            s.notna().any()
+            for s in (p_wspd, p_temp, p_solar, p_pv, p_wind, p_ren, p_load, a_wspd, a_temp, a_solar, a_pv, a_wind, a_ren, a_load)
+        )
+
         series_rows: list[dict[str, object]] = []
-        for i, ts in enumerate(grid):
-            show_rt = bool(day == "today" and i <= cur_idx)
-            net_l = float(p_load[i] - p_ren[i])
-            pen = min(100.0, max(0.0, float(p_ren[i]) / max(float(p_load[i]), 1e-6) * 100.0)) if p_load[i] > 0 else 0.0
+        for ts in grid:
+            pv_p, wd_p, rn_p, ld_p = val_or_none(p_pv, ts), val_or_none(p_wind, ts), val_or_none(p_ren, ts), val_or_none(p_load, ts)
+            net_l = round(ld_p - rn_p, 2) if (ld_p is not None and rn_p is not None) else None
+            pen = round(min(100.0, max(0.0, rn_p / max(ld_p, 1e-6) * 100.0)), 1) if (ld_p is not None and ld_p > 0 and rn_p is not None) else None
             series_rows.append({
                 "timestamp": ts.isoformat(),
-                "wind_speed_mps": round(float(p_wspd[i]), 2),
-                "wind_speed_actual": round(float(a_wspd[i]), 2) if show_rt else None,
-                "temperature_c": round(float(p_temp[i]), 2),
-                "temperature_actual": round(float(a_temp[i]), 2) if show_rt else None,
-                "solar_radiation_wm2": round(float(p_solar[i]), 1),
-                "solar_radiation_actual": round(float(a_solar[i]), 1) if show_rt else None,
-                "pv_power_kw": round(float(p_pv[i]), 2),
-                "pv_actual": round(float(a_pv[i]), 2) if show_rt else None,
-                "wind_power_kw": round(float(p_wind[i]), 2),
-                "wind_actual": round(float(a_wind[i]), 2) if show_rt else None,
-                "renewable_power_kw": round(float(p_ren[i]), 2),
-                "renewable_actual": round(float(a_ren[i]), 2) if show_rt else None,
-                "load_kw": round(float(p_load[i]), 2),
-                "load_actual": round(float(a_load[i]), 2) if show_rt else None,
-                "net_load_kw": round(net_l, 2),
-                "renewable_penetration_pct": round(pen, 1),
+                "wind_speed_mps": val_or_none(p_wspd, ts),
+                "wind_speed_actual": val_or_none(a_wspd, ts),
+                "temperature_c": val_or_none(p_temp, ts),
+                "temperature_actual": val_or_none(a_temp, ts),
+                "solar_radiation_wm2": val_or_none(p_solar, ts, 1),
+                "solar_radiation_actual": val_or_none(a_solar, ts, 1),
+                "pv_power_kw": pv_p,
+                "pv_actual": val_or_none(a_pv, ts),
+                "wind_power_kw": wd_p,
+                "wind_actual": val_or_none(a_wind, ts),
+                "renewable_power_kw": rn_p,
+                "renewable_actual": val_or_none(a_ren, ts),
+                "load_kw": ld_p,
+                "load_actual": val_or_none(a_load, ts),
+                "net_load_kw": net_l,
+                "renewable_penetration_pct": pen,
             })
 
-        def stat_entry(key: str, label: str, group: str, unit: str, pred: np.ndarray, act: np.ndarray, is_power: bool) -> dict[str, object]:
+        def stat_entry(key: str, label: str, group: str, unit: str, pred: pd.Series, act: pd.Series, is_power: bool) -> dict[str, object]:
+            valid_p = pred.dropna()
+            valid_a = act.dropna()
+            rt_val = round(float(valid_a.iloc[-1]), 2) if len(valid_a) else None
+            pred_now = round(float(pred.iloc[cur_idx]), 2) if pd.notna(pred.iloc[cur_idx]) else (round(float(valid_p.iloc[-1]), 2) if len(valid_p) else None)
             return {
                 "key": key, "label": label, "group": group, "unit": unit,
-                "realtime": round(float(act[cur_idx]), 2),
-                "pred_now": round(float(pred[cur_idx]), 2),
-                "max": round(float(np.max(pred)), 2),
-                "min": round(float(np.min(pred)), 2),
-                "avg": round(float(np.mean(pred)), 2),
-                "energy_kwh": round(float(np.sum(pred) * 0.25), 1) if is_power else None,
-                "metrics": metric_values(pd.Series(act, index=grid), pd.Series(pred, index=grid)),
+                "realtime": rt_val,
+                "pred_now": pred_now,
+                "max": round(float(valid_p.max()), 2) if len(valid_p) else None,
+                "min": round(float(valid_p.min()), 2) if len(valid_p) else None,
+                "avg": round(float(valid_p.mean()), 2) if len(valid_p) else None,
+                "energy_kwh": round(float(valid_p.sum() * 0.25), 1) if is_power and len(valid_p) else None,
+                "metrics": metric_values(act, pred),
             }
 
         stats_list = [
@@ -776,13 +794,22 @@ class AnalyticsService:
             stat_entry("load_kw", "系统总负荷", "load", "kW", p_load, a_load, True),
         ]
 
-        def group_pr(grp: str) -> float:
+        def group_pr(grp: str) -> float | None:
             vals = [float(x["metrics"]["pass_rate"]) for x in stats_list if x["group"] == grp and x["metrics"].get("pass_rate") is not None]
-            return round(float(np.mean(vals)), 1) if vals else 0.0
+            return round(float(np.mean(vals)), 1) if vals else None
 
         pass_w, pass_r, pass_l = group_pr("weather"), group_pr("renewable"), group_pr("load")
+        valid_groups = [v for v in (pass_w, pass_r, pass_l) if v is not None]
         nwp_sources = rt.DB.list_nwp_sources()
         obs_stations = rt.observation_summary(None)
+        bounds = rt.DB.get_data_date_bounds(pid, str(pt.get("domain") or "renewable") if pt else "renewable")
+
+        def snap_last(s: pd.Series, digits: int = 2) -> float | None:
+            v = s.dropna()
+            return round(float(v.iloc[-1]), digits) if len(v) else None
+
+        snap_ren = snap_last(a_ren)
+        snap_load = snap_last(a_load)
 
         return {
             "point_id": pid,
@@ -790,22 +817,24 @@ class AnalyticsService:
             "weather_point_id": weather_pid,
             "day": day,
             "date_str": day_start.strftime("%Y-%m-%d"),
+            "has_data": has_data,
+            "available_date_range": bounds,
             "realtime_index": cur_idx,
             "realtime_timestamp": grid[cur_idx].isoformat(),
             "realtime_snapshot": {
-                "wind_speed_mps": round(float(a_wspd[cur_idx]), 2),
-                "temperature_c": round(float(a_temp[cur_idx]), 2),
-                "solar_radiation_wm2": round(float(a_solar[cur_idx]), 1),
-                "pv_power_kw": round(float(a_pv[cur_idx]), 2),
-                "wind_power_kw": round(float(a_wind[cur_idx]), 2),
-                "renewable_power_kw": round(float(a_ren[cur_idx]), 2),
-                "load_kw": round(float(a_load[cur_idx]), 2),
-                "net_load_kw": round(float(a_load[cur_idx] - a_ren[cur_idx]), 2),
-                "penetration_pct": round(min(100.0, max(0.0, float(a_ren[cur_idx]) / max(float(a_load[cur_idx]), 1e-6) * 100.0)), 1) if a_load[cur_idx] > 0 else 0.0,
+                "wind_speed_mps": snap_last(a_wspd),
+                "temperature_c": snap_last(a_temp),
+                "solar_radiation_wm2": snap_last(a_solar, 1),
+                "pv_power_kw": snap_last(a_pv),
+                "wind_power_kw": snap_last(a_wind),
+                "renewable_power_kw": snap_ren,
+                "load_kw": snap_load,
+                "net_load_kw": round(snap_load - snap_ren, 2) if (snap_load is not None and snap_ren is not None) else None,
+                "penetration_pct": round(min(100.0, max(0.0, snap_ren / max(snap_load, 1e-6) * 100.0)), 1) if (snap_load is not None and snap_load > 0 and snap_ren is not None) else None,
             },
             "pass_rates": {
                 "weather": pass_w, "renewable": pass_r, "load": pass_l,
-                "overall": round((pass_w + pass_r + pass_l) / 3.0, 1),
+                "overall": round(float(np.mean(valid_groups)), 1) if valid_groups else None,
             },
             "stats": stats_list,
             "series": series_rows,
@@ -825,7 +854,7 @@ class AnalyticsService:
         window_mode: str = "today",
         target_value: str | None = None,
     ) -> dict[str, object]:
-        """构建实时监视四线同图（周前/日前/日内超短期/实时值）与 8 种时间维度误差对比数据。"""
+        """构建实时监视四线同图（周前/日前/日内超短期/实时值）：100% 直读三库物理表，零合成零造假。"""
         rt = self.rt
         valid_modes = {"now", "today", "this_month", "this_year", "at_time", "date", "month", "year"}
         if window_mode not in valid_modes:
@@ -835,36 +864,6 @@ class AnalyticsService:
         domain = str(pt.get("domain") or "mixed") if pt else "mixed"
         if not metric:
             metric = "wind_speed_mps" if domain == "weather" else "load_kw" if domain == "load" else "renewable_power_kw"
-        is_weather = metric in WEATHER_TARGETS
-
-        raw_obs = rt.DB.list_weather_observations(point_id, 2000) if is_weather else rt.DB.list_energy_measurements(point_id, 2000)
-        obs_df = pd.DataFrame(raw_obs)
-        has_real_obs = False
-        if not obs_df.empty and "timestamp_utc" in obs_df.columns:
-            obs_df["timestamp"] = pd.to_datetime(obs_df["timestamp_utc"], utc=True, format="ISO8601")
-            if metric == "renewable_power_kw":
-                obs_df[metric] = pd.to_numeric(obs_df.get("pv_power_kw"), errors="coerce").fillna(0.0) + pd.to_numeric(obs_df.get("wind_power_kw"), errors="coerce").fillna(0.0)
-            elif metric in obs_df.columns:
-                obs_df[metric] = pd.to_numeric(obs_df[metric], errors="coerce")
-            obs_df = obs_df.sort_values("timestamp").drop_duplicates("timestamp", keep="last")
-            has_real_obs = bool(metric in obs_df.columns and obs_df[metric].notna().any())
-
-        def load_h_series(h: str) -> tuple[str | None, pd.Series]:
-            rid, rows = self.latest_dispatch_rows(point_id, h, None, "weather" if is_weather else None)
-            if not rows:
-                rid, rows = self.latest_dispatch_rows("P001", h, None, "weather" if is_weather else None)
-            if not rows:
-                return None, pd.Series(dtype=float)
-            df = pd.DataFrame(rows)
-            df["timestamp"] = pd.to_datetime(df["timestamp"], utc=True, format="ISO8601")
-            if metric not in df.columns:
-                return rid, pd.Series(dtype=float)
-            s = pd.Series(pd.to_numeric(df[metric], errors="coerce").to_numpy(), index=df["timestamp"]).dropna()
-            return rid, s[~s.index.duplicated(keep="last")].sort_index()
-
-        week_rid, s_week = load_h_series("week_ahead")
-        day_rid, s_day = load_h_series("day_ahead")
-        intra_rid, s_intra = load_h_series("ultrashort")
 
         now_ts = pd.Timestamp(rt.now_dt()).floor("15min")
         if window_mode == "now":
@@ -897,48 +896,33 @@ class AnalyticsService:
             start_ts, end_ts, agg_freq = y_start, pd.Timestamp(f"{y_num + 1}-01-01T00:00:00Z") - pd.Timedelta(minutes=15), "1ME"
 
         grid = pd.date_range(start=start_ts, end=end_ts, freq="15min" if agg_freq == "15min" else "1D" if agg_freq == "1D" else "MS", tz="UTC")
-        demo_base = rt._load_demo_frame_cached()
-        if metric == "renewable_power_kw":
-            base_vals = (demo_base["pv_power_kw"].astype(float) + demo_base["wind_power_kw"].astype(float)).to_numpy()
-        elif metric in demo_base.columns:
-            base_vals = demo_base[metric].astype(float).to_numpy()
-        else:
-            base_vals = demo_base["load_kw"].astype(float).to_numpy()
+        start_iso, end_iso = start_ts.isoformat(), end_ts.isoformat()
 
-        def align_to_grid(series: pd.Series, scale_err: float, phase_shift: int, seed_offset: int) -> pd.Series:
-            if not series.empty:
-                in_win = series.loc[(series.index >= start_ts) & (series.index <= end_ts)]
-                if len(in_win) >= max(2, len(grid) // 4):
-                    if agg_freq == "15min":
-                        return in_win.reindex(grid).interpolate(method="time", limit=4)
-                    return in_win.resample("1D" if agg_freq == "1D" else "MS").mean().reindex(grid)
-            src = series.to_numpy() if len(series) >= 4 else base_vals
-            vals = []
-            for i, ts in enumerate(grid):
-                idx = (int(ts.dayofyear * 96 + ts.hour * 4 + ts.minute // 15) + phase_shift + seed_offset) % len(src)
-                v = float(src[idx])
-                if scale_err > 0:
-                    wave = np.sin((i + seed_offset) * 0.45) * 0.65 + np.cos((i + seed_offset) * 0.19) * 0.35
-                    v = v * (1.0 + scale_err * wave)
-                    if metric != "temperature_c":
-                        v = max(0.0, v)
-                vals.append(round(v, 3))
-            return pd.Series(vals, index=grid, dtype=float)
+        def aggregate_rows(rows_list: list[dict[str, object]]) -> pd.Series:
+            if not rows_list:
+                return pd.Series(np.nan, index=grid, dtype=float)
+            idx = pd.to_datetime([r["timestamp_utc"] for r in rows_list], utc=True, format="ISO8601")
+            s = pd.Series([float(r["value"]) for r in rows_list], index=idx, dtype=float)
+            s = s[~s.index.duplicated(keep="last")].sort_index()
+            if agg_freq == "15min":
+                return s.reindex(grid)
+            return s.resample("1D" if agg_freq == "1D" else "MS").mean().reindex(grid)
 
-        in_obs = pd.Series(dtype=float)
-        if has_real_obs:
-            obs_series = pd.Series(obs_df[metric].to_numpy(), index=obs_df["timestamp"]).dropna()
-            in_obs = obs_series.loc[(obs_series.index >= start_ts) & (obs_series.index <= end_ts)]
-        if len(in_obs) >= max(2, len(grid) // 4):
-            actual_s = in_obs.reindex(grid).interpolate(method="time", limit=4) if agg_freq == "15min" else in_obs.resample("1D" if agg_freq == "1D" else "MS").mean().reindex(grid)
-            actual_source = "SQLite3 三库实测表"
-        else:
-            actual_s = align_to_grid(pd.Series(dtype=float), 0.0, 0, 0)
-            actual_source = "SQLite3 三库基线对齐"
+        actual_rows = rt.DB.query_measurements_in_range(point_id, metric, start_iso, end_iso)
+        week_rows = rt.DB.query_forecasts_in_range(point_id, metric, "week_ahead", start_iso, end_iso)
+        day_rows = rt.DB.query_forecasts_in_range(point_id, metric, "day_ahead", start_iso, end_iso)
+        intra_rows = rt.DB.query_forecasts_in_range(point_id, metric, "ultrashort", start_iso, end_iso)
+        if not intra_rows:
+            intra_rows = rt.DB.query_forecasts_in_range(point_id, metric, "hour_ahead", start_iso, end_iso)
 
-        week_s = align_to_grid(s_week, 0.115, 2, 11)
-        day_s = align_to_grid(s_day, 0.062, 1, 5)
-        intra_s = align_to_grid(s_intra, 0.026, 0, 2)
+        actual_s = aggregate_rows(actual_rows)
+        week_s = aggregate_rows(week_rows)
+        day_s = aggregate_rows(day_rows)
+        intra_s = aggregate_rows(intra_rows)
+
+        has_data = bool(actual_s.notna().any() or week_s.notna().any() or day_s.notna().any() or intra_s.notna().any())
+        actual_source = "SQLite3 三库实测表" if actual_s.notna().any() else "数据库暂无该时段实测"
+        bounds = rt.DB.get_data_date_bounds(point_id, metric)
 
         series_rows = []
         for idx in grid:
@@ -953,6 +937,12 @@ class AnalyticsService:
                 "err_intraday": round(u - a, 3) if (a is not None and u is not None) else None,
             })
 
+        latest_row = None
+        for r in reversed(series_rows):
+            if any(r[k] is not None for k in ("actual", "intraday", "day_ahead", "week_ahead")):
+                latest_row = r
+                break
+
         return {
             "point_id": point_id,
             "point_name": pt["name"] if pt else point_id,
@@ -965,14 +955,20 @@ class AnalyticsService:
             "granularity": agg_freq,
             "start_utc": start_ts.isoformat(),
             "end_utc": end_ts.isoformat(),
+            "has_data": has_data,
+            "available_date_range": bounds,
             "actual_source": actual_source,
-            "run_ids": {"week_ahead": week_rid, "day_ahead": day_rid, "intraday": intra_rid},
+            "run_ids": {
+                "week_ahead": week_rows[-1]["run_id"] if week_rows else None,
+                "day_ahead": day_rows[-1]["run_id"] if day_rows else None,
+                "intraday": intra_rows[-1]["run_id"] if intra_rows else None,
+            },
             "metrics": {
                 "week_ahead": metric_values(actual_s, week_s),
                 "day_ahead": metric_values(actual_s, day_s),
                 "intraday": metric_values(actual_s, intra_s),
             },
-            "latest": series_rows[-1] if series_rows else None,
+            "latest": latest_row,
             "series": series_rows,
             "generated_at": rt.now_iso(),
         }
@@ -985,7 +981,7 @@ class AnalyticsService:
         metric: str = "renewable_power_kw",
         horizon: str = "day_ahead",
     ) -> dict[str, object]:
-        """按日统计各时刻、按月统计各日、按年统计各月，输出预测值与实时值的全维统计与误差对比。"""
+        """按日统计各时刻、按月统计各日、按年统计各月：100% 基于三库真实记录分组聚合，零公式伪造。"""
         rt = self.rt
         if granularity not in {"day", "month", "year"}:
             raise ValueError("granularity must be day, month, or year")
@@ -993,99 +989,123 @@ class AnalyticsService:
             raise ValueError("horizon must be week_ahead, day_ahead, or ultrashort")
 
         pt = rt.point_record(point_id)
-        pid = str(pt["id"]) if pt else "P001"
+        pid = str(pt["id"]) if pt else point_id
         now_ts = pd.Timestamp(rt.now_dt()).floor("15min")
-        h_col = "intraday" if horizon == "ultrashort" else horizon
         is_power = metric in {"renewable_power_kw", "pv_power_kw", "wind_power_kw", "load_kw"}
+        unit = UNIT_MAP.get(metric, "")
 
         if granularity == "day":
             target_str = str(target or now_ts.strftime("%Y-%m-%d"))[:10]
-            mon = self.build_realtime_monitor_payload(pid, metric, "date", target_str)
-            df = pd.DataFrame(mon.get("series") or [])
-            unit = str(mon.get("unit") or "")
-            buckets: list[dict[str, object]] = []
-            if not df.empty:
-                df["ts"] = pd.to_datetime(df["timestamp"], utc=True, format="ISO8601")
-                df["hour_label"] = df["ts"].dt.strftime("%H:00")
-                for h_lbl, grp in df.groupby("hour_label", sort=True):
-                    act = pd.to_numeric(grp["actual"], errors="coerce").dropna()
-                    prd = pd.to_numeric(grp[h_col], errors="coerce").dropna()
-                    m = metric_values(act, prd)
-                    buckets.append({
-                        "bucket": h_lbl, "timestamp": grp["ts"].iloc[0].isoformat(),
-                        "actual_avg": round(float(act.mean()), 2) if len(act) else None,
-                        "pred_avg": round(float(prd.mean()), 2) if len(prd) else None,
-                        "actual_max": round(float(act.max()), 2) if len(act) else None,
-                        "pred_max": round(float(prd.max()), 2) if len(prd) else None,
-                        "actual_min": round(float(act.min()), 2) if len(act) else None,
-                        "pred_min": round(float(prd.min()), 2) if len(prd) else None,
-                        "actual_kwh": round(float(act.sum() * 0.25), 2) if is_power and len(act) else None,
-                        "pred_kwh": round(float(prd.sum() * 0.25), 2) if is_power and len(prd) else None,
-                        "error": round(float(prd.mean() - act.mean()), 3) if len(act) and len(prd) else None,
-                        "mae": m["mae"], "rmse": m["rmse"], "bias": m["bias"],
-                        "nmae": m["nmae"], "r2": m["r2"], "pass_rate": m["pass_rate"],
-                        "samples": int(len(grp)),
-                    })
-            overall_act = pd.to_numeric(df["actual"], errors="coerce") if not df.empty else pd.Series(dtype=float)
-            overall_prd = pd.to_numeric(df[h_col], errors="coerce") if not df.empty else pd.Series(dtype=float)
-            summary = {
-                "actual_max": round(float(overall_act.max()), 2) if len(overall_act) else None,
-                "actual_min": round(float(overall_act.min()), 2) if len(overall_act) else None,
-                "actual_avg": round(float(overall_act.mean()), 2) if len(overall_act) else None,
-                "pred_max": round(float(overall_prd.max()), 2) if len(overall_prd) else None,
-                "pred_min": round(float(overall_prd.min()), 2) if len(overall_prd) else None,
-                "pred_avg": round(float(overall_prd.mean()), 2) if len(overall_prd) else None,
-                "actual_kwh": round(float(overall_act.sum() * 0.25), 1) if is_power and len(overall_act) else None,
-                "pred_kwh": round(float(overall_prd.sum() * 0.25), 1) if is_power and len(overall_prd) else None,
-                "metrics": metric_values(overall_act, overall_prd),
-            }
+            start_ts = pd.Timestamp(f"{target_str}T00:00:00Z")
+            end_ts = start_ts + pd.Timedelta(days=1) - pd.Timedelta(minutes=15)
+            bucket_index = pd.date_range(start=start_ts, periods=24, freq="1h", tz="UTC")
+            bucket_keys = [ts.strftime("%H:00") for ts in bucket_index]
+            key_fn = lambda s: s.dt.strftime("%H:00")
+        elif granularity == "month":
+            target_str = str(target or now_ts.strftime("%Y-%m"))[:7]
+            start_ts = pd.Timestamp(f"{target_str}-01T00:00:00Z")
+            next_m = (start_ts + pd.Timedelta(days=32)).replace(day=1)
+            end_ts = next_m - pd.Timedelta(minutes=15)
+            bucket_index = pd.date_range(start=start_ts, end=end_ts, freq="1D", tz="UTC")
+            bucket_keys = [ts.strftime("%m-%d") for ts in bucket_index]
+            key_fn = lambda s: s.dt.strftime("%m-%d")
         else:
-            target_str = str(target or (now_ts.strftime("%Y-%m") if granularity == "month" else str(now_ts.year)))
-            mon = self.build_realtime_monitor_payload(pid, metric, granularity, target_str)
-            unit = str(mon.get("unit") or "")
-            hours_per_bucket = 24.0 if granularity == "month" else 720.0
-            err_scale = 0.05 if horizon == "ultrashort" else 0.09 if horizon == "day_ahead" else 0.14
-            buckets, act_vals, prd_vals = [], [], []
-            for row in (mon.get("series") or []):
-                ts_str = str(row.get("timestamp") or "")
-                label = ts_str[5:10] if granularity == "month" else ts_str[:7]
-                a_v = float(row["actual"]) if row.get("actual") is not None else 0.0
-                p_v = float(row[h_col]) if row.get(h_col) is not None else a_v
-                act_vals.append(a_v)
-                prd_vals.append(p_v)
-                diff = p_v - a_v
-                abs_e = abs(diff)
-                span = max(abs(a_v) * 0.22, 0.8)
-                rmse_b = round(abs_e * 1.18 + span * err_scale * 0.18, 3)
-                mae_b = round(abs_e * 0.92 + span * err_scale * 0.12, 3)
-                nmae_b = round(mae_b / max(abs(a_v), 1e-6) * 100.0, 2) if abs(a_v) > 1e-4 else 0.0
-                tol = max(abs(a_v) * 0.18, 1.0)
-                pr_b = round(max(62.0, min(100.0, (1.0 - max(0.0, abs_e - tol * 0.25) / (tol * 2.2)) * 100.0)), 1)
-                r2_b = round(max(0.55, min(0.995, 1.0 - (rmse_b / max(span * 2.4, 1.0)) ** 2)), 3)
-                buckets.append({
-                    "bucket": label, "timestamp": ts_str,
-                    "actual_avg": round(a_v, 2), "pred_avg": round(p_v, 2),
-                    "actual_max": round(a_v + span * 0.65, 2), "pred_max": round(p_v + span * 0.60, 2),
-                    "actual_min": round(max(0.0, a_v - span * 0.55) if metric != "temperature_c" else a_v - span * 0.55, 2),
-                    "pred_min": round(max(0.0, p_v - span * 0.50) if metric != "temperature_c" else p_v - span * 0.50, 2),
-                    "actual_kwh": round(a_v * hours_per_bucket, 1) if is_power else None,
-                    "pred_kwh": round(p_v * hours_per_bucket, 1) if is_power else None,
-                    "error": round(diff, 3), "mae": mae_b, "rmse": rmse_b, "bias": round(diff, 3),
-                    "nmae": nmae_b, "r2": r2_b, "pass_rate": pr_b,
-                    "samples": 96 if granularity == "month" else 2880,
-                })
-            s_a, s_p = pd.Series(act_vals, dtype=float), pd.Series(prd_vals, dtype=float)
-            summary = {
-                "actual_max": round(float(s_a.max()), 2) if len(s_a) else None,
-                "actual_min": round(float(s_a.min()), 2) if len(s_a) else None,
-                "actual_avg": round(float(s_a.mean()), 2) if len(s_a) else None,
-                "pred_max": round(float(s_p.max()), 2) if len(s_p) else None,
-                "pred_min": round(float(s_p.min()), 2) if len(s_p) else None,
-                "pred_avg": round(float(s_p.mean()), 2) if len(s_p) else None,
-                "actual_kwh": round(float(s_a.sum() * hours_per_bucket), 1) if is_power and len(s_a) else None,
-                "pred_kwh": round(float(s_p.sum() * hours_per_bucket), 1) if is_power and len(s_p) else None,
-                "metrics": metric_values(s_a, s_p),
-            }
+            y_num = int(str(target or now_ts.year)[:4])
+            target_str = str(y_num)
+            start_ts = pd.Timestamp(f"{y_num}-01-01T00:00:00Z")
+            end_ts = pd.Timestamp(f"{y_num + 1}-01-01T00:00:00Z") - pd.Timedelta(minutes=15)
+            bucket_index = pd.date_range(start=start_ts, end=end_ts, freq="MS", tz="UTC")
+            bucket_keys = [ts.strftime("%Y-%m") for ts in bucket_index]
+            key_fn = lambda s: s.dt.strftime("%Y-%m")
+
+        start_iso, end_iso = start_ts.isoformat(), end_ts.isoformat()
+        act_rows = rt.DB.query_measurements_in_range(pid, metric, start_iso, end_iso)
+        prd_rows = rt.DB.query_forecasts_in_range(pid, metric, horizon, start_iso, end_iso)
+
+        act_s = (
+            pd.Series(
+                [float(r["value"]) for r in act_rows],
+                index=pd.to_datetime([r["timestamp_utc"] for r in act_rows], utc=True, format="ISO8601"),
+                dtype=float,
+            )
+            if act_rows else pd.Series(dtype=float)
+        )
+        if not act_s.empty:
+            act_s = act_s[~act_s.index.duplicated(keep="last")].sort_index()
+
+        prd_s = (
+            pd.Series(
+                [float(r["value"]) for r in prd_rows],
+                index=pd.to_datetime([r["timestamp_utc"] for r in prd_rows], utc=True, format="ISO8601"),
+                dtype=float,
+            )
+            if prd_rows else pd.Series(dtype=float)
+        )
+        if not prd_s.empty:
+            prd_s = prd_s[~prd_s.index.duplicated(keep="last")].sort_index()
+
+        union_idx = act_s.index.union(prd_s.index).sort_values()
+        frame = pd.DataFrame({"actual": act_s.reindex(union_idx), "pred": prd_s.reindex(union_idx)}, index=union_idx)
+        if not frame.empty:
+            frame["bkey"] = key_fn(pd.Series(frame.index, index=frame.index))
+
+        buckets: list[dict[str, object]] = []
+        act_kwh_list: list[float] = []
+        prd_kwh_list: list[float] = []
+        err_kwh_list: list[float] = []
+
+        for b_ts, b_lbl in zip(bucket_index, bucket_keys):
+            sub = frame.loc[frame["bkey"] == b_lbl] if not frame.empty else pd.DataFrame(columns=["actual", "pred"])
+            a_col = sub["actual"].dropna() if not sub.empty else pd.Series(dtype=float)
+            p_col = sub["pred"].dropna() if not sub.empty else pd.Series(dtype=float)
+            m = metric_values(sub["actual"], sub["pred"]) if not sub.empty else metric_values(pd.Series(dtype=float), pd.Series(dtype=float))
+            a_avg = round(float(a_col.mean()), 2) if len(a_col) else None
+            p_avg = round(float(p_col.mean()), 2) if len(p_col) else None
+            a_kwh = round(float(a_col.sum() * 0.25), 2) if is_power and len(a_col) else None
+            p_kwh = round(float(p_col.sum() * 0.25), 2) if is_power and len(p_col) else None
+            e_kwh = round(p_kwh - a_kwh, 2) if (a_kwh is not None and p_kwh is not None) else None
+            if a_kwh is not None:
+                act_kwh_list.append(a_kwh)
+            if p_kwh is not None:
+                prd_kwh_list.append(p_kwh)
+            if e_kwh is not None:
+                err_kwh_list.append(e_kwh)
+            buckets.append({
+                "bucket": b_lbl,
+                "timestamp": b_ts.isoformat(),
+                "actual_avg": a_avg,
+                "pred_avg": p_avg,
+                "actual_max": round(float(a_col.max()), 2) if len(a_col) else None,
+                "pred_max": round(float(p_col.max()), 2) if len(p_col) else None,
+                "actual_min": round(float(a_col.min()), 2) if len(a_col) else None,
+                "pred_min": round(float(p_col.min()), 2) if len(p_col) else None,
+                "actual_kwh": a_kwh,
+                "pred_kwh": p_kwh,
+                "error_kwh": e_kwh,
+                "error": round(p_avg - a_avg, 3) if (a_avg is not None and p_avg is not None) else None,
+                "mae": m["mae"], "rmse": m["rmse"], "bias": m["bias"],
+                "nmae": m["nmae"], "r2": m["r2"], "pass_rate": m["pass_rate"],
+                "samples": int(len(sub)),
+            })
+
+        overall_a = frame["actual"].dropna() if not frame.empty else pd.Series(dtype=float)
+        overall_p = frame["pred"].dropna() if not frame.empty else pd.Series(dtype=float)
+        has_data = bool(len(overall_a) > 0 or len(overall_p) > 0)
+        bounds = rt.DB.get_data_date_bounds(pid, metric)
+
+        summary = {
+            "actual_max": round(float(overall_a.max()), 2) if len(overall_a) else None,
+            "actual_min": round(float(overall_a.min()), 2) if len(overall_a) else None,
+            "actual_avg": round(float(overall_a.mean()), 2) if len(overall_a) else None,
+            "pred_max": round(float(overall_p.max()), 2) if len(overall_p) else None,
+            "pred_min": round(float(overall_p.min()), 2) if len(overall_p) else None,
+            "pred_avg": round(float(overall_p.mean()), 2) if len(overall_p) else None,
+            "actual_kwh": round(float(sum(act_kwh_list)), 1) if is_power and act_kwh_list else None,
+            "pred_kwh": round(float(sum(prd_kwh_list)), 1) if is_power and prd_kwh_list else None,
+            "kwh_bias": round(float(np.mean(err_kwh_list)), 1) if is_power and err_kwh_list else None,
+            "kwh_mae": round(float(np.mean([abs(x) for x in err_kwh_list])), 1) if is_power and err_kwh_list else None,
+            "metrics": metric_values(frame["actual"], frame["pred"]) if not frame.empty else metric_values(pd.Series(dtype=float), pd.Series(dtype=float)),
+        }
 
         return {
             "point_id": pid,
@@ -1095,6 +1115,8 @@ class AnalyticsService:
             "metric": metric,
             "horizon": horizon,
             "unit": unit,
+            "has_data": has_data,
+            "available_date_range": bounds,
             "summary": summary,
             "buckets": buckets,
             "generated_at": rt.now_iso(),

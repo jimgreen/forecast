@@ -160,7 +160,7 @@
     ];
     document.getElementById("evScrLegend").innerHTML = specs.map((s) => `<span class="chart-legend-item"><i class="legend-swatch ${s.dashed ? "dashed" : ""}" style="${s.dashed ? `color:${s.color}` : `background:${s.color}`}"></i>${esc(s.label)}</span>`).join("");
     C().renderLineChart(document.getElementById("evScrMainChart"), merged, specs, { width: 900, height: 245, readoutEl: document.getElementById("evScrReadout") });
-    C().renderGauge(document.getElementById("evScrPassGauge"), em.pass_rate ?? 0, { unit: "%", label: "合格率", color: p.ok });
+    C().renderGauge(document.getElementById("evScrPassGauge"), em.pass_rate ?? null, { unit: "%", label: "合格率", color: p.ok });
     C().renderScatterChart(document.getElementById("evScrScatter"), cmp.validation_scatter || [], { width: 320, height: 145 });
     C().renderResidualBarChart(document.getElementById("evScrResidual"), cmp.validation_scatter || [], { width: 460, height: 115 });
     C().renderCompareBars(document.getElementById("evScrBars"), [
@@ -181,10 +181,14 @@
     const pointId = pt?.id || (domain === "weather" ? "P008" : "P001");
     state.selectedPoint = pointId;
     const horizon = state.activeHorizon || "day_ahead";
+    const nowD = new Date();
+    const fallbackDay = `${nowD.getFullYear()}-${String(nowD.getMonth() + 1).padStart(2, "0")}-${String(nowD.getDate()).padStart(2, "0")}`;
+    const evalDate = state.evalDate || fallbackDay;
+    state.evalDate = evalDate;
 
     const [cmp, evalRes] = await Promise.all([
-      api.post("/api/ensemble/compare", { point_id: pointId, horizon, domain }),
-      api.get(`/api/evaluations?point_id=${encodeURIComponent(pointId)}&limit=40`),
+      api.post("/api/ensemble/compare", { point_id: pointId, horizon, domain, target_date: evalDate }),
+      api.get(`/api/evaluations?point_id=${encodeURIComponent(pointId)}&date=${encodeURIComponent(evalDate)}&limit=40`),
     ]);
     if (ctx.isStale && ctx.isStale()) return;
 
@@ -201,96 +205,125 @@
       { label: "合格率", value: em.pass_rate != null ? `${num(em.pass_rate, 1)}%` : "—", tone: "ok" },
     ]);
 
+    const domMeta = ctx.domainMeta || state.domainMeta(domain);
+    const searchKey = `eval:${domain}`;
+    const prevKw = state._treeSearchByKey?.[searchKey] || "";
+    const PT = () => window.ForecastPointTree;
+
     const stage = document.getElementById("viewStage");
     stage.innerHTML = `
-      <div class="dash-grid-sub">
-        <section class="panel">
-          <div class="panel-head">
-            <h2>多模型结果对比 & 加权平均输出 <span class="pill accent">${esc(t(`horizon.${horizon}`))}</span></h2>
-            <div class="panel-head-actions">
-              <div class="seg-group" id="evalModeSeg">
-                <button type="button" class="seg-btn active" data-em="curves">多模型曲线</button>
-                <button type="button" class="seg-btn" data-em="rmse">RMSE 棒图</button>
-                <button type="button" class="seg-btn" data-em="mae">MAE 棒图</button>
+      <div class="points-workspace" id="evalWorkspace">
+        ${PT().renderSingleSelectTreeShell({
+          idPrefix: "eval",
+          domain,
+          domainMeta: domMeta,
+          points: domPts,
+          selectedId: pointId,
+          keyword: prevKw,
+        })}
+        <div class="points-main-col">
+          <div class="dash-grid-sub">
+            <section class="panel">
+              <div class="panel-head">
+                <h2>${esc(pt?.id || pointId)} · 多模型对比</h2>
+                <div class="panel-head-actions" style="flex-wrap:nowrap">
+                  <div class="seg-group" id="evalModeSeg">
+                    <button type="button" class="seg-btn active" data-em="curves">曲线</button>
+                    <button type="button" class="seg-btn" data-em="rmse">RMSE</button>
+                    <button type="button" class="seg-btn" data-em="mae">MAE</button>
+                  </div>
+                  <button type="button" class="btn btn-primary" id="evalPublishBtn">★ 发布集成</button>
+                </div>
               </div>
-              <button type="button" class="btn btn-primary" id="evalPublishBtn">★ 发布加权平均</button>
-            </div>
-          </div>
-          <div class="chart-wrap">
-            <div class="chart-legend">
-              <div class="chart-legend-items" id="evalLegend"></div>
-              <span class="chart-readout" id="evalReadout">—</span>
-            </div>
-            <svg class="chart-svg" id="evalMainSvg"></svg>
-          </div>
-        </section>
+              <div class="chart-wrap">
+                <div class="chart-legend">
+                  <div class="chart-legend-items" id="evalLegend"></div>
+                  <span class="chart-readout" id="evalReadout">—</span>
+                </div>
+                <svg class="chart-svg" id="evalMainSvg"></svg>
+              </div>
+            </section>
 
-        <section class="panel">
-          <div class="panel-head">
-            <h2>多模型误差矩阵与权重分配</h2>
-            <div class="panel-head-actions">
-              <button type="button" class="btn" id="evalAutoWBtn">自动定权</button>
-              <button type="button" class="btn btn-primary" id="evalApplyWBtn">应用并重算</button>
-            </div>
-          </div>
-          <div class="table-wrap" style="flex:1 1 0">
-            <table class="data-table">
-              <thead><tr><th>模型策略</th><th class="num">MAE</th><th class="num">RMSE</th><th class="num">R²</th><th class="num">合格率</th><th class="num">权重</th></tr></thead>
-              <tbody id="evalModelsTbody"></tbody>
-            </table>
-          </div>
-        </section>
+            <section class="panel">
+              <div class="panel-head">
+                <h2>误差与权重</h2>
+                <div class="panel-head-actions" style="flex-wrap:nowrap">
+                  <button type="button" class="btn" id="evalAutoWBtn">自动定权</button>
+                  <button type="button" class="btn btn-primary" id="evalApplyWBtn">应用</button>
+                </div>
+              </div>
+              <div class="table-wrap" style="flex:1 1 0">
+                <table class="data-table">
+                  <thead><tr><th>模型策略</th><th class="num">MAE</th><th class="num">RMSE</th><th class="num">R²</th><th class="num">合格率</th><th class="num">权重</th></tr></thead>
+                  <tbody id="evalModelsTbody"></tbody>
+                </table>
+              </div>
+            </section>
 
-        <section class="panel">
-          <div class="panel-head">
-            <h2>误差诊断与合格率</h2>
-            <div class="seg-group" id="evalDiagSeg">
-              <button type="button" class="seg-btn active" data-dg="scatter">散点图</button>
-              <button type="button" class="seg-btn" data-dg="residual">残差图</button>
-            </div>
-          </div>
-          <div class="visual-row-2" style="flex:1 1 auto">
-            <div class="sub-card-box" style="flex:1.45 1 0">
-              <h3 id="evalDiagTitle">预测 vs 实测相关性 (y=x)</h3>
-              <svg class="chart-svg" id="evalDiagSvg"></svg>
-            </div>
-            <div class="sub-card-box" style="flex:0.65 1 0">
-              <h3><span>集成合格率</span><span class="num">R² ${num(em.r2, 3)}</span></h3>
-              <svg class="chart-svg" id="evalGaugeSvg"></svg>
-            </div>
-          </div>
-        </section>
+            <section class="panel">
+              <div class="panel-head">
+                <h2>误差诊断与合格率</h2>
+                <div class="seg-group" id="evalDiagSeg">
+                  <button type="button" class="seg-btn active" data-dg="scatter">散点图</button>
+                  <button type="button" class="seg-btn" data-dg="residual">残差图</button>
+                </div>
+              </div>
+              <div class="visual-row-2" style="flex:1 1 auto">
+                <div class="sub-card-box" style="flex:1.45 1 0">
+                  <h3 id="evalDiagTitle">预测 vs 实测相关性 (y=x)</h3>
+                  <svg class="chart-svg" id="evalDiagSvg"></svg>
+                </div>
+                <div class="sub-card-box" style="flex:0.65 1 0">
+                  <h3><span>集成合格率</span><span class="num">R² ${num(em.r2, 3)}</span></h3>
+                  <svg class="chart-svg" id="evalGaugeSvg"></svg>
+                </div>
+              </div>
+            </section>
 
-        <section class="panel">
-          <div class="panel-head">
-            <h2>历史运行评价记录</h2>
-            <div class="panel-head-actions">
-              <button type="button" class="btn" id="evalPendingBtn">刷新待评</button>
-            </div>
+            <section class="panel">
+              <div class="panel-head">
+                <h2>评价记录</h2>
+                <div class="panel-head-actions">
+                  <button type="button" class="btn" id="evalPendingBtn">刷新待评</button>
+                </div>
+              </div>
+              <div class="table-wrap">
+                <table class="data-table">
+                  <thead><tr><th>运行编号</th><th>周期</th><th class="num">MAE</th><th class="num">RMSE</th><th>状态</th><th>操作</th></tr></thead>
+                  <tbody>
+                    ${evaluations
+                      .map(
+                        (e) => {
+                          const hShort = e.horizon === "week_ahead" ? "周前 7d" : e.horizon === "ultrashort" ? "日内 4h" : "日前 24h";
+                          return `<tr title="${esc(e.run_id)} · 样本 ${e.sample_count ?? 0}">
+                          <td class="num">${esc(String(e.run_id || "").slice(-11))}</td>
+                          <td>${esc(hShort)}</td>
+                          <td class="num">${e.mae != null ? num(e.mae, 2) : "—"}</td>
+                          <td class="num">${e.rmse != null ? num(e.rmse, 2) : "—"}</td>
+                          <td>${U().statusPill(e.status)}</td>
+                          <td><button type="button" class="btn-link" data-reval="${esc(e.run_id)}">重评</button></td>
+                        </tr>`;
+                        }
+                      )
+                      .join("") || `<tr><td colspan="6" class="empty-cell">${esc(t("empty.noData"))}</td></tr>`}
+                  </tbody>
+                </table>
+              </div>
+            </section>
           </div>
-          <div class="table-wrap">
-            <table class="data-table">
-              <thead><tr><th>运行编号</th><th>周期</th><th class="num">样本</th><th class="num">MAE</th><th class="num">RMSE</th><th>状态</th><th>操作</th></tr></thead>
-              <tbody>
-                ${evaluations
-                  .map(
-                    (e) => `<tr title="${esc(e.run_id)}">
-                      <td class="num">${esc(String(e.run_id || "").slice(-11))}</td>
-                      <td>${esc(t(`horizon.${e.horizon}`))}</td>
-                      <td class="num">${e.sample_count ?? 0}</td>
-                      <td class="num">${e.mae != null ? num(e.mae, 2) : "—"}</td>
-                      <td class="num">${e.rmse != null ? num(e.rmse, 2) : "—"}</td>
-                      <td>${U().statusPill(e.status)}</td>
-                      <td><button type="button" class="btn-link" data-reval="${esc(e.run_id)}">重评</button></td>
-                    </tr>`
-                  )
-                  .join("") || `<tr><td colspan="7" class="empty-cell">${esc(t("empty.noData"))}</td></tr>`}
-              </tbody>
-            </table>
-          </div>
-        </section>
+        </div>
       </div>
     `;
+
+    PT().bindSingleSelectTreeShell({
+      idPrefix: "eval",
+      domain,
+      points: domPts,
+      selectedId: pointId,
+      searchStoreKey: searchKey,
+      state,
+      onSelect: () => renderEvaluationWork(ctx),
+    });
 
     let chartMode = "curves";
     let diagMode = "scatter";
@@ -299,29 +332,56 @@
       const p = C().palette();
       const models = ensembleData.models || [];
       const ens = ensembleData.ensemble || {};
+      const hasData = Boolean(ensembleData.has_data && models.length);
+      const availMax = ensembleData.available_date_range?.obs_max_date || ensembleData.available_date_range?.max_date || "";
       const mColors = [p.c1, p.c5, p.c2, p.c6];
 
-      document.getElementById("evalModelsTbody").innerHTML =
-        models
-          .map(
-            (m) => `<tr title="BIAS ${num(m.metrics?.bias, 3)}">
-              <td><b>${esc(m.name)}</b></td>
-              <td class="num">${num(m.metrics?.mae, 3)}</td>
-              <td class="num">${num(m.metrics?.rmse, 3)}</td>
-              <td class="num">${num(m.metrics?.r2, 3)}</td>
-              <td class="num">${num(m.metrics?.pass_rate, 1)}%</td>
-              <td class="cell-inline-host"><input type="number" step="0.01" min="0" max="1" class="cell-inline-control num" data-ws="${esc(m.strategy)}" value="${Number(m.weight || 0).toFixed(2)}"></td>
-            </tr>`
-          )
-          .join("") +
-        `<tr class="selected" title="BIAS ${num(ens.metrics?.bias, 3)}">
-          <td><b>★ ${esc(ens.name || "多模型加权集成")}</b></td>
-          <td class="num"><b>${num(ens.metrics?.mae, 3)}</b></td>
-          <td class="num"><b>${num(ens.metrics?.rmse, 3)}</b></td>
-          <td class="num"><b>${num(ens.metrics?.r2, 3)}</b></td>
-          <td class="num"><b>${num(ens.metrics?.pass_rate, 1)}%</b></td>
-          <td class="num"><b>1.00</b></td>
-        </tr>`;
+      const autoBtn = document.getElementById("evalAutoWBtn");
+      const applyBtn = document.getElementById("evalApplyWBtn");
+      const pubBtn = document.getElementById("evalPublishBtn");
+      if (autoBtn) autoBtn.disabled = !hasData;
+      if (applyBtn) applyBtn.disabled = !hasData;
+      if (pubBtn) pubBtn.disabled = !hasData;
+
+      const tbodyEl = document.getElementById("evalModelsTbody");
+      if (!hasData) {
+        tbodyEl.innerHTML = `<tr><td colspan="6" class="empty-cell">
+          <span>数据库在 ${esc(evalDate)} 暂无可验证实测数据</span>
+          ${availMax ? ` <button type="button" class="btn-link" id="evalJumpDbBtn" style="margin-left:8px">库内最新 ${esc(availMax)} →</button>` : ""}
+        </td></tr>`;
+        document.getElementById("evalJumpDbBtn")?.addEventListener("click", () => {
+          state.evalDate = availMax;
+          const dateInp = document.getElementById("ctxEvalDate");
+          if (dateInp) {
+            dateInp.value = availMax;
+            dateInp.dispatchEvent(new Event("change", { bubbles: true }));
+          } else {
+            renderEvaluationWork(ctx);
+          }
+        });
+      } else {
+        tbodyEl.innerHTML =
+          models
+            .map(
+              (m) => `<tr title="BIAS ${num(m.metrics?.bias, 3)}">
+                <td><b>${esc(m.name)}</b></td>
+                <td class="num">${num(m.metrics?.mae, 3)}</td>
+                <td class="num">${num(m.metrics?.rmse, 3)}</td>
+                <td class="num">${num(m.metrics?.r2, 3)}</td>
+                <td class="num">${m.metrics?.pass_rate != null ? `${num(m.metrics.pass_rate, 1)}%` : "—"}</td>
+                <td class="cell-inline-host"><input type="number" step="0.01" min="0" max="1" class="cell-inline-control num" data-ws="${esc(m.strategy)}" value="${Number(m.weight || 0).toFixed(2)}"></td>
+              </tr>`
+            )
+            .join("") +
+          `<tr class="selected" title="BIAS ${num(ens.metrics?.bias, 3)}">
+            <td><b>★ ${esc(ens.name || "多模型加权集成")}</b></td>
+            <td class="num"><b>${num(ens.metrics?.mae, 3)}</b></td>
+            <td class="num"><b>${num(ens.metrics?.rmse, 3)}</b></td>
+            <td class="num"><b>${num(ens.metrics?.r2, 3)}</b></td>
+            <td class="num"><b>${ens.metrics?.pass_rate != null ? `${num(ens.metrics.pass_rate, 1)}%` : "—"}</b></td>
+            <td class="num"><b>1.00</b></td>
+          </tr>`;
+      }
 
       const svg = document.getElementById("evalMainSvg");
       const leg = document.getElementById("evalLegend");
@@ -333,27 +393,31 @@
           models.forEach((m) => { item[m.strategy] = m.series?.[i]?.[primaryTarget]; });
           return item;
         });
-        const specs = [
-          ...models.map((m, i) => ({ key: m.strategy, label: m.name, unit: "", color: mColors[i % mColors.length], dashed: true, width: 1.5 })),
-          { key: "ensemble", label: "★ 加权平均集成", unit: "", color: p.ok, width: 2.8, area: true },
-        ];
+        const specs = hasData
+          ? [
+              ...models.map((m, i) => ({ key: m.strategy, label: m.name, unit: "", color: mColors[i % mColors.length], dashed: true, width: 1.5 })),
+              { key: "ensemble", label: "★ 加权平均集成", unit: "", color: p.ok, width: 2.8, area: true },
+            ]
+          : [];
         leg.innerHTML = specs.map((s) => `<span class="chart-legend-item"><i class="legend-swatch ${s.dashed ? "dashed" : ""}" style="${s.dashed ? `color:${s.color}` : `background:${s.color}`}"></i>${esc(s.label)}</span>`).join("");
-        C().renderLineChart(svg, merged, specs, { width: 880, height: 220, readoutEl: rdo });
+        C().renderLineChart(svg, merged, specs, { width: 880, height: 220, xAxisMode: horizon === "day_ahead" ? "day" : "auto", readoutEl: rdo });
       } else {
         const k = chartMode;
         leg.innerHTML = `<span class="chart-legend-item">单模型 vs 加权平均 ${k.toUpperCase()}（越低越优）</span>`;
-        rdo.textContent = `集成 ${k.toUpperCase()}: ${num(ens.metrics?.[k], 3)}`;
+        rdo.textContent = hasData ? `集成 ${k.toUpperCase()}: ${num(ens.metrics?.[k], 3)}` : "—";
         C().renderCompareBars(
           svg,
-          [
-            ...models.map((m) => ({ label: m.name, value: m.metrics?.[k] || 0 })),
-            { label: "★ 加权平均集成", value: ens.metrics?.[k] || 0, highlight: true },
-          ],
+          hasData
+            ? [
+                ...models.map((m) => ({ label: m.name, value: m.metrics?.[k] || 0 })),
+                { label: "★ 加权平均集成", value: ens.metrics?.[k] || 0, highlight: true },
+              ]
+            : [],
           { width: 880, height: 220, digits: 3 }
         );
       }
 
-      C().renderGauge(document.getElementById("evalGaugeSvg"), ens.metrics?.pass_rate ?? 0, { unit: "%", label: "合格率", color: p.ok });
+      C().renderGauge(document.getElementById("evalGaugeSvg"), ens.metrics?.pass_rate ?? null, { unit: "%", label: "合格率", color: p.ok });
       const scatter = ensembleData.validation_scatter || [];
       if (diagMode === "scatter") {
         document.getElementById("evalDiagTitle").textContent = "预测 vs 实测相关性 (y=x)";
@@ -383,19 +447,19 @@
       draw();
     }));
     document.getElementById("evalAutoWBtn").addEventListener("click", async () => {
-      ensembleData = await api.post("/api/ensemble/compare", { point_id: pointId, horizon, domain, save_weights: true });
+      ensembleData = await api.post("/api/ensemble/compare", { point_id: pointId, horizon, domain, target_date: evalDate, save_weights: true });
       draw();
       ctx.toast("已按验证集 1/RMSE 自动定权", "ok");
     });
     document.getElementById("evalApplyWBtn").addEventListener("click", async () => {
-      ensembleData = await api.post("/api/ensemble/compare", { point_id: pointId, horizon, domain, weights: readWeights(), save_weights: true });
+      ensembleData = await api.post("/api/ensemble/compare", { point_id: pointId, horizon, domain, target_date: evalDate, weights: readWeights(), save_weights: true });
       draw();
       ctx.toast("自定义加权权重已生效", "ok");
     });
     document.getElementById("evalPublishBtn").addEventListener("click", async (e) => {
       e.currentTarget.disabled = true;
       try {
-        const res = await api.post("/api/ensemble/compare", { point_id: pointId, horizon, domain, weights: readWeights(), save_weights: true, publish_ensemble: true });
+        const res = await api.post("/api/ensemble/compare", { point_id: pointId, horizon, domain, target_date: evalDate, weights: readWeights(), save_weights: true, publish_ensemble: true });
         ensembleData = res;
         draw();
         ctx.toast(`已发布加权平均输出 (${res.published_run_id})`, "ok");

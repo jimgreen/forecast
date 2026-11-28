@@ -315,48 +315,114 @@ def test_history_data_center_config_data_and_compare_api(api):
 
 
 def test_daily_dashboard_today_and_tomorrow_api(api):
-    """验证主页面当日/次日全景大屏接口：气象+新能源+负荷+实时曲线、极值均值统计、误差矩阵与三域合格率。"""
+    """验证主页面全景大屏接口严格直读数据库：有记录日期返回真实指标，无记录空白日期严禁虚假造数。"""
+    # 1. 查询种子库真实存在实测与预测记录的日期（2025-04-01）
+    dd_real = json.load(urlopen(api + '/api/daily-dashboard?point_id=P001&day=today&date=2025-04-01'))
+    assert dd_real['has_data'] is True
+    assert len(dd_real['series']) == 96
+    assert len(dd_real['stats']) == 7
+    assert dd_real['available_date_range']['obs_min_date'] is not None
+    assert dd_real['available_date_range']['obs_max_date'] is not None
+    ren_stat = next(s for s in dd_real['stats'] if s['key'] == 'renewable_power_kw')
+    assert ren_stat['avg'] is not None
+    assert ren_stat['metrics']['pass_rate'] is not None
+    assert dd_real['pass_rates']['renewable'] is not None
+
+    # 2. 查询数据库中无数据的未来空白日期，必须严格返回空态（零虚假合成）
     for day in ('today', 'tomorrow'):
-        dd = json.load(urlopen(api + f'/api/daily-dashboard?point_id=P001&day={day}'))
-        assert dd['day'] == day
-        assert len(dd['series']) == 96
-        assert len(dd['stats']) == 7
-        for st in dd['stats']:
-            for field in ('realtime', 'max', 'min', 'avg'):
-                assert st[field] is not None
-            for mkey in ('mae', 'rmse', 'bias', 'nmae', 'r2', 'pass_rate'):
-                assert st['metrics'][mkey] is not None
+        dd_empty = json.load(urlopen(api + f'/api/daily-dashboard?point_id=P001&day={day}&date=2099-01-01'))
+        assert dd_empty['day'] == day
+        assert dd_empty['has_data'] is False
+        assert len(dd_empty['series']) == 96
+        assert all(row['renewable_actual'] is None and row['renewable_power_kw'] is None for row in dd_empty['series'])
         for grp in ('weather', 'renewable', 'load', 'overall'):
-            assert 0 <= dd['pass_rates'][grp] <= 100
+            assert dd_empty['pass_rates'][grp] is None
 
 
 def test_period_stats_day_month_year_api(api):
-    """验证按日统计各时刻、按月统计各日、按年统计各月预测值与实时值全维对比接口。"""
-    day_res = json.load(urlopen(api + '/api/period-stats?point_id=P001&granularity=day&target=2026-11-27&metric=renewable_power_kw&horizon=day_ahead'))
+    """验证按日/按月/按年周期统计严格直读三库：真实日期返回准确统计，无记录日期严禁伪造误差。"""
+    # 1. 真实有数据的日/月/年
+    day_res = json.load(urlopen(api + '/api/period-stats?point_id=P001&granularity=day&target=2025-04-01&metric=renewable_power_kw&horizon=day_ahead'))
     assert day_res['granularity'] == 'day'
+    assert day_res['has_data'] is True
     assert len(day_res['buckets']) == 24
     assert day_res['summary']['metrics']['pass_rate'] is not None
 
-    mon_res = json.load(urlopen(api + '/api/period-stats?point_id=P001&granularity=month&target=2026-11&metric=load_kw&horizon=day_ahead'))
+    mon_res = json.load(urlopen(api + '/api/period-stats?point_id=P001&granularity=month&target=2025-04&metric=load_kw&horizon=day_ahead'))
     assert mon_res['granularity'] == 'month'
+    assert mon_res['has_data'] is True
     assert len(mon_res['buckets']) == 30
-    assert mon_res['buckets'][0]['mae'] is not None
+    assert any(b['actual_kwh'] is not None for b in mon_res['buckets'])
+    assert mon_res['summary']['actual_kwh'] is not None
 
-    yr_res = json.load(urlopen(api + '/api/period-stats?point_id=P001&granularity=year&target=2026&metric=wind_speed_mps&horizon=week_ahead'))
+    yr_res = json.load(urlopen(api + '/api/period-stats?point_id=P001&granularity=year&target=2025&metric=wind_speed_mps&horizon=week_ahead'))
     assert yr_res['granularity'] == 'year'
+    assert yr_res['has_data'] is True
     assert len(yr_res['buckets']) == 12
-    assert yr_res['buckets'][0]['pass_rate'] is not None
+    assert any(b['pass_rate'] is not None for b in yr_res['buckets'])
+
+    # 2. 数据库中无数据的空白日期，严禁伪造任何数值或合格率
+    empty_day = json.load(urlopen(api + '/api/period-stats?point_id=P001&granularity=day&target=2099-01-01&metric=renewable_power_kw&horizon=day_ahead'))
+    assert empty_day['has_data'] is False
+    assert empty_day['summary']['metrics']['pass_rate'] is None
+    assert all(b['actual_avg'] is None and b['pred_avg'] is None and b['pass_rate'] is None for b in empty_day['buckets'])
 
 
 def test_stats_overview_api(api):
-    """验证统计分析专属大屏接口同时返回当日各时刻、当月各日、当年各月三周期对比数据。"""
+    """验证统计分析大屏接口结构完整，且严格基于数据库真实数据（不伪造当前空白日期的合格率）。"""
     ov = json.load(urlopen(api + '/api/stats-overview?point_id=P001&metric=renewable_power_kw&horizon=day_ahead'))
     assert ov['point_id'] == 'P001'
     assert len(ov['day']['buckets']) == 24
     assert 28 <= len(ov['month']['buckets']) <= 31
     assert len(ov['year']['buckets']) == 12
     for key in ('day', 'month', 'year'):
-        assert ov[key]['summary']['metrics']['pass_rate'] is not None
+        assert 'has_data' in ov[key]
+        assert 'available_date_range' in ov[key]
+
+
+def test_ensemble_tables_persistence_and_empty_date_strictness(api):
+    """验证新建物理表 ensemble_weights / ensemble_comparisons 落库，且指定空白日期严禁虚假评价。"""
+    from urllib.request import Request
+
+    # 1. 指定空白日期做多模型对比，必须如实返回无数据，严禁回退或造假
+    req_empty = Request(
+        api + '/api/ensemble/compare',
+        data=json.dumps({
+            'point_id': 'P001',
+            'horizon': 'day_ahead',
+            'domain': 'renewable',
+            'target_date': '2099-01-01',
+        }).encode('utf-8'),
+        headers={'Content-Type': 'application/json'},
+        method='POST',
+    )
+    empty_res = json.load(urlopen(req_empty))
+    assert empty_res['has_data'] is False
+    assert empty_res['models'] == []
+    assert empty_res['ensemble']['metrics'].get('pass_rate') is None
+
+    # 2. 指定库内有实测记录的日期做多模型对比与权重保存
+    req_real = Request(
+        api + '/api/ensemble/compare',
+        data=json.dumps({
+            'point_id': 'P001',
+            'horizon': 'day_ahead',
+            'domain': 'renewable',
+            'target_date': '2025-04-06',
+            'save_weights': True,
+        }).encode('utf-8'),
+        headers={'Content-Type': 'application/json'},
+        method='POST',
+    )
+    real_res = json.load(urlopen(req_real))
+    assert real_res['has_data'] is True
+    assert real_res['target_date'] == '2025-04-06'
+    assert len(real_res['models']) == 4
+    assert real_res['ensemble']['metrics']['pass_rate'] is not None
+
+    # 3. 验证评价记录接口支持 date 参数精确按日筛选
+    eval_empty = json.load(urlopen(api + '/api/evaluations?point_id=P001&date=2099-01-01'))
+    assert eval_empty['evaluations'] == []
 
 
 
