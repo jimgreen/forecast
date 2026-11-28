@@ -2816,10 +2816,11 @@ html[data-color-scheme="light"] .dom-tab.active {
   min-width: 0;
   flex-wrap: nowrap;
 }
-.points-embedded-host {
+.points-embedded-host,
+.points-subview-host {
   flex: 1 1 0;
   min-width: 0;
-  min-height: 300px;
+  min-height: 280px;
   display: flex;
   flex-direction: column;
   overflow: hidden;
@@ -2881,12 +2882,12 @@ html[data-color-scheme="light"] .dom-tab.active {
   100% { opacity: 0; transform: scale(1.45); }
 }
 
-/* ==================== 新能源 / 负荷预测点：左设备树多选 + 右参数配置双栏 ==================== */
+/* ==================== 新能源 / 负荷预测点：左设备列表树多选 + 右参数配置双栏 ==================== */
 .points-device-split {
   flex: 1 1 0;
   min-height: 280px;
   display: grid;
-  grid-template-columns: minmax(320px, 0.92fr) minmax(0, 1.38fr);
+  grid-template-columns: minmax(430px, 1.18fr) minmax(0, 1fr);
   gap: 8px;
 }
 .device-tree-panel,
@@ -2909,116 +2910,210 @@ html[data-color-scheme="light"] .dom-tab.active {
 .device-tree-body {
   flex: 1 1 0;
   min-height: 0;
-  overflow-y: auto;
+  overflow: hidden;
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  padding-right: 2px;
 }
-.dev-tree-group {
+/* 标准工程多列列表树（TreeList / TreeTable） */
+.tree-list-wrap {
+  flex: 1 1 0;
+  min-height: 0;
+  overflow: auto;
   border: 1px solid var(--border-color);
-  border-radius: var(--radius-btn);
-  background: color-mix(in srgb, var(--bg-subtle) 65%, transparent);
-  overflow: hidden;
-  flex-shrink: 0;
+  border-radius: calc(var(--radius-btn) - 1px);
+  background: color-mix(in srgb, var(--bg-subtle) 42%, transparent);
 }
-.dev-tree-head {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  padding: 6px 9px;
+.tree-list-wrap.is-compact {
+  flex: 0 1 auto;
+  max-height: 210px;
+}
+.tree-list-table {
+  width: 100%;
+  border-collapse: collapse;
+  table-layout: fixed;
+}
+.tree-list-table thead th {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  height: 26px;
+  padding: 0 6px;
+  font-size: var(--fs-xs, 11px);
+  font-weight: 600;
+  color: var(--text-secondary);
+  background: var(--bg-surface);
+  border-bottom: 1px solid var(--border-strong);
+  vertical-align: middle;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.tree-list-table tbody td {
+  height: 27px;
+  padding: 0 6px;
+  font-size: var(--fs-sm, 12px);
+  vertical-align: middle;
+  border-bottom: 1px solid color-mix(in srgb, var(--border-color) 65%, transparent);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.tree-list-table.is-compact tbody td {
+  height: 25px;
+  padding: 0 7px;
+}
+.tree-list-table tbody tr:last-child td {
+  border-bottom: 0;
+}
+.tree-list-table .tl-group-row {
+  background: color-mix(in srgb, var(--bg-surface) 78%, transparent);
   cursor: pointer;
-  list-style: none;
-  background: color-mix(in srgb, var(--bg-surface) 72%, transparent);
-  border-bottom: 1px solid var(--border-color);
   user-select: none;
 }
-.dev-tree-head::-webkit-details-marker { display: none; }
-.dev-tree-group:not([open]) .dev-tree-head { border-bottom: 0; }
-.dev-grp-title {
-  font-size: var(--fs-sm, 12px);
+.tree-list-table .tl-group-row:hover {
+  background: color-mix(in srgb, var(--accent-soft) 40%, var(--bg-surface));
+}
+.tree-list-table .tl-leaf-row {
+  cursor: pointer;
+  transition: background 110ms ease;
+}
+.tree-list-table .tl-leaf-row:hover {
+  background: color-mix(in srgb, var(--accent-soft) 45%, transparent);
+}
+.tree-list-table .tl-leaf-row.is-checked {
+  background: color-mix(in srgb, var(--accent-soft) 72%, transparent);
+}
+.tree-list-table .tl-leaf-row.is-checked td:first-child {
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+.tl-tree-cell {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  width: 100%;
+  overflow: hidden;
+}
+.tl-leaf-indent {
+  padding-left: 26px !important;
+}
+.tree-list-table.is-compact .tl-leaf-indent {
+  padding-left: 22px !important;
+}
+/* 纯 CSS 树枝引导线（├─ 与 └─） */
+.tl-branch {
+  position: absolute;
+  left: 14px;
+  top: 0;
+  bottom: 0;
+  width: 10px;
+  pointer-events: none;
+}
+.tree-list-table.is-compact .tl-branch {
+  left: 11px;
+  width: 9px;
+}
+.tl-branch::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  width: 1px;
+  background: color-mix(in srgb, var(--accent) 42%, var(--border-strong));
+}
+.tl-branch.is-last::before {
+  bottom: 50%;
+}
+.tl-branch::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 50%;
+  width: 9px;
+  height: 1px;
+  background: color-mix(in srgb, var(--accent) 42%, var(--border-strong));
+}
+.tl-toggle {
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--accent);
+  font-size: 10px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.tl-group-row:not(.is-open) .tl-toggle {
+  color: var(--text-secondary);
+}
+.tl-cat-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: var(--accent);
+}
+.tl-cat-dot.cat-wind { background: var(--ok); }
+.tl-cat-dot.cat-pv { background: var(--chart-c2, var(--warn)); }
+.tl-cat-dot.cat-ac { background: var(--warn); }
+.tl-cat-dot.cat-dc { background: var(--chart-c1, var(--accent)); }
+.tl-cat-dot.cat-hydro { background: var(--ok); }
+.tl-grp-name {
   font-weight: 600;
   color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
-.dev-grp-meta {
+.tl-grp-cnt {
   font-family: var(--font-mono);
   font-size: var(--fs-xs, 11px);
   color: var(--accent);
   background: var(--accent-soft);
-  padding: 0 6px;
+  padding: 0 5px;
+  line-height: 16px;
   border-radius: var(--radius-pill);
+  flex-shrink: 0;
 }
-.dev-grp-kw {
-  margin-left: auto;
-  font-family: var(--font-mono);
-  font-size: var(--fs-xs, 11px);
+.tl-dev-name {
+  color: var(--text-primary);
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.tl-leaf-row.is-checked .tl-dev-name {
+  font-weight: 600;
+}
+.tl-sub-cell {
   color: var(--text-secondary);
+  font-size: var(--fs-xs, 11px);
+  max-width: 140px;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
-.dev-tree-items {
-  display: flex;
-  flex-direction: column;
-  padding: 4px;
-  gap: 2px;
+.tl-kw-cell {
+  font-weight: 600;
+  color: var(--text-primary);
 }
-.dev-tree-item {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 5px 8px;
-  border-radius: calc(var(--radius-btn) - 2px);
-  border: 1px solid transparent;
-  cursor: pointer;
-  transition: background 120ms ease, border-color 120ms ease;
-}
-.dev-tree-item:hover {
-  background: color-mix(in srgb, var(--accent-soft) 55%, transparent);
-}
-.dev-tree-item.is-checked {
-  background: color-mix(in srgb, var(--accent-soft) 85%, transparent);
-  border-color: color-mix(in srgb, var(--accent) 45%, transparent);
+.tl-act-cell {
+  padding: 0 3px !important;
+  text-align: center;
+  width: 28px;
 }
 .dev-cb {
   width: 14px;
   height: 14px;
+  margin: 0;
   accent-color: var(--accent);
   cursor: pointer;
   flex-shrink: 0;
-}
-.dev-item-main {
-  display: flex;
-  flex-direction: column;
-  min-width: 0;
-  flex: 1 1 auto;
-}
-.dev-item-main b {
-  font-size: var(--fs-body, 13px);
-  font-weight: 500;
-  color: var(--text-primary);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.dev-item-main small {
-  font-size: var(--fs-xs, 11px);
-  font-family: var(--font-mono);
-  color: var(--text-secondary);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.dev-item-kw {
-  font-family: var(--font-mono);
-  font-size: var(--fs-sm, 12px);
-  font-weight: 600;
-  color: var(--text-primary);
-  white-space: nowrap;
-  flex-shrink: 0;
-}
-.dev-empty-row {
-  padding: 8px;
-  text-align: center;
-  font-size: 11.5px;
-  color: var(--text-tertiary);
 }
 
 .point-config-body {
@@ -3070,8 +3165,9 @@ html[data-color-scheme="light"] .dom-tab.active {
 }
 .pt-dev-chips {
   display: flex;
-  flex-wrap: wrap;
-  gap: 5px;
+  flex-direction: column;
+  width: 100%;
+  min-width: 0;
 }
 .dev-chip {
   display: inline-flex;

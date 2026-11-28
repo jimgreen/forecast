@@ -118,24 +118,60 @@
     const stage = document.getElementById("viewStage");
     const p = C().palette();
 
-    // 将预测总览的简洁控件直接渲染进上下文栏右侧，彻底省去重复顶栏
+    // 顶部上下文控件原地复用，切换点位/当日/次日/库内最新时不销毁顶栏导致失焦闪烁
     const ctxControls = document.getElementById("contextControls");
     if (ctxControls) {
-      const wxChip = domain !== "weather"
-        ? `<span class="pill" style="margin-right:2px">气象输入 ${esc(activePt?.weather_point_id || data.weather_point_id || "P008")}</span>`
-        : "";
-      ctxControls.innerHTML = `
-        ${jumpBtnHtml}
-        <span class="pill accent">${esc(dayLabel)}</span>
-        ${wxChip}
-        <select id="homePtSel" class="ctrl" style="width:196px" aria-label="预测点位">
-          ${pts.map((pt) => `<option value="${esc(pt.id)}" ${pt.id === pointId ? "selected" : ""}>${esc(pt.id)} · ${esc(pt.name)}</option>`).join("")}
-        </select>
-        <div class="seg-group" id="homeDaySeg">
-          <button type="button" class="seg-btn ${!homeState.targetDate && homeState.dayMode === "today" ? "active" : ""}" data-hday="today">当日</button>
-          <button type="button" class="seg-btn ${!homeState.targetDate && homeState.dayMode === "tomorrow" ? "active" : ""}" data-hday="tomorrow">次日</button>
-        </div>
-      `;
+      const needMount = ctxControls.dataset.homeDomain !== domain || !ctxControls.querySelector("#homePtSel");
+      if (needMount) {
+        ctxControls.dataset.homeDomain = domain;
+        ctxControls.innerHTML = `
+          <button type="button" class="btn" id="homeJumpDbBtn" hidden title="当前日期在数据库中暂无记录，点击查看库内最新真实日期"></button>
+          <span class="pill accent" id="homeDayPill"></span>
+          ${domain !== "weather" ? `<span class="pill" id="homeWxChip" style="margin-right:2px"></span>` : ""}
+          <select id="homePtSel" class="ctrl" style="width:196px" aria-label="预测点位">
+            ${pts.map((pt) => `<option value="${esc(pt.id)}" ${pt.id === pointId ? "selected" : ""}>${esc(pt.id)} · ${esc(pt.name)}</option>`).join("")}
+          </select>
+          <div class="seg-group" id="homeDaySeg">
+            <button type="button" class="seg-btn" data-hday="today">当日</button>
+            <button type="button" class="seg-btn" data-hday="tomorrow">次日</button>
+          </div>
+        `;
+        document.getElementById("homeJumpDbBtn")?.addEventListener("click", (e) => {
+          homeState.targetDate = e.currentTarget.dataset.dbDate || "";
+          renderDomainHome(ctx);
+        });
+        document.getElementById("homePtSel")?.addEventListener("change", (e) => {
+          state.selectedPoint = e.target.value;
+          state.selectedPointByDomain[domain] = e.target.value;
+          renderDomainHome(ctx);
+        });
+        ctxControls.querySelectorAll("#homeDaySeg [data-hday]").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            homeState.targetDate = "";
+            homeState.dayMode = btn.dataset.hday;
+            renderDomainHome(ctx);
+          });
+        });
+      }
+      const jumpBtn = document.getElementById("homeJumpDbBtn");
+      if (jumpBtn) {
+        if (!data.has_data && latestDbDate) {
+          jumpBtn.dataset.dbDate = latestDbDate;
+          jumpBtn.textContent = `库内最新 ${latestDbDate}`;
+          jumpBtn.hidden = false;
+        } else {
+          jumpBtn.hidden = true;
+        }
+      }
+      const dayPill = document.getElementById("homeDayPill");
+      if (dayPill) dayPill.textContent = dayLabel;
+      const wxChip = document.getElementById("homeWxChip");
+      if (wxChip) wxChip.textContent = `气象输入 ${activePt?.weather_point_id || data.weather_point_id || "P008"}`;
+      const ptSel = document.getElementById("homePtSel");
+      if (ptSel && ptSel.value !== pointId) ptSel.value = pointId;
+      ctxControls.querySelectorAll("#homeDaySeg [data-hday]").forEach((btn) => {
+        btn.classList.toggle("active", !homeState.targetDate && homeState.dayMode === btn.dataset.hday);
+      });
     }
     const topBarHtml = "";
 
@@ -467,24 +503,6 @@
         { width: 320, height: 120, digits: 1, unit: "kW" }
       );
     }
-
-    // 绑定公共点位切换 & 当日/次日切换（零跨模块跳转）
-    document.getElementById("homeJumpDbBtn")?.addEventListener("click", (e) => {
-      homeState.targetDate = e.currentTarget.dataset.dbDate || "";
-      renderDomainHome(ctx);
-    });
-    document.getElementById("homePtSel")?.addEventListener("change", (e) => {
-      state.selectedPoint = e.target.value;
-      state.selectedPointByDomain[domain] = e.target.value;
-      renderDomainHome(ctx);
-    });
-    document.querySelectorAll("#homeDaySeg [data-hday]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        homeState.targetDate = "";
-        homeState.dayMode = btn.dataset.hday;
-        renderDomainHome(ctx);
-      });
-    });
   }
 
   const helpers = {

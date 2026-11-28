@@ -551,6 +551,11 @@
           if (!pid || pid === state.selectedPoint) return;
           state.selectedPoint = pid;
           state.selectedPointByDomain[domain] = pid;
+          scrollEl.querySelectorAll("[data-tree-pt]").forEach((r) => {
+            const active = r.dataset.treePt === pid;
+            r.classList.toggle("is-selected", active);
+            r.closest(".pt-tree-leaf")?.setAttribute("aria-selected", active ? "true" : "false");
+          });
           onSelect?.(pid);
         });
       });
@@ -716,7 +721,7 @@
 
     const distToBase = activePt ? Math.round(geoDistanceMeters(-74.9369, 163.7145, Number(activePt.lat || -74.9369), Number(activePt.lon || 163.7145))) : 0;
 
-    // 右侧下方工作区子标签（与左侧点位树 + 右侧上方单点信息表实时联动）
+    // 右侧下方工作区子标签（局部切换，不重绘左侧点位树与上方单点表）
     const subTabs =
       domain === "weather"
         ? [
@@ -729,61 +734,10 @@
             { id: "history", label: "历史实测 (SAMP)" },
           ];
     const savedSubTab = state.pointsSubTabByDomain?.[domain] || "config";
-    const activeSubTab = subTabs.some((tb) => tb.id === savedSubTab) ? savedSubTab : "config";
+    let activeSubTab = subTabs.some((tb) => tb.id === savedSubTab) ? savedSubTab : "config";
     if (state.pointsSubTabByDomain) state.pointsSubTabByDomain[domain] = activeSubTab;
-    const isDataMode = activeSubTab !== "config";
-    const subTabsHtml = `<div class="seg-group" id="ptSubTabSeg">${subTabs.map((tb) => `<button type="button" class="seg-btn ${activeSubTab === tb.id ? "active" : ""}" data-pt-subtab="${tb.id}">${esc(tb.label)}</button>`).join("")}</div>`;
-
-    const bottomSectionHtml = isDataMode
-      ? `<div class="points-embedded-host" id="ptEmbeddedDataHost"></div>`
-      : domain === "weather"
-      ? `
-          <section class="panel points-map-panel">
-            <div class="panel-head">
-              <div class="points-head-left">
-                ${subTabsHtml}
-              </div>
-              <div class="panel-head-actions">
-                <span class="chart-readout" id="ptMapCursorReadout">74.9369°S, 163.7145°E</span>
-              </div>
-            </div>
-            <div class="polar-map-wrap">
-              <svg class="chart-svg polar-map-svg" id="ptPolarMapSvg"></svg>
-            </div>
-          </section>
-        `
-      : `
-          <div class="points-config-shell">
-            <section class="panel points-work-bar">
-              <div class="points-head-left">
-                ${subTabsHtml}
-                <div class="pt-dev-summary-inline" id="ptDevSummaryBar"></div>
-              </div>
-              <div class="panel-head-actions">
-                <button type="button" class="btn" id="ptSyncCapBtn">${domain === "renewable" ? "同步装机" : "同步负荷"}</button>
-                <button type="button" class="btn btn-primary" id="ptSaveCfgBtn">保存配置</button>
-              </div>
-            </section>
-            <div class="points-device-split">
-              <section class="panel device-tree-panel">
-                <div class="device-tree-toolbar">
-                  <input id="devTreeSearch" class="ctrl" type="search" placeholder="${domain === "renewable" ? "筛选新能源设备" : "筛选负荷设备"} (${allDevices.length})">
-                  <span class="pill accent" id="devPickedBadge">已选 0 台</span>
-                  <button type="button" class="btn-link" id="devSelectAllBtn">全选</button>
-                  <button type="button" class="btn-link" id="devClearAllBtn">清空</button>
-                </div>
-                <div class="device-tree-body" id="devTreeBody"></div>
-              </section>
-
-              <section class="panel point-config-panel">
-                <div class="panel-head">
-                  <h2 id="ptCfgTitle">参数配置</h2>
-                </div>
-                <div class="point-config-body" id="ptConfigBody"></div>
-              </section>
-            </div>
-          </div>
-        `;
+    const buildSubTabsHtml = (curTab) =>
+      `<div class="seg-group" id="ptSubTabSeg">${subTabs.map((tb) => `<button type="button" class="seg-btn ${curTab === tb.id ? "active" : ""}" data-pt-subtab="${tb.id}">${esc(tb.label)}</button>`).join("")}</div>`;
 
     const stage = document.getElementById("viewStage");
     stage.innerHTML = `
@@ -812,7 +766,7 @@
               </table>
             </div>
           </section>
-          ${bottomSectionHtml}
+          <div class="points-subview-host" id="ptSubViewHost"></div>
         </div>
       </div>
     `;
@@ -875,18 +829,8 @@
       return selPt;
     };
 
-    const switchSubTab = (nextTab) => {
-      if (!nextTab || nextTab === activeSubTab) return;
-      if (state.pointsSubTabByDomain) state.pointsSubTabByDomain[domain] = nextTab;
-      renderDomainPoints(ctx);
-    };
-
-    // 绑定下方工作区标签切换（站点地图/设备参数 ↔ NWP 预报 / SAMP 历史实测）
-    stage.querySelectorAll("#ptSubTabSeg [data-pt-subtab]").forEach((btn) => {
-      btn.addEventListener("click", () => switchSubTab(btn.dataset.ptSubtab));
-    });
-
     let onTreeSelect = (pid) => { syncSelectedSummaryTable(pid); };
+    let subViewSeq = 0;
 
     const bindPointTreeEvents = () => {
       const treeScroll = document.getElementById("ptTreeScroll");
@@ -903,57 +847,156 @@
       });
     };
 
-    /* ---------- A. 单点数据核验模式（NWP 预报 / SAMP 历史实测） ---------- */
-    if (isDataMode) {
-      const embHost = document.getElementById("ptEmbeddedDataHost");
-      const mountPointData = async (pid) => {
-        const targetPt = syncSelectedSummaryTable(pid);
-        await window.ForecastDataSourcesViews?.renderEmbeddedPointDataPanel({
-          host: embHost,
-          ctx,
-          point: targetPt,
-          mode: activeSubTab,
-          subTabsHtml,
-          onSwitchTab: switchSubTab,
+    const collapsedGroups = new Set();
+    let searchKw = "";
+
+    const switchSubTab = (nextTab) => {
+      if (!nextTab || nextTab === activeSubTab) return;
+      activeSubTab = nextTab;
+      if (state.pointsSubTabByDomain) state.pointsSubTabByDomain[domain] = nextTab;
+      mountActiveSubView(state.selectedPoint || activePt?.id || null);
+    };
+
+    async function mountActiveSubView(initialPid) {
+      const mySeq = ++subViewSeq;
+      const hostEl = document.getElementById("ptSubViewHost");
+      if (!hostEl) return;
+      const curSubTabsHtml = buildSubTabsHtml(activeSubTab);
+      const localCtx = {
+        ...ctx,
+        isStale: () => Boolean(ctx.isStale?.() || mySeq !== subViewSeq),
+      };
+
+      const bindLocalSubTabs = () => {
+        hostEl.querySelectorAll("#ptSubTabSeg [data-pt-subtab]").forEach((btn) => {
+          btn.addEventListener("click", () => switchSubTab(btn.dataset.ptSubtab));
         });
       };
-      onTreeSelect = (pid) => { mountPointData(pid); };
-      await mountPointData(activePt?.id || null);
-    } else if (domain === "weather") {
-    /* ---------- B. 气象域配置态：左点位树 + 右单点表 ↔ 下方极地地图双向联动 ---------- */
-      const renderMap = (selId) => {
-        const selPt = syncSelectedSummaryTable(selId);
-        const infoEl = document.getElementById("ptMapActiveInfo");
-        if (infoEl && selPt) {
-          const dM = Math.round(geoDistanceMeters(-74.9369, 163.7145, Number(selPt.lat || -74.9369), Number(selPt.lon || 163.7145)));
-          infoEl.textContent = `${selPt.id} · 距主站 ${dM}m (${Math.abs(Number(selPt.lat)).toFixed(4)}°S, ${Number(selPt.lon).toFixed(4)}°E)`;
+
+      /* ---------- A. 单点数据核验模式（NWP 预报 / SAMP 历史实测） ---------- */
+      if (activeSubTab !== "config") {
+        // 仅首次进入数据模式或宿主结构不同时构建内嵌容器，数据标签间切换不闪白整页
+        let embHost = hostEl.querySelector("#ptEmbeddedDataHost");
+        if (!embHost) {
+          hostEl.innerHTML = `<div class="points-embedded-host" id="ptEmbeddedDataHost"></div>`;
+          embHost = hostEl.querySelector("#ptEmbeddedDataHost");
         }
-        renderPolarPointsMap(document.getElementById("ptPolarMapSvg"), visiblePoints, {
-          domain,
-          selectedId: selPt?.id || null,
-          coordReadoutEl: document.getElementById("ptMapCursorReadout"),
-          onSelectPoint: (pid) => {
-            state.selectedPoint = pid;
-            state.selectedPointByDomain[domain] = pid;
-            renderMap(pid);
-          },
-          onPickCoord: (coord) => {
-            ctx.openPointModal(null, domain, async () => {
-              await ctx.reloadMeta();
-              renderDomainPoints(ctx);
-            }, coord);
-          },
-        });
-      };
-      onTreeSelect = (pid) => { renderMap(pid); };
-      renderMap(activePt?.id || null);
-    } else {
-      /* ---------- C. 新能源 / 负荷域配置态：左点位树 + 右单点表 + 下双栏（设备树多选 ↔ 参数配置） ---------- */
-      let currentPtId = activePt?.id || null;
+        const mountPointData = async (pid) => {
+          const targetPt = syncSelectedSummaryTable(pid);
+          await window.ForecastDataSourcesViews?.renderEmbeddedPointDataPanel({
+            host: embHost,
+            ctx: localCtx,
+            point: targetPt,
+            mode: activeSubTab,
+            subTabsHtml: curSubTabsHtml,
+            onSwitchTab: switchSubTab,
+          });
+        };
+        onTreeSelect = (pid) => { mountPointData(pid); };
+        await mountPointData(initialPid);
+        return;
+      }
+
+      /* ---------- B. 气象域配置态：右侧下方极地地图局部挂载 ---------- */
+      if (domain === "weather") {
+        hostEl.innerHTML = `
+          <section class="panel points-map-panel">
+            <div class="panel-head">
+              <div class="points-head-left">
+                ${curSubTabsHtml}
+              </div>
+              <div class="panel-head-actions">
+                <span class="chart-readout" id="ptMapCursorReadout">74.9369°S, 163.7145°E</span>
+              </div>
+            </div>
+            <div class="polar-map-wrap">
+              <svg class="chart-svg polar-map-svg" id="ptPolarMapSvg"></svg>
+            </div>
+          </section>
+        `;
+        bindLocalSubTabs();
+        const renderMap = (selId) => {
+          const selPt = syncSelectedSummaryTable(selId);
+          const infoEl = document.getElementById("ptMapActiveInfo");
+          if (infoEl && selPt) {
+            const dM = Math.round(geoDistanceMeters(-74.9369, 163.7145, Number(selPt.lat || -74.9369), Number(selPt.lon || 163.7145)));
+            infoEl.textContent = `${selPt.id} · 距主站 ${dM}m (${Math.abs(Number(selPt.lat)).toFixed(4)}°S, ${Number(selPt.lon).toFixed(4)}°E)`;
+          }
+          renderPolarPointsMap(document.getElementById("ptPolarMapSvg"), visiblePoints, {
+            domain,
+            selectedId: selPt?.id || null,
+            coordReadoutEl: document.getElementById("ptMapCursorReadout"),
+            onSelectPoint: (pid) => {
+              state.selectedPoint = pid;
+              state.selectedPointByDomain[domain] = pid;
+              renderMap(pid);
+            },
+            onPickCoord: (coord) => {
+              ctx.openPointModal(null, domain, async () => {
+                await ctx.reloadMeta();
+                renderDomainPoints(ctx);
+              }, coord);
+            },
+          });
+        };
+        onTreeSelect = (pid) => { renderMap(pid); };
+        renderMap(initialPid);
+        return;
+      }
+
+      /* ---------- C. 新能源 / 负荷域配置态：设备列表树多选 ↔ 参数配置双栏 ---------- */
+      hostEl.innerHTML = `
+        <div class="points-config-shell">
+          <section class="panel points-work-bar">
+            <div class="points-head-left">
+              ${curSubTabsHtml}
+              <div class="pt-dev-summary-inline" id="ptDevSummaryBar"></div>
+            </div>
+            <div class="panel-head-actions">
+              <button type="button" class="btn" id="ptSyncCapBtn">${domain === "renewable" ? "同步装机" : "同步负荷"}</button>
+              <button type="button" class="btn btn-primary" id="ptSaveCfgBtn">保存配置</button>
+            </div>
+          </section>
+          <div class="points-device-split">
+            <section class="panel device-tree-panel">
+              <div class="device-tree-toolbar">
+                <input id="devTreeSearch" class="ctrl" type="search" value="${esc(searchKw)}" placeholder="${domain === "renewable" ? "筛选新能源设备" : "筛选负荷设备"} (${allDevices.length})">
+                <span class="pill accent" id="devPickedBadge">已选 0 台</span>
+                <button type="button" class="btn-link" id="devSelectAllBtn">全选</button>
+                <button type="button" class="btn-link" id="devClearAllBtn">清空</button>
+              </div>
+              <div class="device-tree-body" id="devTreeBody"></div>
+            </section>
+
+            <section class="panel point-config-panel">
+              <div class="panel-head">
+                <h2 id="ptCfgTitle">参数配置</h2>
+              </div>
+              <div class="point-config-body" id="ptConfigBody"></div>
+            </section>
+          </div>
+        </div>
+      `;
+      bindLocalSubTabs();
+
+      let currentPtId = initialPid;
       let selectedDevSet = new Set();
-      let searchKw = "";
 
       const getCurrentPt = () => visiblePoints.find((p) => p.id === currentPtId) || visiblePoints[0] || null;
+
+      const devSpecText = (d) => {
+        if (d.category === "wind") return `切入 ${num(d.specs?.cut_in_mps, 1)} / 额定 ${num(d.specs?.rated_mps, 0)} m/s`;
+        if (d.category === "pv") {
+          const effRaw = Number(d.specs?.efficiency || 0);
+          const effPct = effRaw > 1 ? effRaw : effRaw * 100;
+          return `效率 ${num(effPct, effPct % 1 ? 1 : 0)}%`;
+        }
+        if (d.category === "hydro_load") return `氢流 ${num(d.specs?.flow_set, 2)}`;
+        return `节点 ${d.node ?? "—"}`;
+      };
+
+      const devCatDotCls = (cat) =>
+        cat === "wind" ? "cat-wind" : cat === "pv" ? "cat-pv" : cat === "hydro_load" ? "cat-hydro" : cat === "dc_load" ? "cat-dc" : "cat-ac";
 
       const summarizePicked = () => {
         const pickedDevs = [...selectedDevSet].map((id) => deviceById.get(id)).filter(Boolean);
@@ -965,6 +1008,74 @@
           else { loadKw += kw; }
         }
         return { pickedDevs, windCnt, pvCnt, windKw: Math.round(windKw * 10) / 10, pvKw: Math.round(pvKw * 10) / 10, loadKw: Math.round(loadKw * 10) / 10 };
+      };
+
+      const renderPickedDeviceListTree = () => {
+        const host = document.getElementById("ptDevChips");
+        if (!host) return;
+        const groupedPicked = deviceGroups
+          .map((grp) => {
+            const devs = (grp.devices || []).filter((d) => selectedDevSet.has(d.device_id));
+            return { grp, devs };
+          })
+          .filter((x) => x.devs.length > 0);
+        if (!groupedPicked.length) {
+          host.innerHTML = `<div class="empty-inline" style="padding:8px 10px">请在左侧设备列表树勾选 1 台或多台${domain === "renewable" ? "风电/光伏" : "负荷"}设备</div>`;
+          return;
+        }
+        const kwHead = domain === "renewable" ? "装机 (kW)" : "负荷 (kW)";
+        const rowsHtml = groupedPicked
+          .map(({ grp, devs }) => {
+            const sumKw = devs.reduce((acc, d) => acc + Number(d.rated_kw || 0), 0);
+            const catCls = devCatDotCls(devs[0]?.category);
+            return `
+              <tr class="tl-group-row is-compact-grp">
+                <td class="tl-tree-cell">
+                  <span class="tl-cat-dot ${catCls}"></span>
+                  <span class="tl-grp-name">${esc(grp.label)}</span>
+                  <span class="tl-grp-cnt">${devs.length} 台</span>
+                </td>
+                <td class="mono tl-sub-cell">—</td>
+                <td class="num mono tl-kw-cell">${num(sumKw, 1)}</td>
+                <td class="tl-act-cell"></td>
+              </tr>
+              ${devs
+                .map((d, idx) => {
+                  const isLast = idx === devs.length - 1;
+                  return `<tr class="tl-leaf-row ${isLast ? "is-last" : ""}">
+                    <td class="tl-tree-cell tl-leaf-indent">
+                      <span class="tl-branch ${isLast ? "is-last" : ""}" aria-hidden="true"></span>
+                      <span class="tl-dev-name" title="${esc(d.name)}">${esc(d.name)}</span>
+                    </td>
+                    <td class="mono tl-sub-cell" title="${esc(d.device_id)}">${esc(d.device_id)}</td>
+                    <td class="num mono tl-kw-cell">${num(d.rated_kw, 1)}</td>
+                    <td class="tl-act-cell"><button type="button" class="pt-tree-op danger" data-unpick-dev="${esc(d.device_id)}" title="取消关联 ${esc(d.name)}">×</button></td>
+                  </tr>`;
+                })
+                .join("")}
+            `;
+          })
+          .join("");
+        host.innerHTML = `
+          <div class="tree-list-wrap is-compact">
+            <table class="data-table tree-list-table is-compact">
+              <colgroup>
+                <col style="width:48%">
+                <col style="width:24%">
+                <col style="width:21%">
+                <col style="width:26px">
+              </colgroup>
+              <thead><tr><th>已选设备</th><th>设备编号</th><th class="num">${kwHead}</th><th></th></tr></thead>
+              <tbody>${rowsHtml}</tbody>
+            </table>
+          </div>
+        `;
+        host.querySelectorAll("[data-unpick-dev]").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            selectedDevSet.delete(btn.dataset.unpickDev);
+            renderDeviceTree();
+          });
+        });
       };
 
       const refreshPickedSummaryUI = () => {
@@ -981,14 +1092,7 @@
               : `<span class="pill warn">负荷 ${s.pickedDevs.length}台 · ${num(s.loadKw, 1)}kW</span>`;
         }
 
-        const chipsEl = document.getElementById("ptDevChips");
-        if (chipsEl) {
-          chipsEl.innerHTML = s.pickedDevs.length
-            ? s.pickedDevs
-                .map((d) => `<span class="dev-chip" title="${esc(d.device_id)}">${esc(d.name)}<em>${num(d.rated_kw, 1)} kW</em></span>`)
-                .join("")
-            : `<span class="empty-inline">请在左侧勾选 1 台或多台${domain === "renewable" ? "风电/光伏" : "负荷"}设备</span>`;
-        }
+        renderPickedDeviceListTree();
 
         deviceGroups.forEach((grp) => {
           const gIds = (grp.devices || []).map((d) => d.device_id);
@@ -1012,7 +1116,9 @@
           refreshPickedSummaryUI();
           return;
         }
-        host.innerHTML = deviceGroups
+        const kwHeader = domain === "renewable" ? "容量 (kW)" : "负荷 (kW)";
+        const paramHeader = domain === "renewable" ? "运行参数" : "节点 / 参数";
+        const bodyRows = deviceGroups
           .map((grp) => {
             const devs = (grp.devices || []).filter((d) => {
               if (!kw) return true;
@@ -1022,45 +1128,82 @@
                 String(d.node ?? "").toLowerCase().includes(kw)
               );
             });
+            if (kw && !devs.length) return "";
+            const isOpen = kw ? true : !collapsedGroups.has(grp.group_id);
             const gTotalKw = (grp.devices || []).reduce((acc, d) => acc + Number(d.rated_kw || 0), 0);
             const pickedInGrp = (grp.devices || []).filter((d) => selectedDevSet.has(d.device_id)).length;
-            return `
-              <details class="dev-tree-group" open>
-                <summary class="dev-tree-head">
+            const catCls = devCatDotCls(grp.devices?.[0]?.category);
+            const groupRow = `
+              <tr class="tl-group-row ${isOpen ? "is-open" : ""}" data-grp-toggle="${esc(grp.group_id)}">
+                <td class="tl-tree-cell">
+                  <button type="button" class="tl-toggle" data-grp-toggle-btn="${esc(grp.group_id)}" aria-expanded="${isOpen ? "true" : "false"}" title="${isOpen ? "折叠" : "展开"}">${isOpen ? "▾" : "▸"}</button>
                   <input type="checkbox" class="dev-cb" data-grp-cb="${esc(grp.group_id)}" ${grp.devices.length && pickedInGrp === grp.devices.length ? "checked" : ""}>
-                  <span class="dev-grp-title">${esc(grp.label)}</span>
-                  <span class="dev-grp-meta" data-grp-cnt="${esc(grp.group_id)}">${pickedInGrp}/${grp.devices.length}</span>
-                  <span class="dev-grp-kw">${num(gTotalKw, 1)} kW</span>
-                </summary>
-                <div class="dev-tree-items">
-                  ${devs
-                    .map((d) => {
-                      const checked = selectedDevSet.has(d.device_id);
-                      const specTxt =
-                        d.category === "wind"
-                          ? `切入 ${num(d.specs?.cut_in_mps, 1)} / 额定 ${num(d.specs?.rated_mps, 0)} m/s`
-                          : d.category === "pv"
-                          ? `效率 ${num((d.specs?.efficiency || 0) * 100, 0)}%`
-                          : d.category === "hydro_load"
-                          ? `氢流 ${num(d.specs?.flow_set, 2)}`
-                          : `节点 ${d.node ?? "—"}`;
-                      return `
-                        <label class="dev-tree-item ${checked ? "is-checked" : ""}" data-dev-row="${esc(d.device_id)}">
-                          <input type="checkbox" class="dev-cb" data-dev-cb="${esc(d.device_id)}" ${checked ? "checked" : ""}>
-                          <span class="dev-item-main">
-                            <b>${esc(d.name)}</b>
-                            <small>${esc(d.device_id)} · ${esc(specTxt)}</small>
-                          </span>
-                          <span class="dev-item-kw">${num(d.rated_kw, 1)} kW</span>
-                        </label>
-                      `;
-                    })
-                    .join("") || `<div class="dev-empty-row">无匹配设备</div>`}
-                </div>
-              </details>
+                  <span class="tl-cat-dot ${catCls}"></span>
+                  <span class="tl-grp-name">${esc(grp.label)}</span>
+                  <span class="tl-grp-cnt" data-grp-cnt="${esc(grp.group_id)}">${pickedInGrp}/${grp.devices.length}</span>
+                </td>
+                <td class="mono tl-sub-cell">—</td>
+                <td class="tl-sub-cell">—</td>
+                <td class="num mono tl-kw-cell">${num(gTotalKw, 1)}</td>
+              </tr>
             `;
+            if (!isOpen) return groupRow;
+            const leafRows = devs.length
+              ? devs
+                  .map((d, idx) => {
+                    const checked = selectedDevSet.has(d.device_id);
+                    const isLast = idx === devs.length - 1;
+                    const specTxt = devSpecText(d);
+                    return `
+                      <tr class="tl-leaf-row ${checked ? "is-checked" : ""} ${isLast ? "is-last" : ""}" data-dev-row="${esc(d.device_id)}">
+                        <td class="tl-tree-cell tl-leaf-indent">
+                          <span class="tl-branch ${isLast ? "is-last" : ""}" aria-hidden="true"></span>
+                          <input type="checkbox" class="dev-cb" data-dev-cb="${esc(d.device_id)}" ${checked ? "checked" : ""}>
+                          <span class="tl-dev-name" title="${esc(d.name)}">${esc(d.name)}</span>
+                        </td>
+                        <td class="mono tl-sub-cell" title="${esc(d.device_id)}">${esc(d.device_id)}</td>
+                        <td class="tl-sub-cell" title="${esc(specTxt)}">${esc(specTxt)}</td>
+                        <td class="num mono tl-kw-cell">${num(d.rated_kw, 1)}</td>
+                      </tr>
+                    `;
+                  })
+                  .join("")
+              : `<tr class="tl-empty-row"><td colspan="4" class="empty-cell">无匹配设备</td></tr>`;
+            return groupRow + leafRows;
           })
           .join("");
+
+        host.innerHTML = `
+          <div class="tree-list-wrap">
+            <table class="data-table tree-list-table">
+              <colgroup>
+                <col style="width:39%">
+                <col style="width:21%">
+                <col style="width:25%">
+                <col style="width:15%">
+              </colgroup>
+              <thead>
+                <tr>
+                  <th>设备列表树</th>
+                  <th>编号</th>
+                  <th>${paramHeader}</th>
+                  <th class="num">${kwHeader}</th>
+                </tr>
+              </thead>
+              <tbody>${bodyRows || `<tr><td colspan="4" class="empty-cell">无匹配设备</td></tr>`}</tbody>
+            </table>
+          </div>
+        `;
+
+        host.querySelectorAll("[data-grp-toggle]").forEach((row) => {
+          row.addEventListener("click", (e) => {
+            if (e.target.closest("input[type='checkbox']")) return;
+            const gid = row.dataset.grpToggle;
+            if (collapsedGroups.has(gid)) collapsedGroups.delete(gid);
+            else collapsedGroups.add(gid);
+            renderDeviceTree();
+          });
+        });
 
         host.querySelectorAll("[data-grp-cb]").forEach((cb) => {
           cb.addEventListener("click", (e) => e.stopPropagation());
@@ -1075,12 +1218,23 @@
           });
         });
 
+        host.querySelectorAll("[data-dev-row]").forEach((row) => {
+          row.addEventListener("click", (e) => {
+            if (e.target.closest("input[type='checkbox']")) return;
+            const cb = row.querySelector("[data-dev-cb]");
+            if (!cb) return;
+            cb.checked = !cb.checked;
+            cb.dispatchEvent(new Event("change", { bubbles: true }));
+          });
+        });
+
         host.querySelectorAll("[data-dev-cb]").forEach((cb) => {
+          cb.addEventListener("click", (e) => e.stopPropagation());
           cb.addEventListener("change", () => {
             const did = cb.dataset.devCb;
             if (cb.checked) selectedDevSet.add(did);
             else selectedDevSet.delete(did);
-            cb.closest(".dev-tree-item")?.classList.toggle("is-checked", cb.checked);
+            cb.closest(".tl-leaf-row")?.classList.toggle("is-checked", cb.checked);
             refreshPickedSummaryUI();
           });
         });
@@ -1187,7 +1341,7 @@
       };
 
       onTreeSelect = (pid) => { selectPoint(pid); };
-      selectPoint(activePt?.id || null);
+      selectPoint(initialPid);
 
       document.getElementById("devTreeSearch")?.addEventListener("input", (e) => {
         searchKw = e.target.value || "";
@@ -1273,6 +1427,8 @@
       });
     }
 
+    await mountActiveSubView(activePt?.id || null);
+
     bindPointTreeEvents();
     document.getElementById("ptTreeSearch")?.addEventListener("input", (e) => {
       const scroll = document.getElementById("ptTreeScroll");
@@ -1293,24 +1449,13 @@
     const { state, api, domain, domainMeta } = ctx;
     const backendKind = domain === "weather" ? "weather" : "energy";
     const domainPoints = state.pointsForDomain(domain);
-    const activePt = domainPoints.find((p) => p.id === state.selectedPoint) || domainPoints[0] || null;
-    if (activePt) {
-      state.selectedPoint = activePt.id;
-      state.selectedPointByDomain[domain] = activePt.id;
+    const activePt0 = domainPoints.find((p) => p.id === state.selectedPoint) || domainPoints[0] || null;
+    if (activePt0) {
+      state.selectedPoint = activePt0.id;
+      state.selectedPointByDomain[domain] = activePt0.id;
     }
-    const pointId = activePt?.id || state.selectedPoint;
-    const horizon = state.activeHorizon || "day_ahead";
-    const [modelsRes, trRes] = await Promise.all([
-      api.get(`/api/models?point_id=${encodeURIComponent(pointId)}&limit=40`),
-      api.get(`/api/training-runs?point_id=${encodeURIComponent(pointId)}&limit=30`),
-    ]);
-    if (ctx.isStale?.()) return;
-
-    const models = (modelsRes.models || []).filter((m) => !m.target_kind || m.target_kind === backendKind || m.target_kind === "combined");
-    const runs = (trRes.training_runs || []).filter((r) => (!r.point_id || r.point_id === pointId) && (!r.target_kind || r.target_kind === backendKind || r.target_kind === "combined"));
     const trainableStrategies = STRATEGIES.filter((s) => s.id !== "weighted_ensemble");
     const stratLabel = (sid) => STRATEGIES.find((s) => s.id === sid)?.name || sid || "—";
-    const activeModel = models.find((m) => (m.is_active || m.status === "active") && m.horizon === horizon) || models.find((m) => m.is_active || m.status === "active");
     const primaryMae = (m) => {
       const met = m.metrics || {};
       const keys = domain === "weather" ? ["wind_speed_mps", "temperature_c"] : domain === "load" ? ["load_kw"] : ["wind_power_kw", "pv_power_kw"];
@@ -1319,23 +1464,17 @@
       }
       return "—";
     };
-
     const shortMid = (mid) => {
       const s = String(mid || "");
       return s.includes("-") ? s.split("-").pop() : s.slice(-6);
     };
-    U().renderKpiStrip([
-      { label: "库", value: domainMeta.dbName, tone: "accent" },
-      { label: "已存模型", value: String(models.length), tone: "ok" },
-      { label: "生效模型", value: activeModel ? shortMid(activeModel.model_id) : "未训练", tone: activeModel ? "ok" : "warn" },
-    ]);
 
     const prevKw = state._trainingTreeSearch || "";
     const buildTrainTree = (kw = "") =>
       buildDomainPointTreeHtml({
         domain,
         points: domainPoints,
-        selectedId: pointId,
+        selectedId: state.selectedPoint || activePt0?.id || null,
         keyword: kw,
         editable: false,
       });
@@ -1360,7 +1499,7 @@
         <div class="points-main-col">
           <section class="panel compact-form-panel">
             <div class="panel-head" style="margin:0">
-              <h2>${activePt ? `${esc(activePt.id)} · ${esc(activePt.name)}` : esc(domainMeta.label)}</h2>
+              <h2 id="trActivePtTitle">${activePt0 ? `${esc(activePt0.id)} · ${esc(activePt0.name)}` : esc(domainMeta.label)}</h2>
               <div class="panel-head-actions">
                 <select id="trStrategySel" class="ctrl" style="width:168px">
                   ${trainableStrategies.map((s) => `<option value="${esc(s.id)}">${esc(s.name)}</option>`).join("")}
@@ -1370,60 +1509,28 @@
                   <option value="30" selected>训练窗 30 天</option>
                   <option value="90">训练窗 90 天</option>
                 </select>
-                <button type="button" class="btn btn-primary" id="trRunBtn" ${activePt ? "" : "disabled"}>▶ 训练并落盘</button>
+                <button type="button" class="btn btn-primary" id="trRunBtn" ${activePt0 ? "" : "disabled"}>▶ 训练并落盘</button>
               </div>
             </div>
           </section>
 
           <div class="split-2">
             <section class="panel">
-              <div class="panel-head"><h2>模型版本台账 (${models.length})</h2></div>
+              <div class="panel-head"><h2 id="trModelsTitle">模型版本台账 (0)</h2></div>
               <div class="table-wrap">
                 <table class="data-table">
                   <thead><tr><th>模型 ID</th><th>算法策略</th><th>周期</th><th>权重文件</th><th class="num">MAE</th><th>状态</th><th>操作</th></tr></thead>
-                  <tbody>
-                    ${models
-                      .map((m) => {
-                        const isActive = Boolean(m.is_active || m.status === "active");
-                        const fileOk = m.artifact_exists !== false && Boolean(m.artifact_file || m.artifact_path);
-                        const fname = m.artifact_file || (m.artifact_path ? String(m.artifact_path).split(/[\\/]/).pop() : "—");
-                        return `<tr class="${isActive ? "selected" : ""}">
-                          <td title="${esc(m.model_id || "")}"><b>${esc((m.model_id || "").slice(-10))}</b></td>
-                          <td>${esc(stratLabel(m.strategy || m.model_type))}</td>
-                          <td>${esc(t(`horizon.${m.horizon || horizon}`))}</td>
-                          <td title="${esc(m.artifact_path || "")}"><span class="pill ${fileOk ? "mono" : "danger"}">${fileOk ? esc(fname.slice(-15)) : "缺失"}</span></td>
-                          <td class="num">${primaryMae(m)}</td>
-                          <td><span class="pill ${isActive ? "ok" : ""}">${isActive ? "生效" : "归档"}</span></td>
-                          <td>
-                            ${isActive ? "" : `<button type="button" class="btn-link" data-act-model="${esc(m.model_id)}">设为生效</button>`}
-                            <button type="button" class="btn-link" data-upd-model="${esc(m.model_id)}" data-upd-strat="${esc(m.strategy || m.model_type || "hybrid_ridge")}" data-upd-hor="${esc(m.horizon || horizon)}">滚动更新</button>
-                            <button type="button" class="btn-link danger" data-del-model="${esc(m.model_id)}">删除</button>
-                          </td>
-                        </tr>`;
-                      })
-                      .join("") || `<tr><td colspan="7" class="empty-cell">暂无已训练模型</td></tr>`}
-                  </tbody>
+                  <tbody id="trModelsTbody"></tbody>
                 </table>
               </div>
             </section>
 
             <section class="panel">
-              <div class="panel-head"><h2>训练执行记录 (${runs.length})</h2></div>
+              <div class="panel-head"><h2 id="trRunsTitle">训练执行记录 (0)</h2></div>
               <div class="table-wrap">
                 <table class="data-table">
                   <thead><tr><th>训练任务</th><th>产出模型</th><th>周期</th><th>状态</th><th class="num">样本数</th><th>完成时间</th></tr></thead>
-                  <tbody>
-                    ${runs
-                      .map((r) => `<tr>
-                        <td><b>${esc((r.training_id || "").slice(-10))}</b></td>
-                        <td class="mono">${r.model_id ? esc(String(r.model_id).slice(-10)) : "—"}</td>
-                        <td>${esc(t(`horizon.${r.horizon || horizon}`))}</td>
-                        <td>${U().statusPill(r.status || "success")}</td>
-                        <td class="num">${r.sample_count ?? "—"}</td>
-                        <td class="num">${U().fmtTs(r.finished_at || r.started_at)}</td>
-                      </tr>`)
-                      .join("") || `<tr><td colspan="6" class="empty-cell">暂无训练记录</td></tr>`}
-                  </tbody>
+                  <tbody id="trRunsTbody"></tbody>
                 </table>
               </div>
             </section>
@@ -1434,6 +1541,123 @@
 
     bindWorkspaceColResizer(document.getElementById("trainingWorkspace"), document.getElementById("trainingColResizer"));
 
+    let trSeq = 0;
+    async function refreshTrainingData() {
+      const mySeq = ++trSeq;
+      const activePt = domainPoints.find((p) => p.id === state.selectedPoint) || domainPoints[0] || null;
+      const pointId = activePt?.id || state.selectedPoint;
+      const horizon = state.activeHorizon || "day_ahead";
+      const titleEl = document.getElementById("trActivePtTitle");
+      if (titleEl) titleEl.textContent = activePt ? `${activePt.id} · ${activePt.name}` : domainMeta.label;
+      const runBtn = document.getElementById("trRunBtn");
+      if (runBtn) runBtn.disabled = !activePt;
+
+      const [modelsRes, trRes] = await Promise.all([
+        api.get(`/api/models?point_id=${encodeURIComponent(pointId)}&limit=40`),
+        api.get(`/api/training-runs?point_id=${encodeURIComponent(pointId)}&limit=30`),
+      ]);
+      if (ctx.isStale?.() || mySeq !== trSeq) return;
+
+      const models = (modelsRes.models || []).filter((m) => !m.target_kind || m.target_kind === backendKind || m.target_kind === "combined");
+      const runs = (trRes.training_runs || []).filter((r) => (!r.point_id || r.point_id === pointId) && (!r.target_kind || r.target_kind === backendKind || r.target_kind === "combined"));
+      const activeModel = models.find((m) => (m.is_active || m.status === "active") && m.horizon === horizon) || models.find((m) => m.is_active || m.status === "active");
+
+      U().renderKpiStrip([
+        { label: "库", value: domainMeta.dbName, tone: "accent" },
+        { label: "已存模型", value: String(models.length), tone: "ok" },
+        { label: "生效模型", value: activeModel ? shortMid(activeModel.model_id) : "未训练", tone: activeModel ? "ok" : "warn" },
+      ]);
+
+      const mTitle = document.getElementById("trModelsTitle");
+      if (mTitle) mTitle.textContent = `模型版本台账 (${models.length})`;
+      const rTitle = document.getElementById("trRunsTitle");
+      if (rTitle) rTitle.textContent = `训练执行记录 (${runs.length})`;
+
+      const mTbody = document.getElementById("trModelsTbody");
+      if (mTbody) {
+        mTbody.innerHTML =
+          models
+            .map((m) => {
+              const isActive = Boolean(m.is_active || m.status === "active");
+              const fileOk = m.artifact_exists !== false && Boolean(m.artifact_file || m.artifact_path);
+              const fname = m.artifact_file || (m.artifact_path ? String(m.artifact_path).split(/[\\/]/).pop() : "—");
+              return `<tr class="${isActive ? "selected" : ""}">
+                <td title="${esc(m.model_id || "")}"><b>${esc((m.model_id || "").slice(-10))}</b></td>
+                <td>${esc(stratLabel(m.strategy || m.model_type))}</td>
+                <td>${esc(t(`horizon.${m.horizon || horizon}`))}</td>
+                <td title="${esc(m.artifact_path || "")}"><span class="pill ${fileOk ? "mono" : "danger"}">${fileOk ? esc(fname.slice(-15)) : "缺失"}</span></td>
+                <td class="num">${primaryMae(m)}</td>
+                <td><span class="pill ${isActive ? "ok" : ""}">${isActive ? "生效" : "归档"}</span></td>
+                <td>
+                  ${isActive ? "" : `<button type="button" class="btn-link" data-act-model="${esc(m.model_id)}">设为生效</button>`}
+                  <button type="button" class="btn-link" data-upd-model="${esc(m.model_id)}" data-upd-strat="${esc(m.strategy || m.model_type || "hybrid_ridge")}" data-upd-hor="${esc(m.horizon || horizon)}">滚动更新</button>
+                  <button type="button" class="btn-link danger" data-del-model="${esc(m.model_id)}">删除</button>
+                </td>
+              </tr>`;
+            })
+            .join("") || `<tr><td colspan="7" class="empty-cell">暂无已训练模型</td></tr>`;
+
+        mTbody.querySelectorAll("[data-act-model]").forEach((btn) => {
+          btn.addEventListener("click", async () => {
+            btn.disabled = true;
+            try {
+              await api.post("/api/models/activate", { model_id: btn.dataset.actModel });
+              ctx.toast(`已切换生效模型：${btn.dataset.actModel.slice(-10)}`, "ok");
+              refreshTrainingData();
+            } catch (err) {
+              ctx.toast(err.message, "error");
+              btn.disabled = false;
+            }
+          });
+        });
+        mTbody.querySelectorAll("[data-upd-model]").forEach((btn) => {
+          btn.addEventListener("click", async () => {
+            btn.disabled = true;
+            try {
+              await api.post("/api/model-update", {
+                point_id: state.selectedPoint,
+                target_kind: backendKind,
+                horizon: btn.dataset.updHor || state.activeHorizon || "day_ahead",
+                window_size: 672,
+                strategy: btn.dataset.updStrat || document.getElementById("trStrategySel")?.value || "hybrid_ridge",
+              });
+              ctx.toast("模型已滚动更新并设为生效", "ok");
+              refreshTrainingData();
+            } catch (err) {
+              ctx.toast(err.message, "error");
+            } finally {
+              btn.disabled = false;
+            }
+          });
+        });
+        mTbody.querySelectorAll("[data-del-model]").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            const mid = btn.dataset.delModel;
+            ctx.confirmDanger("确认删除模型文件", `将永久删除模型 ${mid} 的注册记录及磁盘权重文件，是否继续？`, async () => {
+              await fetch(`/api/models/${encodeURIComponent(mid)}`, { method: "DELETE" });
+              ctx.toast(`已删除模型 ${mid.slice(-10)}`, "ok");
+              refreshTrainingData();
+            });
+          });
+        });
+      }
+
+      const rTbody = document.getElementById("trRunsTbody");
+      if (rTbody) {
+        rTbody.innerHTML =
+          runs
+            .map((r) => `<tr>
+              <td><b>${esc((r.training_id || "").slice(-10))}</b></td>
+              <td class="mono">${r.model_id ? esc(String(r.model_id).slice(-10)) : "—"}</td>
+              <td>${esc(t(`horizon.${r.horizon || horizon}`))}</td>
+              <td>${U().statusPill(r.status || "success")}</td>
+              <td class="num">${r.sample_count ?? "—"}</td>
+              <td class="num">${U().fmtTs(r.finished_at || r.started_at)}</td>
+            </tr>`)
+            .join("") || `<tr><td colspan="6" class="empty-cell">暂无训练记录</td></tr>`;
+      }
+    }
+
     const bindTrainTreeEvents = () => {
       const scroll = document.getElementById("trPtTreeScroll");
       if (!scroll) return;
@@ -1443,7 +1667,12 @@
           if (!pid || pid === state.selectedPoint) return;
           state.selectedPoint = pid;
           state.selectedPointByDomain[domain] = pid;
-          renderDomainTraining(ctx);
+          scroll.querySelectorAll("[data-tree-pt]").forEach((r) => {
+            const active = r.dataset.treePt === pid;
+            r.classList.toggle("is-selected", active);
+            r.closest(".pt-tree-leaf")?.setAttribute("aria-selected", active ? "true" : "false");
+          });
+          refreshTrainingData();
         });
       });
     };
@@ -1462,16 +1691,17 @@
       if (btn) btn.disabled = true;
       try {
         const days = Number(document.getElementById("trWinSel").value || 30);
+        const curPid = state.selectedPoint || activePt0?.id;
         const res = await api.post("/api/train", {
-          point_id: pointId,
-          horizon,
+          point_id: curPid,
+          horizon: state.activeHorizon || "day_ahead",
           target_kind: backendKind,
           strategy: document.getElementById("trStrategySel").value,
           window_size: Math.min(672, Math.max(96, days * 24)),
         });
         const mid = res?.results?.[0]?.model_id || "";
-        ctx.toast(`训练完成并已落盘生效：${mid ? shortMid(mid) : pointId}`, "ok");
-        renderDomainTraining(ctx);
+        ctx.toast(`训练完成并已落盘生效：${mid ? shortMid(mid) : curPid}`, "ok");
+        refreshTrainingData();
       } catch (err) {
         ctx.toast(err.message, "error");
       } finally {
@@ -1479,51 +1709,8 @@
       }
     });
 
-    stage.querySelectorAll("[data-act-model]").forEach((btn) => {
-      btn.addEventListener("click", async () => {
-        btn.disabled = true;
-        try {
-          await api.post("/api/models/activate", { model_id: btn.dataset.actModel });
-          ctx.toast(`已切换生效模型：${btn.dataset.actModel.slice(-10)}`, "ok");
-          renderDomainTraining(ctx);
-        } catch (err) {
-          ctx.toast(err.message, "error");
-          btn.disabled = false;
-        }
-      });
-    });
-
-    stage.querySelectorAll("[data-upd-model]").forEach((btn) => {
-      btn.addEventListener("click", async () => {
-        btn.disabled = true;
-        try {
-          await api.post("/api/model-update", {
-            point_id: pointId,
-            target_kind: backendKind,
-            horizon: btn.dataset.updHor || horizon,
-            window_size: 672,
-            strategy: btn.dataset.updStrat || document.getElementById("trStrategySel")?.value || "hybrid_ridge",
-          });
-          ctx.toast("模型已滚动更新并设为生效", "ok");
-          renderDomainTraining(ctx);
-        } catch (err) {
-          ctx.toast(err.message, "error");
-        } finally {
-          btn.disabled = false;
-        }
-      });
-    });
-
-    stage.querySelectorAll("[data-del-model]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const mid = btn.dataset.delModel;
-        ctx.confirmDanger("确认删除模型文件", `将永久删除模型 ${mid} 的注册记录及磁盘权重文件，是否继续？`, async () => {
-          await fetch(`/api/models/${encodeURIComponent(mid)}`, { method: "DELETE" });
-          ctx.toast(`已删除模型 ${mid.slice(-10)}`, "ok");
-          renderDomainTraining(ctx);
-        });
-      });
-    });
+    ctx.setContextChangeHandler?.(refreshTrainingData);
+    await refreshTrainingData();
   }
 
   /* ==================== 3. 算法启动 (/launch) ==================== */
@@ -1533,26 +1720,6 @@
     const domainPoints = state.pointsForDomain(domain);
     const enabledPts = domainPoints.filter((p) => p.enabled !== false);
     const allowedIds = new Set(enabledPts.map((p) => p.id));
-    const horizon = state.activeHorizon || "day_ahead";
-    const [runsRes, schRes, modelsRes] = await Promise.all([
-      api.get("/api/runs?limit=60"),
-      api.get("/api/schedules"),
-      api.get(`/api/models?horizon=${encodeURIComponent(horizon)}&limit=100`),
-    ]);
-    if (ctx.isStale?.()) return;
-
-    const runs = (runsRes.runs || []).filter((r) => (r.forecast_kind === backendKind || r.forecast_kind === "combined") && (!allowedIds.size || allowedIds.has(r.point_id)));
-    const schedules = (schRes.schedules || []).filter((s) => s.forecast_kind === backendKind || s.forecast_kind === "combined");
-    const availModels = (modelsRes.models || []).filter(
-      (m) => (m.target_kind === backendKind || m.target_kind === "combined") && m.artifact_exists !== false && (!m.point_id || allowedIds.has(m.point_id))
-    );
-    const activeCount = availModels.filter((m) => m.is_active || m.status === "active").length;
-    const activeByPt = new Map();
-    availModels.forEach((m) => {
-      if ((m.is_active || m.status === "active") && m.point_id && !activeByPt.has(m.point_id)) {
-        activeByPt.set(m.point_id, m);
-      }
-    });
 
     if (!state._launchCheckedByDomain) state._launchCheckedByDomain = {};
     let checkedSet = state._launchCheckedByDomain[domain];
@@ -1560,7 +1727,6 @@
       checkedSet = new Set(enabledPts.slice(0, 3).map((p) => p.id));
       state._launchCheckedByDomain[domain] = checkedSet;
     } else {
-      // 剔除已不存在或停用的点位
       checkedSet = new Set([...checkedSet].filter((id) => allowedIds.has(id)));
       if (!checkedSet.size && enabledPts.length) checkedSet.add(enabledPts[0].id);
       state._launchCheckedByDomain[domain] = checkedSet;
@@ -1568,13 +1734,7 @@
     if (!state._treeSearchByKey) state._treeSearchByKey = {};
     const searchKey = `launch:${domain}`;
     let searchKw = state._treeSearchByKey[searchKey] || "";
-
-    U().renderKpiStrip([
-      { label: "库", value: domainMeta.dbName, tone: "accent" },
-      { label: "可启动点位", value: String(enabledPts.length), tone: "ok" },
-      { label: "已就绪模型", value: `${activeCount}/${availModels.length}`, tone: activeCount ? "ok" : "warn" },
-      { label: "定时计划", value: `${schedules.filter((s) => s.enabled).length}/${schedules.length}` },
-    ]);
+    let activeByPt = new Map();
 
     const buildLaunchTree = () =>
       buildDomainPointTreeHtml({
@@ -1621,14 +1781,11 @@
                   { id: "week_ahead", label: "周前 7d" },
                   { id: "day_ahead", label: "日前 24h" },
                   { id: "ultrashort", label: "日内 4h" },
-                ].map((h) => `<button type="button" class="seg-btn ${horizon === h.id ? "active" : ""}" data-lh="${h.id}">${h.label}</button>`).join("")}
+                ].map((h) => `<button type="button" class="seg-btn ${(state.activeHorizon || "day_ahead") === h.id ? "active" : ""}" data-lh="${h.id}">${h.label}</button>`).join("")}
               </div>
               <div class="panel-head-actions">
                 <select id="launchModelSel" class="ctrl" style="min-width:210px;max-width:290px" aria-label="推理模型">
                   <option value="">自动读取各点生效模型 (active)</option>
-                  ${availModels
-                    .map((m) => `<option value="${esc(m.model_id)}">${m.is_active ? "★ " : ""}${esc(m.point_id || "通用")} · ${esc((m.model_id || "").slice(-10))} (${esc(m.model_name || m.strategy)})</option>`)
-                    .join("")}
                 </select>
                 <button type="button" class="btn btn-primary" id="launchExecBtn">▶ 启动预测 (${checkedSet.size})</button>
               </div>
@@ -1638,53 +1795,23 @@
           <div class="split-2">
             <section class="panel">
               <div class="panel-head">
-                <h2>自动定时计划 (${schedules.length})</h2>
+                <h2 id="launchSchTitle">自动定时计划 (0)</h2>
                 <button type="button" class="btn" id="launchAddSchBtn">＋ 新增定时</button>
               </div>
               <div class="table-wrap">
                 <table class="data-table">
                   <thead><tr><th>任务名称</th><th>周期</th><th class="num">频率</th><th>状态</th><th>操作</th></tr></thead>
-                  <tbody>
-                    ${schedules
-                      .map((s) => `<tr>
-                        <td><b>${esc(s.name)}</b></td>
-                        <td>${esc(t(`horizon.${s.horizon}`))}</td>
-                        <td class="num">${s.cadence_minutes}m</td>
-                        <td><span class="pill ${s.enabled ? "ok" : "danger"}">${s.enabled ? "启用" : "停用"}</span></td>
-                        <td>
-                          <button type="button" class="btn-link" data-tog-sch="${esc(s.schedule_id)}" data-en="${s.enabled ? "0" : "1"}">${s.enabled ? "停用" : "启用"}</button>
-                          <button type="button" class="btn-link danger" data-del-sch="${esc(s.schedule_id)}">删除</button>
-                        </td>
-                      </tr>`)
-                      .join("") || `<tr><td colspan="5" class="empty-cell">暂无定时计划</td></tr>`}
-                  </tbody>
+                  <tbody id="launchSchTbody"></tbody>
                 </table>
               </div>
             </section>
 
             <section class="panel">
-              <div class="panel-head"><h2>近期执行记录 (${runs.length})</h2></div>
+              <div class="panel-head"><h2 id="launchRunsTitle">近期执行记录 (0)</h2></div>
               <div class="table-wrap">
                 <table class="data-table">
                   <thead><tr><th>点位</th><th>周期</th><th>使用模型</th><th>状态</th><th class="num">入库行</th><th>时间</th></tr></thead>
-                  <tbody>
-                    ${runs
-                      .slice(0, 18)
-                      .map((r) => {
-                        const mCell = r.model_id
-                          ? `<span class="pill ok mono" title="${esc(r.model_id)} · ${esc(r.model_name || "")}">${esc(String(r.model_id).slice(-10))}</span>`
-                          : `<span class="pill">${esc(r.model_name || "在线基线")}</span>`;
-                        return `<tr>
-                          <td><b>${esc(state.pointName(r.point_id))}</b></td>
-                          <td>${esc(t(`horizon.${r.horizon}`))}</td>
-                          <td>${mCell}</td>
-                          <td>${U().statusPill(r.status)}</td>
-                          <td class="num">${r.rows_written ?? 0}</td>
-                          <td class="num">${U().fmtTs(r.finished_at || r.started_at)}</td>
-                        </tr>`;
-                      })
-                      .join("") || `<tr><td colspan="6" class="empty-cell">暂无执行记录</td></tr>`}
-                  </tbody>
+                  <tbody id="launchRunsTbody"></tbody>
                 </table>
               </div>
             </section>
@@ -1705,7 +1832,9 @@
     const redrawLaunchTree = () => {
       const scroll = document.getElementById("launchTreeScroll");
       if (!scroll) return;
+      const prevTop = scroll.scrollTop;
       scroll.innerHTML = buildLaunchTree();
+      scroll.scrollTop = prevTop;
       bindLaunchTreeEvents();
       syncLaunchPickedUI();
     };
@@ -1713,7 +1842,6 @@
     const bindLaunchTreeEvents = () => {
       const scroll = document.getElementById("launchTreeScroll");
       if (!scroll) return;
-      // 更新分组复选框半选态
       getScopeGroupDefs(domain).forEach((grp) => {
         const gCb = scroll.querySelector(`[data-tree-grp-cb="${CSS.escape(grp.id)}"]`);
         if (!gCb) return;
@@ -1760,6 +1888,128 @@
     };
     bindLaunchTreeEvents();
 
+    let launchSeq = 0;
+    async function refreshLaunchData() {
+      const mySeq = ++launchSeq;
+      const horizon = state.activeHorizon || "day_ahead";
+      const [runsRes, schRes, modelsRes] = await Promise.all([
+        api.get("/api/runs?limit=60"),
+        api.get("/api/schedules"),
+        api.get(`/api/models?horizon=${encodeURIComponent(horizon)}&limit=100`),
+      ]);
+      if (ctx.isStale?.() || mySeq !== launchSeq) return;
+
+      const runs = (runsRes.runs || []).filter((r) => (r.forecast_kind === backendKind || r.forecast_kind === "combined") && (!allowedIds.size || allowedIds.has(r.point_id)));
+      const schedules = (schRes.schedules || []).filter((s) => s.forecast_kind === backendKind || s.forecast_kind === "combined");
+      const availModels = (modelsRes.models || []).filter(
+        (m) => (m.target_kind === backendKind || m.target_kind === "combined") && m.artifact_exists !== false && (!m.point_id || allowedIds.has(m.point_id))
+      );
+      const activeCount = availModels.filter((m) => m.is_active || m.status === "active").length;
+      activeByPt = new Map();
+      availModels.forEach((m) => {
+        if ((m.is_active || m.status === "active") && m.point_id && !activeByPt.has(m.point_id)) {
+          activeByPt.set(m.point_id, m);
+        }
+      });
+
+      U().renderKpiStrip([
+        { label: "库", value: domainMeta.dbName, tone: "accent" },
+        { label: "可启动点位", value: String(enabledPts.length), tone: "ok" },
+        { label: "已就绪模型", value: `${activeCount}/${availModels.length}`, tone: activeCount ? "ok" : "warn" },
+        { label: "定时计划", value: `${schedules.filter((s) => s.enabled).length}/${schedules.length}` },
+      ]);
+
+      // 原地更新左侧树内点位生效模型元信息，不销毁树 DOM
+      const scroll = document.getElementById("launchTreeScroll");
+      if (scroll) {
+        scroll.querySelectorAll("[data-tree-pt]").forEach((row) => {
+          const pid = row.dataset.treePt;
+          const pt = domainPoints.find((x) => x.id === pid);
+          const metaEl = row.querySelector(".pt-tree-meta");
+          if (!pt || !metaEl) return;
+          if (pt.enabled === false) metaEl.textContent = `${pt.id} · 已停用`;
+          else {
+            const am = activeByPt.get(pt.id);
+            const shortCode = am ? String(am.model_id || "").split("-").pop() : "";
+            metaEl.textContent = shortCode ? `${pt.id} · 生效模 ${shortCode}` : `${pt.id} · 在线兜底`;
+          }
+        });
+      }
+
+      const modelSel = document.getElementById("launchModelSel");
+      if (modelSel) {
+        const prevVal = modelSel.value;
+        modelSel.innerHTML =
+          `<option value="">自动读取各点生效模型 (active)</option>` +
+          availModels
+            .map((m) => `<option value="${esc(m.model_id)}">${m.is_active ? "★ " : ""}${esc(m.point_id || "通用")} · ${esc((m.model_id || "").slice(-10))} (${esc(m.model_name || m.strategy)})</option>`)
+            .join("");
+        if (prevVal && availModels.some((m) => m.model_id === prevVal)) modelSel.value = prevVal;
+      }
+
+      const schTitle = document.getElementById("launchSchTitle");
+      if (schTitle) schTitle.textContent = `自动定时计划 (${schedules.length})`;
+      const schTbody = document.getElementById("launchSchTbody");
+      if (schTbody) {
+        schTbody.innerHTML =
+          schedules
+            .map((s) => `<tr>
+              <td><b>${esc(s.name)}</b></td>
+              <td>${esc(t(`horizon.${s.horizon}`))}</td>
+              <td class="num">${s.cadence_minutes}m</td>
+              <td><span class="pill ${s.enabled ? "ok" : "danger"}">${s.enabled ? "启用" : "停用"}</span></td>
+              <td>
+                <button type="button" class="btn-link" data-tog-sch="${esc(s.schedule_id)}" data-en="${s.enabled ? "0" : "1"}">${s.enabled ? "停用" : "启用"}</button>
+                <button type="button" class="btn-link danger" data-del-sch="${esc(s.schedule_id)}">删除</button>
+              </td>
+            </tr>`)
+            .join("") || `<tr><td colspan="5" class="empty-cell">暂无定时计划</td></tr>`;
+
+        schTbody.querySelectorAll("[data-tog-sch]").forEach((btn) => {
+          btn.addEventListener("click", async () => {
+            const sch = schedules.find((x) => x.schedule_id === btn.dataset.togSch);
+            if (!sch) return;
+            await api.post("/api/schedules", { ...sch, enabled: btn.dataset.en === "1" });
+            ctx.toast("定时任务状态已更新", "ok");
+            refreshLaunchData();
+          });
+        });
+        schTbody.querySelectorAll("[data-del-sch]").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            const sid = btn.dataset.delSch;
+            ctx.confirmDanger("确认删除定时任务", `确定要删除定时任务 ${sid} 吗？`, async () => {
+              await fetch(`/api/schedules/${encodeURIComponent(sid)}`, { method: "DELETE" });
+              ctx.toast("定时任务已删除", "ok");
+              refreshLaunchData();
+            });
+          });
+        });
+      }
+
+      const runsTitle = document.getElementById("launchRunsTitle");
+      if (runsTitle) runsTitle.textContent = `近期执行记录 (${runs.length})`;
+      const runsTbody = document.getElementById("launchRunsTbody");
+      if (runsTbody) {
+        runsTbody.innerHTML =
+          runs
+            .slice(0, 18)
+            .map((r) => {
+              const mCell = r.model_id
+                ? `<span class="pill ok mono" title="${esc(r.model_id)} · ${esc(r.model_name || "")}">${esc(String(r.model_id).slice(-10))}</span>`
+                : `<span class="pill">${esc(r.model_name || "在线基线")}</span>`;
+              return `<tr>
+                <td><b>${esc(state.pointName(r.point_id))}</b></td>
+                <td>${esc(t(`horizon.${r.horizon}`))}</td>
+                <td>${mCell}</td>
+                <td>${U().statusPill(r.status)}</td>
+                <td class="num">${r.rows_written ?? 0}</td>
+                <td class="num">${U().fmtTs(r.finished_at || r.started_at)}</td>
+              </tr>`;
+            })
+            .join("") || `<tr><td colspan="6" class="empty-cell">暂无执行记录</td></tr>`;
+      }
+    }
+
     document.getElementById("launchTreeSearch")?.addEventListener("input", (e) => {
       searchKw = e.target.value || "";
       state._treeSearchByKey[searchKey] = searchKw;
@@ -1776,8 +2026,10 @@
 
     stage.querySelectorAll("#launchHorSeg [data-lh]").forEach((btn) => {
       btn.addEventListener("click", () => {
+        if (state.activeHorizon === btn.dataset.lh) return;
         state.activeHorizon = btn.dataset.lh;
-        renderDomainLaunch(ctx);
+        stage.querySelectorAll("#launchHorSeg [data-lh]").forEach((b) => b.classList.toggle("active", b === btn));
+        refreshLaunchData();
       });
     });
     document.getElementById("launchExecBtn")?.addEventListener("click", async (e) => {
@@ -1789,14 +2041,14 @@
       try {
         const res = await api.post("/api/run", {
           point_ids: picked,
-          horizon: state.activeHorizon,
+          horizon: state.activeHorizon || "day_ahead",
           kind: backendKind,
           trigger: "manual",
           ...(chosenModelId ? { model_id: chosenModelId } : {}),
         });
         const fileHits = (res.results || []).filter((r) => r.model_source === "artifact_file").length;
         ctx.toast(`已完成 ${picked.length} 点计算（加载模型文件 ${fileHits}/${picked.length}）`, "ok");
-        renderDomainLaunch(ctx);
+        refreshLaunchData();
       } catch (err) {
         ctx.toast(err.message, "error");
       } finally {
@@ -1804,27 +2056,10 @@
       }
     });
     document.getElementById("launchAddSchBtn")?.addEventListener("click", () => {
-      ctx.openScheduleModal(state.activeHorizon || "day_ahead", backendKind, enabledPts, () => renderDomainLaunch(ctx));
+      ctx.openScheduleModal(state.activeHorizon || "day_ahead", backendKind, enabledPts, () => refreshLaunchData());
     });
-    stage.querySelectorAll("[data-tog-sch]").forEach((btn) => {
-      btn.addEventListener("click", async () => {
-        const sch = schedules.find((x) => x.schedule_id === btn.dataset.togSch);
-        if (!sch) return;
-        await api.post("/api/schedules", { ...sch, enabled: btn.dataset.en === "1" });
-        ctx.toast("定时任务状态已更新", "ok");
-        renderDomainLaunch(ctx);
-      });
-    });
-    stage.querySelectorAll("[data-del-sch]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const sid = btn.dataset.delSch;
-        ctx.confirmDanger("确认删除定时任务", `确定要删除定时任务 ${sid} 吗？`, async () => {
-          await fetch(`/api/schedules/${encodeURIComponent(sid)}`, { method: "DELETE" });
-          ctx.toast("定时任务已删除", "ok");
-          renderDomainLaunch(ctx);
-        });
-      });
-    });
+
+    await refreshLaunchData();
   }
 
   window.ForecastModelingViews = {

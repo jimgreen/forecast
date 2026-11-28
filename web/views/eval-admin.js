@@ -177,33 +177,11 @@
     const { state, api } = ctx;
     const domain = ctx.domain || state.activeDomain || "renewable";
     const domPts = state.pointsForDomain(domain);
-    const pt = domPts.find((p) => p.id === state.selectedPoint) || domPts[0] || state.points[0];
-    const pointId = pt?.id || (domain === "weather" ? "P008" : "P001");
-    state.selectedPoint = pointId;
-    const horizon = state.activeHorizon || "day_ahead";
+    const pt0 = domPts.find((p) => p.id === state.selectedPoint) || domPts[0] || state.points[0];
+    state.selectedPoint = pt0?.id || (domain === "weather" ? "P008" : "P001");
     const nowD = new Date();
     const fallbackDay = `${nowD.getFullYear()}-${String(nowD.getMonth() + 1).padStart(2, "0")}-${String(nowD.getDate()).padStart(2, "0")}`;
-    const evalDate = state.evalDate || fallbackDay;
-    state.evalDate = evalDate;
-
-    const [cmp, evalRes] = await Promise.all([
-      api.post("/api/ensemble/compare", { point_id: pointId, horizon, domain, target_date: evalDate }),
-      api.get(`/api/evaluations?point_id=${encodeURIComponent(pointId)}&date=${encodeURIComponent(evalDate)}&limit=40`),
-    ]);
-    if (ctx.isStale && ctx.isStale()) return;
-
-    let ensembleData = cmp;
-    const evaluations = evalRes.evaluations || [];
-    const em = ensembleData.ensemble?.metrics || {};
-    const primaryTarget = ensembleData.primary_target || (domain === "weather" ? "wind_speed_mps" : domain === "load" ? "load_kw" : "renewable_power_kw");
-
-    U().renderKpiStrip([
-      { label: "MAE", value: num(em.mae, 3), tone: "ok" },
-      { label: "RMSE", value: num(em.rmse, 3) },
-      { label: "BIAS", value: num(em.bias, 3) },
-      { label: "R²", value: em.r2 != null ? num(em.r2, 3) : "—", tone: "ok" },
-      { label: "合格率", value: em.pass_rate != null ? `${num(em.pass_rate, 1)}%` : "—", tone: "ok" },
-    ]);
+    if (!state.evalDate) state.evalDate = fallbackDay;
 
     const domMeta = ctx.domainMeta || state.domainMeta(domain);
     const searchKey = `eval:${domain}`;
@@ -218,14 +196,14 @@
           domain,
           domainMeta: domMeta,
           points: domPts,
-          selectedId: pointId,
+          selectedId: state.selectedPoint,
           keyword: prevKw,
         })}
         <div class="points-main-col">
           <div class="dash-grid-sub">
             <section class="panel">
               <div class="panel-head">
-                <h2>${esc(pt?.id || pointId)} · 多模型对比</h2>
+                <h2 id="evalMainTitle">${esc(state.selectedPoint)} · 多模型对比</h2>
                 <div class="panel-head-actions" style="flex-wrap:nowrap">
                   <div class="seg-group" id="evalModeSeg">
                     <button type="button" class="seg-btn active" data-em="curves">曲线</button>
@@ -274,7 +252,7 @@
                   <svg class="chart-svg" id="evalDiagSvg"></svg>
                 </div>
                 <div class="sub-card-box" style="flex:0.65 1 0">
-                  <h3><span>集成合格率</span><span class="num">R² ${num(em.r2, 3)}</span></h3>
+                  <h3><span>集成合格率</span><span class="num" id="evalGaugeR2">R² —</span></h3>
                   <svg class="chart-svg" id="evalGaugeSvg"></svg>
                 </div>
               </div>
@@ -290,23 +268,7 @@
               <div class="table-wrap">
                 <table class="data-table">
                   <thead><tr><th>运行编号</th><th>周期</th><th class="num">MAE</th><th class="num">RMSE</th><th>状态</th><th>操作</th></tr></thead>
-                  <tbody>
-                    ${evaluations
-                      .map(
-                        (e) => {
-                          const hShort = e.horizon === "week_ahead" ? "周前 7d" : e.horizon === "ultrashort" ? "日内 4h" : "日前 24h";
-                          return `<tr title="${esc(e.run_id)} · 样本 ${e.sample_count ?? 0}">
-                          <td class="num">${esc(String(e.run_id || "").slice(-11))}</td>
-                          <td>${esc(hShort)}</td>
-                          <td class="num">${e.mae != null ? num(e.mae, 2) : "—"}</td>
-                          <td class="num">${e.rmse != null ? num(e.rmse, 2) : "—"}</td>
-                          <td>${U().statusPill(e.status)}</td>
-                          <td><button type="button" class="btn-link" data-reval="${esc(e.run_id)}">重评</button></td>
-                        </tr>`;
-                        }
-                      )
-                      .join("") || `<tr><td colspan="6" class="empty-cell">${esc(t("empty.noData"))}</td></tr>`}
-                  </tbody>
+                  <tbody id="evalHistoryTbody"></tbody>
                 </table>
               </div>
             </section>
@@ -315,26 +277,34 @@
       </div>
     `;
 
-    PT().bindSingleSelectTreeShell({
-      idPrefix: "eval",
-      domain,
-      points: domPts,
-      selectedId: pointId,
-      searchStoreKey: searchKey,
-      state,
-      onSelect: () => renderEvaluationWork(ctx),
-    });
-
+    let ensembleData = { models: [], ensemble: { metrics: {}, series: [] }, has_data: false };
     let chartMode = "curves";
     let diagMode = "scatter";
+    let evalLoadSeq = 0;
 
     function draw() {
       const p = C().palette();
       const models = ensembleData.models || [];
       const ens = ensembleData.ensemble || {};
+      const em = ens.metrics || {};
       const hasData = Boolean(ensembleData.has_data && models.length);
       const availMax = ensembleData.available_date_range?.obs_max_date || ensembleData.available_date_range?.max_date || "";
+      const evalDate = state.evalDate || fallbackDay;
+      const horizon = state.activeHorizon || "day_ahead";
+      const primaryTarget = ensembleData.primary_target || (domain === "weather" ? "wind_speed_mps" : domain === "load" ? "load_kw" : "renewable_power_kw");
       const mColors = [p.c1, p.c5, p.c2, p.c6];
+
+      U().renderKpiStrip([
+        { label: "MAE", value: num(em.mae, 3), tone: "ok" },
+        { label: "RMSE", value: num(em.rmse, 3) },
+        { label: "BIAS", value: num(em.bias, 3) },
+        { label: "R²", value: em.r2 != null ? num(em.r2, 3) : "—", tone: "ok" },
+        { label: "合格率", value: em.pass_rate != null ? `${num(em.pass_rate, 1)}%` : "—", tone: "ok" },
+      ]);
+      const r2Lbl = document.getElementById("evalGaugeR2");
+      if (r2Lbl) r2Lbl.textContent = `R² ${num(em.r2, 3)}`;
+      const titleEl = document.getElementById("evalMainTitle");
+      if (titleEl) titleEl.textContent = `${state.selectedPoint} · 多模型对比`;
 
       const autoBtn = document.getElementById("evalAutoWBtn");
       const applyBtn = document.getElementById("evalApplyWBtn");
@@ -344,43 +314,41 @@
       if (pubBtn) pubBtn.disabled = !hasData;
 
       const tbodyEl = document.getElementById("evalModelsTbody");
-      if (!hasData) {
-        tbodyEl.innerHTML = `<tr><td colspan="6" class="empty-cell">
-          <span>数据库在 ${esc(evalDate)} 暂无可验证实测数据</span>
-          ${availMax ? ` <button type="button" class="btn-link" id="evalJumpDbBtn" style="margin-left:8px">库内最新 ${esc(availMax)} →</button>` : ""}
-        </td></tr>`;
-        document.getElementById("evalJumpDbBtn")?.addEventListener("click", () => {
-          state.evalDate = availMax;
-          const dateInp = document.getElementById("ctxEvalDate");
-          if (dateInp) {
-            dateInp.value = availMax;
-            dateInp.dispatchEvent(new Event("change", { bubbles: true }));
-          } else {
-            renderEvaluationWork(ctx);
-          }
-        });
-      } else {
-        tbodyEl.innerHTML =
-          models
-            .map(
-              (m) => `<tr title="BIAS ${num(m.metrics?.bias, 3)}">
-                <td><b>${esc(m.name)}</b></td>
-                <td class="num">${num(m.metrics?.mae, 3)}</td>
-                <td class="num">${num(m.metrics?.rmse, 3)}</td>
-                <td class="num">${num(m.metrics?.r2, 3)}</td>
-                <td class="num">${m.metrics?.pass_rate != null ? `${num(m.metrics.pass_rate, 1)}%` : "—"}</td>
-                <td class="cell-inline-host"><input type="number" step="0.01" min="0" max="1" class="cell-inline-control num" data-ws="${esc(m.strategy)}" value="${Number(m.weight || 0).toFixed(2)}"></td>
-              </tr>`
-            )
-            .join("") +
-          `<tr class="selected" title="BIAS ${num(ens.metrics?.bias, 3)}">
-            <td><b>★ ${esc(ens.name || "多模型加权集成")}</b></td>
-            <td class="num"><b>${num(ens.metrics?.mae, 3)}</b></td>
-            <td class="num"><b>${num(ens.metrics?.rmse, 3)}</b></td>
-            <td class="num"><b>${num(ens.metrics?.r2, 3)}</b></td>
-            <td class="num"><b>${ens.metrics?.pass_rate != null ? `${num(ens.metrics.pass_rate, 1)}%` : "—"}</b></td>
-            <td class="num"><b>1.00</b></td>
-          </tr>`;
+      if (tbodyEl) {
+        if (!hasData) {
+          tbodyEl.innerHTML = `<tr><td colspan="6" class="empty-cell">
+            <span>数据库在 ${esc(evalDate)} 暂无可验证实测数据</span>
+            ${availMax ? ` <button type="button" class="btn-link" id="evalJumpDbBtn" style="margin-left:8px">库内最新 ${esc(availMax)} →</button>` : ""}
+          </td></tr>`;
+          document.getElementById("evalJumpDbBtn")?.addEventListener("click", () => {
+            state.evalDate = availMax;
+            const dateInp = document.getElementById("ctxEvalDate");
+            if (dateInp) dateInp.value = availMax;
+            refreshEvalData();
+          });
+        } else {
+          tbodyEl.innerHTML =
+            models
+              .map(
+                (m) => `<tr title="BIAS ${num(m.metrics?.bias, 3)}">
+                  <td><b>${esc(m.name)}</b></td>
+                  <td class="num">${num(m.metrics?.mae, 3)}</td>
+                  <td class="num">${num(m.metrics?.rmse, 3)}</td>
+                  <td class="num">${num(m.metrics?.r2, 3)}</td>
+                  <td class="num">${m.metrics?.pass_rate != null ? `${num(m.metrics.pass_rate, 1)}%` : "—"}</td>
+                  <td class="cell-inline-host"><input type="number" step="0.01" min="0" max="1" class="cell-inline-control num" data-ws="${esc(m.strategy)}" value="${Number(m.weight || 0).toFixed(2)}"></td>
+                </tr>`
+              )
+              .join("") +
+            `<tr class="selected" title="BIAS ${num(em.bias, 3)}">
+              <td><b>★ ${esc(ens.name || "多模型加权集成")}</b></td>
+              <td class="num"><b>${num(em.mae, 3)}</b></td>
+              <td class="num"><b>${num(em.rmse, 3)}</b></td>
+              <td class="num"><b>${num(em.r2, 3)}</b></td>
+              <td class="num"><b>${em.pass_rate != null ? `${num(em.pass_rate, 1)}%` : "—"}</b></td>
+              <td class="num"><b>1.00</b></td>
+            </tr>`;
+        }
       }
 
       const svg = document.getElementById("evalMainSvg");
@@ -399,36 +367,87 @@
               { key: "ensemble", label: "★ 加权平均集成", unit: "", color: p.ok, width: 2.8, area: true },
             ]
           : [];
-        leg.innerHTML = specs.map((s) => `<span class="chart-legend-item"><i class="legend-swatch ${s.dashed ? "dashed" : ""}" style="${s.dashed ? `color:${s.color}` : `background:${s.color}`}"></i>${esc(s.label)}</span>`).join("");
+        if (leg) leg.innerHTML = specs.map((s) => `<span class="chart-legend-item"><i class="legend-swatch ${s.dashed ? "dashed" : ""}" style="${s.dashed ? `color:${s.color}` : `background:${s.color}`}"></i>${esc(s.label)}</span>`).join("");
         C().renderLineChart(svg, merged, specs, { width: 880, height: 220, xAxisMode: horizon === "day_ahead" ? "day" : "auto", readoutEl: rdo });
       } else {
         const k = chartMode;
-        leg.innerHTML = `<span class="chart-legend-item">单模型 vs 加权平均 ${k.toUpperCase()}（越低越优）</span>`;
-        rdo.textContent = hasData ? `集成 ${k.toUpperCase()}: ${num(ens.metrics?.[k], 3)}` : "—";
+        if (leg) leg.innerHTML = `<span class="chart-legend-item">单模型 vs 加权平均 ${k.toUpperCase()}（越低越优）</span>`;
+        if (rdo) rdo.textContent = hasData ? `集成 ${k.toUpperCase()}: ${num(em[k], 3)}` : "—";
         C().renderCompareBars(
           svg,
           hasData
             ? [
                 ...models.map((m) => ({ label: m.name, value: m.metrics?.[k] || 0 })),
-                { label: "★ 加权平均集成", value: ens.metrics?.[k] || 0, highlight: true },
+                { label: "★ 加权平均集成", value: em[k] || 0, highlight: true },
               ]
             : [],
           { width: 880, height: 220, digits: 3 }
         );
       }
 
-      C().renderGauge(document.getElementById("evalGaugeSvg"), ens.metrics?.pass_rate ?? null, { unit: "%", label: "合格率", color: p.ok });
+      C().renderGauge(document.getElementById("evalGaugeSvg"), em.pass_rate ?? null, { unit: "%", label: "合格率", color: p.ok });
       const scatter = ensembleData.validation_scatter || [];
       if (diagMode === "scatter") {
-        document.getElementById("evalDiagTitle").textContent = "预测 vs 实测相关性 (y=x)";
+        const dt = document.getElementById("evalDiagTitle");
+        if (dt) dt.textContent = "预测 vs 实测相关性 (y=x)";
         C().renderScatterChart(document.getElementById("evalDiagSvg"), scatter, { width: 360, height: 195 });
       } else {
-        document.getElementById("evalDiagTitle").textContent = "正负残差分布 (预测 - 实测)";
+        const dt = document.getElementById("evalDiagTitle");
+        if (dt) dt.textContent = "正负残差分布 (预测 - 实测)";
         C().renderResidualBarChart(document.getElementById("evalDiagSvg"), scatter, { width: 360, height: 195 });
       }
     }
 
-    draw();
+    async function refreshEvalData() {
+      const mySeq = ++evalLoadSeq;
+      const pointId = state.selectedPoint;
+      const horizon = state.activeHorizon || "day_ahead";
+      const evalDate = state.evalDate || fallbackDay;
+      const [cmp, evalRes] = await Promise.all([
+        api.post("/api/ensemble/compare", { point_id: pointId, horizon, domain, target_date: evalDate }),
+        api.get(`/api/evaluations?point_id=${encodeURIComponent(pointId)}&date=${encodeURIComponent(evalDate)}&limit=40`),
+      ]);
+      if ((ctx.isStale && ctx.isStale()) || mySeq !== evalLoadSeq) return;
+
+      ensembleData = cmp;
+      const evaluations = evalRes.evaluations || [];
+      const histTbody = document.getElementById("evalHistoryTbody");
+      if (histTbody) {
+        histTbody.innerHTML =
+          evaluations
+            .map((e) => {
+              const hShort = e.horizon === "week_ahead" ? "周前 7d" : e.horizon === "ultrashort" ? "日内 4h" : "日前 24h";
+              return `<tr title="${esc(e.run_id)} · 样本 ${e.sample_count ?? 0}">
+                <td class="num">${esc(String(e.run_id || "").slice(-11))}</td>
+                <td>${esc(hShort)}</td>
+                <td class="num">${e.mae != null ? num(e.mae, 2) : "—"}</td>
+                <td class="num">${e.rmse != null ? num(e.rmse, 2) : "—"}</td>
+                <td>${U().statusPill(e.status)}</td>
+                <td><button type="button" class="btn-link" data-reval="${esc(e.run_id)}">重评</button></td>
+              </tr>`;
+            })
+            .join("") || `<tr><td colspan="6" class="empty-cell">${esc(t("empty.noData"))}</td></tr>`;
+
+        histTbody.querySelectorAll("[data-reval]").forEach((b) =>
+          b.addEventListener("click", async () => {
+            await api.post("/api/evaluate", { run_id: b.dataset.reval });
+            ctx.toast(`已重新评价 ${b.dataset.reval}`, "ok");
+            refreshEvalData();
+          })
+        );
+      }
+      draw();
+    }
+
+    PT().bindSingleSelectTreeShell({
+      idPrefix: "eval",
+      domain,
+      points: domPts,
+      selectedId: state.selectedPoint,
+      searchStoreKey: searchKey,
+      state,
+      onSelect: () => refreshEvalData(),
+    });
 
     const readWeights = () => {
       const w = {};
@@ -446,36 +465,35 @@
       stage.querySelectorAll("#evalDiagSeg [data-dg]").forEach((x) => x.classList.toggle("active", x === b));
       draw();
     }));
-    document.getElementById("evalAutoWBtn").addEventListener("click", async () => {
-      ensembleData = await api.post("/api/ensemble/compare", { point_id: pointId, horizon, domain, target_date: evalDate, save_weights: true });
+    document.getElementById("evalAutoWBtn")?.addEventListener("click", async () => {
+      ensembleData = await api.post("/api/ensemble/compare", { point_id: state.selectedPoint, horizon: state.activeHorizon || "day_ahead", domain, target_date: state.evalDate || fallbackDay, save_weights: true });
       draw();
       ctx.toast("已按验证集 1/RMSE 自动定权", "ok");
     });
-    document.getElementById("evalApplyWBtn").addEventListener("click", async () => {
-      ensembleData = await api.post("/api/ensemble/compare", { point_id: pointId, horizon, domain, target_date: evalDate, weights: readWeights(), save_weights: true });
+    document.getElementById("evalApplyWBtn")?.addEventListener("click", async () => {
+      ensembleData = await api.post("/api/ensemble/compare", { point_id: state.selectedPoint, horizon: state.activeHorizon || "day_ahead", domain, target_date: state.evalDate || fallbackDay, weights: readWeights(), save_weights: true });
       draw();
       ctx.toast("自定义加权权重已生效", "ok");
     });
-    document.getElementById("evalPublishBtn").addEventListener("click", async (e) => {
-      e.currentTarget.disabled = true;
+    document.getElementById("evalPublishBtn")?.addEventListener("click", async (e) => {
+      const btn = e.currentTarget;
+      if (btn) btn.disabled = true;
       try {
-        const res = await api.post("/api/ensemble/compare", { point_id: pointId, horizon, domain, target_date: evalDate, weights: readWeights(), save_weights: true, publish_ensemble: true });
+        const res = await api.post("/api/ensemble/compare", { point_id: state.selectedPoint, horizon: state.activeHorizon || "day_ahead", domain, target_date: state.evalDate || fallbackDay, weights: readWeights(), save_weights: true, publish_ensemble: true });
         ensembleData = res;
         draw();
         ctx.toast(`已发布加权平均输出 (${res.published_run_id})`, "ok");
       } catch (err) { ctx.toast(err.message, "error"); }
-      finally { e.currentTarget.disabled = false; }
+      finally { if (btn) btn.disabled = !Boolean(ensembleData.has_data && (ensembleData.models || []).length); }
     });
     document.getElementById("evalPendingBtn")?.addEventListener("click", async () => {
       const res = await api.post("/api/evaluate-pending", { limit: 200 });
       ctx.toast(`已刷新：完成 ${res.completed} 条，待实测 ${res.pending} 条`, "ok");
-      await renderEvaluationWork(ctx);
+      refreshEvalData();
     });
-    stage.querySelectorAll("[data-reval]").forEach((b) => b.addEventListener("click", async () => {
-      await api.post("/api/evaluate", { run_id: b.dataset.reval });
-      ctx.toast(`已重新评价 ${b.dataset.reval}`, "ok");
-      await renderEvaluationWork(ctx);
-    }));
+
+    ctx.setContextChangeHandler?.(refreshEvalData);
+    await refreshEvalData();
   }
 
   /* ==================== 3. 参数配置（全局预测策略 & SQLite 数据仓，零重复 NWP 配置） ==================== */

@@ -145,13 +145,14 @@
     });
     document.getElementById("modalCancelBtn").addEventListener("click", closeModal);
     document.getElementById("modalDangerOkBtn").addEventListener("click", async (e) => {
-      e.currentTarget.disabled = true;
+      const btn = e.currentTarget;
+      if (btn) btn.disabled = true;
       try {
         await onConfirm();
         closeModal();
       } catch (err) {
         toast(err.message, "error");
-        e.currentTarget.disabled = false;
+        if (btn) btn.disabled = false;
       }
     });
   }
@@ -507,30 +508,44 @@
       </select>`
         : "");
 
+    const notifyContextChange = () => {
+      if (typeof state._onContextChange === "function") {
+        state._onContextChange();
+      } else {
+        renderCurrentRoute();
+      }
+    };
+
     ctrlEl.querySelectorAll("[data-ctx-h]").forEach((btn) => {
       btn.addEventListener("click", () => {
+        if (state.activeHorizon === btn.dataset.ctxH) return;
         state.activeHorizon = btn.dataset.ctxH;
-        renderCurrentRoute();
+        ctrlEl.querySelectorAll("[data-ctx-h]").forEach((b) => b.classList.toggle("active", b.dataset.ctxH === state.activeHorizon));
+        notifyContextChange();
       });
     });
     document.getElementById("ctxEvalDate")?.addEventListener("change", (e) => {
-      if (e.target.value) {
+      if (e.target.value && e.target.value !== state.evalDate) {
         state.evalDate = e.target.value;
-        renderCurrentRoute();
+        notifyContextChange();
       }
     });
     document.getElementById("ctxEvalDatePrev")?.addEventListener("click", () => {
       state.evalDate = shiftIsoDay(state.evalDate, -1);
-      renderCurrentRoute();
+      const inp = document.getElementById("ctxEvalDate");
+      if (inp) inp.value = state.evalDate;
+      notifyContextChange();
     });
     document.getElementById("ctxEvalDateNext")?.addEventListener("click", () => {
       state.evalDate = shiftIsoDay(state.evalDate, 1);
-      renderCurrentRoute();
+      const inp = document.getElementById("ctxEvalDate");
+      if (inp) inp.value = state.evalDate;
+      notifyContextChange();
     });
     document.getElementById("ctxPointSelect")?.addEventListener("change", (e) => {
       state.selectedPoint = e.target.value;
       state.selectedPointByDomain[state.activeDomain] = state.selectedPoint;
-      renderCurrentRoute();
+      notifyContextChange();
     });
   }
 
@@ -551,6 +566,7 @@
 
   async function renderCurrentRoute() {
     const seq = ++renderSeq;
+    state._onContextChange = null;
     const route = R().resolveRoute(location.pathname, location.search);
     state.currentRoute = route;
     state.ensureDomainPoint();
@@ -577,6 +593,7 @@
       confirmDanger,
       openPointModal,
       openScheduleModal,
+      setContextChangeHandler: (fn) => { if (seq === renderSeq) state._onContextChange = fn; },
       isStale: () => seq !== renderSeq,
     };
 

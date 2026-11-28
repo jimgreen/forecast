@@ -452,7 +452,8 @@
         });
       });
       document.getElementById("wxNwpFetchBtn")?.addEventListener("click", async (e) => {
-        e.currentTarget.disabled = true;
+        const btn = e.currentTarget;
+        if (btn) btn.disabled = true;
         try {
           await api.post("/api/nwp-fetch", { point_id: pointId, horizon: dsState.horizon });
           toast("已拉取最新多源 NWP 并入库 weather.db", "ok");
@@ -460,7 +461,7 @@
         } catch (err) {
           toast(err.message, "error");
         } finally {
-          e.currentTarget.disabled = false;
+          if (btn) btn.disabled = false;
         }
       });
     } else {
