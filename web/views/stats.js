@@ -266,10 +266,13 @@
 
   /* ==================== 2. 统计分析 · 按日/月/年操作台 (/stats) ==================== */
   async function renderStatsWork(ctx) {
-    const { state, api } = ctx;
-    const pt = state.points.find((p) => p.id === state.selectedPoint) || state.points[0];
-    const pointId = pt?.id || "P001";
-    const metricChoices = METRICS_BY_DOMAIN[pt?.domain || "mixed"] || METRICS_BY_DOMAIN.mixed;
+    const { state, api, domain } = ctx;
+    const activeDom = domain || state.activeDomain || "renewable";
+    const domPts = state.pointsForDomain(activeDom);
+    const pt = domPts.find((p) => p.id === state.selectedPoint) || domPts[0] || state.points[0];
+    const pointId = pt?.id || (activeDom === "weather" ? "P008" : "P001");
+    state.selectedPoint = pointId;
+    const metricChoices = METRICS_BY_DOMAIN[activeDom] || METRICS_BY_DOMAIN.renewable;
     if (!metricChoices.some((m) => m.id === statsState.metric)) {
       statsState.metric = metricChoices[0].id;
     }

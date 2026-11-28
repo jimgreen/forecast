@@ -175,9 +175,11 @@
   /* ==================== 2. 预测评价 · 多模型定权集成操作台 (/evaluation) ==================== */
   async function renderEvaluationWork(ctx) {
     const { state, api } = ctx;
-    const pt = state.points.find((p) => p.id === state.selectedPoint) || state.points[0];
-    const pointId = pt?.id || "P001";
-    const domain = domainOfPoint(pt);
+    const domain = ctx.domain || state.activeDomain || "renewable";
+    const domPts = state.pointsForDomain(domain);
+    const pt = domPts.find((p) => p.id === state.selectedPoint) || domPts[0] || state.points[0];
+    const pointId = pt?.id || (domain === "weather" ? "P008" : "P001");
+    state.selectedPoint = pointId;
     const horizon = state.activeHorizon || "day_ahead";
 
     const [cmp, evalRes] = await Promise.all([
@@ -262,14 +264,8 @@
 
         <section class="panel">
           <div class="panel-head">
-            <h2>历史运行评价 & 一键滚动修正</h2>
+            <h2>历史运行评价记录</h2>
             <div class="panel-head-actions">
-              <select id="evalRollWin" class="ctrl">
-                <option value="96">96点 (1天)</option>
-                <option value="288">288点 (3天)</option>
-                <option value="672" selected>672点 (7天)</option>
-              </select>
-              <button type="button" class="btn btn-primary" id="evalRollBtn">↻ 滚动修正</button>
               <button type="button" class="btn" id="evalPendingBtn">刷新待评</button>
             </div>
           </div>
@@ -409,17 +405,7 @@
       } catch (err) { ctx.toast(err.message, "error"); }
       finally { e.currentTarget.disabled = false; }
     });
-    document.getElementById("evalRollBtn").addEventListener("click", async (e) => {
-      e.currentTarget.disabled = true;
-      try {
-        const win = Number(document.getElementById("evalRollWin").value || 672);
-        await api.post("/api/model-update", { point_id: pointId, target_kind: domain === "weather" ? "weather" : "energy", horizon, window_size: win, strategy: "hybrid_ridge" });
-        ctx.toast(`滚动修正已完成 (窗口 ${win} 点)`, "ok");
-        await renderEvaluationWork(ctx);
-      } catch (err) { ctx.toast(err.message, "error"); }
-      finally { e.currentTarget.disabled = false; }
-    });
-    document.getElementById("evalPendingBtn").addEventListener("click", async () => {
+    document.getElementById("evalPendingBtn")?.addEventListener("click", async () => {
       const res = await api.post("/api/evaluate-pending", { limit: 200 });
       ctx.toast(`已刷新：完成 ${res.completed} 条，待实测 ${res.pending} 条`, "ok");
       await renderEvaluationWork(ctx);

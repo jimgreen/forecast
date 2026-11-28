@@ -5,7 +5,7 @@
   <meta name="google" content="notranslate">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>南极考察站高比例新能源预测平台 · FORECAST</title>
-  <meta name="description" content="面向南极考察站周前、日前、日内调度的气象、新能源与负荷预测一体化平台">
+  <meta name="description" content="面向南极考察站的气象预测、新能源预测、负荷预测三域解耦独立预测平台">
   <link rel="stylesheet" href="/web/shared/ui-theme.css">
   <link rel="stylesheet" href="/web/portal/portal.css">
   <script defer src="/web/shared/ui-i18n.js"></script>
@@ -22,10 +22,10 @@
   <script defer src="/web/views/eval-admin.js"></script>
   <script defer src="/web/portal/app.js"></script>
 </head>
-<body class="workbench view-home">
+<body class="workbench view-home" data-domain="renewable">
   <a class="workbench-skip" href="#workbenchContent">跳到页面内容</a>
 
-  <!-- SCADA 同款南极秦岭站全屏实景底图与星舰全息舷窗叠层 -->
+  <!-- 南极秦岭站氛围融合底幕 -->
   <div class="cockpit-backdrop" id="cockpitBackdrop" aria-hidden="true">
     <img class="cockpit-bg-img" src="/web/assets/qinling-hero.jpg" alt="" draggable="false">
     <div class="cockpit-vignette"></div>
@@ -38,7 +38,7 @@
     <div class="cockpit-corner br"></div>
   </div>
 
-  <!-- 三段式星舰主桥顶栏 -->
+  <!-- 顶栏：品牌状态 | 三域硬隔离切换器 | 精简工具 -->
   <header class="workbench-topbar">
     <div class="topbar-left">
       <button type="button" class="icon-btn" id="sidebarVisBtn" title="显示/隐藏左侧目录 (B)" aria-label="显示或隐藏左侧目录">
@@ -48,27 +48,29 @@
         <span class="brand-icon" aria-hidden="true">F</span>
         <div class="brand-titles">
           <span class="brand-tag" data-i18n="app.brand">FORECAST</span>
-          <small>qinling · ai</small>
+          <small>qinling · rtdb</small>
         </div>
       </a>
       <span id="connStatus" class="conn-status" role="status" data-i18n="ui.checking">连接中</span>
-      <nav class="breadcrumb" id="breadcrumb" aria-label="面包屑导航"></nav>
+      <nav class="breadcrumb" id="breadcrumb" aria-label="当前位置"></nav>
     </div>
 
     <div class="bridge-crest">
-      <span class="crest-wing left" aria-hidden="true"></span>
-      <strong data-i18n="app.subtitle">南极考察站高比例新能源预测平台</strong>
-      <span class="crest-wing right" aria-hidden="true"></span>
+      <div class="domain-switcher" id="globalDomainSwitcher" role="tablist" aria-label="预测业务域切换">
+        <button type="button" class="dom-tab" data-domain-switch="weather" role="tab" aria-selected="false">
+          <i class="dom-dot weather"></i><span>气象预测</span>
+        </button>
+        <button type="button" class="dom-tab active" data-domain-switch="renewable" role="tab" aria-selected="true">
+          <i class="dom-dot renewable"></i><span>新能源预测</span>
+        </button>
+        <button type="button" class="dom-tab" data-domain-switch="load" role="tab" aria-selected="false">
+          <i class="dom-dot load"></i><span>负荷预测</span>
+        </button>
+      </div>
     </div>
 
     <div class="header-tools">
       <span id="polarBadge" class="polar-badge" title="南极秦岭站 · 罗斯海恩克斯堡岛">74°56'S</span>
-      <button type="button" class="icon-btn" id="cmdPaletteBtn" title="快捷速达 (Ctrl+K)" aria-label="快捷速达">
-        <svg class="ui-nav-icon" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
-      </button>
-      <button type="button" class="icon-btn" id="screenTourBtn" data-i18n-title="ui.tour" title="大屏巡检轮播" aria-label="大屏巡检轮播">
-        <svg class="ui-nav-icon" viewBox="0 0 24 24"><polygon points="5 3 19 12 5 21 5 3"/></svg>
-      </button>
       <button type="button" class="icon-btn" id="globalRefreshBtn" data-i18n-title="ui.refresh" title="刷新" aria-label="刷新">
         <svg class="ui-nav-icon" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
       </button>
@@ -85,7 +87,7 @@
     </div>
   </header>
 
-  <!-- SCADA 同款 14 套双色风格预览 + 三语快选浮层 -->
+  <!-- 14 套主题 + 三语切换浮层 -->
   <div class="ui-prefs-popover" id="uiPrefsPopover" hidden>
     <div class="ui-prefs-row">
       <span class="ui-prefs-lbl" data-i18n="ui.lang.label">界面语言</span>
@@ -102,22 +104,22 @@
     <div id="uiThemeSwatchGrid"></div>
   </div>
 
-  <!-- 主体骨架：SCADA 悬浮/内嵌双模式左栏 + 全屏主视口 -->
+  <!-- 主体骨架：固定/悬浮两用左栏 + 主视口 -->
   <div class="workbench-shell" id="workbenchShell">
     <aside class="workbench-sidebar" id="workbenchSidebar" aria-label="功能目录">
       <div class="sidebar-toolbar">
-        <span class="sidebar-mode-tag" id="sidebarModeTag">悬浮</span>
+        <span class="sidebar-mode-tag" id="sidebarModeTag">内嵌</span>
         <div class="sidebar-toolbar-btns">
-          <button type="button" class="sidebar-mini-btn" id="sidebarModeBtn" title="切换悬浮 / 内嵌模式">内嵌</button>
+          <button type="button" class="sidebar-mini-btn" id="sidebarModeBtn" title="切换悬浮 / 内嵌模式">悬浮</button>
           <button type="button" class="sidebar-mini-btn" id="sidebarHideBtn" title="隐藏左侧目录 (B)">隐藏</button>
         </div>
       </div>
       <nav class="sidebar-nav" id="sidebarNav" aria-label="主导航"></nav>
       <div class="sidebar-health" id="sidebarHealth">
-        <div class="sh-row"><span>新能源</span><strong id="shRen">-- kW</strong></div>
-        <div class="sh-row"><span>实时负荷</span><strong id="shLoad">-- kW</strong></div>
-        <div class="sh-row"><span>综合合格率</span><strong id="shPass" style="color:var(--ok)">--%</strong></div>
-        <div class="sh-row"><span>风速 / 风寒</span><strong id="shWx">-- m/s</strong></div>
+        <div class="sh-row"><span>当前域</span><strong id="shDomain">新能源预测</strong></div>
+        <div class="sh-row"><span>数据库</span><strong id="shDb">renewgen.db</strong></div>
+        <div class="sh-row"><span id="shPrimaryLbl">实时出力</span><strong id="shPrimaryVal" style="color:var(--ok)">--</strong></div>
+        <div class="sh-row"><span>合格率</span><strong id="shPass" style="color:var(--accent)">--%</strong></div>
       </div>
     </aside>
 

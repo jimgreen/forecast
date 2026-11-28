@@ -103,7 +103,52 @@
   }
 
   /**
-   * 渲染多曲线交互折线图（带十字准星、键盘 ←/→ 逐点读数、主题自适应、可选面积柔填充及虚线）
+   * 生成平滑单调贝塞尔路径（支持含空值的分段曲线，防过冲不失真）
+   */
+  function buildSeriesPath(points, smooth = false) {
+    if (!points.length) return "";
+    const segments = [];
+    let cur = [];
+    for (const pt of points) {
+      if (pt) cur.push(pt);
+      else if (cur.length) { segments.push(cur); cur = []; }
+    }
+    if (cur.length) segments.push(cur);
+    let d = "";
+    for (const seg of segments) {
+      if (seg.length === 1) {
+        d += `M ${seg[0][0].toFixed(2)} ${seg[0][1].toFixed(2)} `;
+        continue;
+      }
+      d += `M ${seg[0][0].toFixed(2)} ${seg[0][1].toFixed(2)} `;
+      if (!smooth || seg.length < 3) {
+        for (let i = 1; i < seg.length; i++) {
+          d += `L ${seg[i][0].toFixed(2)} ${seg[i][1].toFixed(2)} `;
+        }
+        continue;
+      }
+      for (let i = 0; i < seg.length - 1; i++) {
+        const p0 = seg[Math.max(0, i - 1)];
+        const p1 = seg[i];
+        const p2 = seg[i + 1];
+        const p3 = seg[Math.min(seg.length - 1, i + 2)];
+        const dx = p2[0] - p1[0];
+        const cp1x = p1[0] + dx / 3;
+        const cp2x = p2[0] - dx / 3;
+        const m1 = (p2[1] - p0[1]) / 6;
+        const m2 = (p3[1] - p1[1]) / 6;
+        const lo = Math.min(p1[1], p2[1]);
+        const hi = Math.max(p1[1], p2[1]);
+        const cp1y = Math.max(lo, Math.min(hi, p1[1] + m1));
+        const cp2y = Math.max(lo, Math.min(hi, p2[1] - m2));
+        d += `C ${cp1x.toFixed(2)} ${cp1y.toFixed(2)}, ${cp2x.toFixed(2)} ${cp2y.toFixed(2)}, ${p2[0].toFixed(2)} ${p2[1].toFixed(2)} `;
+      }
+    }
+    return d.trim();
+  }
+
+  /**
+   * 渲染多曲线交互折线图（支持单轴/双物理 Y 轴/归一化、平滑曲线、十字准星与键盘逐点读数）
    */
   function renderLineChart(svg, rows, specs, options = {}) {
     if (!svg) return;
@@ -112,7 +157,9 @@
       const box = forcedW && forcedH ? { width: forcedW, height: forcedH } : measureBox(svg, options.width || 920, options.height || 260);
       const width = box.width;
       const height = box.height;
-      const pad = { l: 54, r: 18, t: 22, b: 26 };
+      const dualAxis = Boolean(options.dualAxis) && specs.some((s) => s.axis === "right") && specs.some((s) => s.axis !== "right");
+      const smooth = Boolean(options.smooth);
+      const pad = { l: 52, r: dualAxis ? 52 : 18, t: 22, b: 26 };
       svg.replaceChildren();
       svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
       svg.onpointermove = svg.onclick = svg.onkeydown = null;
@@ -125,7 +172,7 @@
       }
 
       const units = new Set(specs.map((s) => s.unit || ""));
-      const normalized = options.normalize ?? units.size > 1;
+      const normalized = dualAxis ? false : (options.normalize ?? units.size > 1);
       const times = rows.map((r, i) => {
         const t = Date.parse(r.timestamp || r.timestamp_utc);
         return Number.isFinite(t) ? t : i * 900000;
@@ -134,37 +181,63 @@
       const tSpan = (times[times.length - 1] - t0) || 1;
       const xAt = (i) => pad.l + ((width - pad.l - pad.r) * (times[i] - t0)) / tSpan;
 
+      const computeRange = (targetSpecs, tightFlag) => {
+        const vals = rows.flatMap((r) => targetSpecs.map((s) => (r[s.key] == null || r[s.key] === "" ? NaN : Number(r[s.key])))).filter(Number.isFinite);
+        let lo = vals.length ? Math.min(...vals) : 0;
+        let hi = vals.length ? Math.max(...vals) : 1;
+        if (lo > 0 && !tightFlag) lo = 0;
+        if (Math.abs(hi - lo) < 1e-6) {
+          lo -= 1;
+          hi += 1;
+        } else {
+          const margin = (hi - lo) * 0.1;
+          hi += margin;
+          if (lo < 0 || tightFlag) lo -= margin;
+        }
+        return [lo, hi];
+      };
+
+      const leftSpecs = dualAxis ? specs.filter((s) => s.axis !== "right") : specs;
+      const rightSpecs = dualAxis ? specs.filter((s) => s.axis === "right") : [];
+
       let minY = 0;
       let maxY = 100;
-      let unitLabel = normalized ? "0–100% (归一化)" : (specs[0]?.unit || "");
+      let minR = 0;
+      let maxR = 100;
+      let unitLabel = normalized ? "0–100% (归一化)" : (leftSpecs[0]?.unit || specs[0]?.unit || "");
+      const rightUnitLabel = dualAxis ? (rightSpecs[0]?.unit || "") : "";
       if (!normalized) {
-        const vals = rows.flatMap((r) => specs.map((s) => Number(r[s.key]))).filter(Number.isFinite);
-        minY = vals.length ? Math.min(...vals) : 0;
-        maxY = vals.length ? Math.max(...vals) : 1;
-        if (minY > 0 && !options.tightY) minY = 0;
-        if (Math.abs(maxY - minY) < 1e-6) { minY -= 1; maxY += 1; }
-        else {
-          const margin = (maxY - minY) * 0.08;
-          maxY += margin;
-          if (minY < 0) minY -= margin;
+        [minY, maxY] = computeRange(leftSpecs, Boolean(options.tightY));
+        if (dualAxis) {
+          [minR, maxR] = computeRange(rightSpecs, options.rightTightY !== false);
         }
       }
 
       // 单位角标
       el(svg, "text", { x: pad.l, y: 14, fill: p.axis, "font-size": 11 }, unitLabel);
+      if (dualAxis && rightUnitLabel) {
+        const rColor = rightSpecs[0]?.color || p.c1;
+        el(svg, "text", { x: width - pad.r, y: 14, fill: rColor, "font-size": 11, "text-anchor": "end", "font-weight": 600 }, rightUnitLabel);
+      }
 
-      // 水平网格与 Y 轴刻度
+      // 水平网格与左右 Y 轴刻度
       const plotH = Math.max(24, height - pad.t - pad.b);
       const yTickSteps = plotH < 110 ? 3 : 4;
+      const leftDigits = normalized ? 0 : (maxY - minY < 5 ? 2 : 1);
+      const rightDigits = maxR - minR < 5 ? 2 : (maxR - minR >= 80 ? 0 : 1);
       for (let i = 0; i <= yTickSteps; i++) {
         const y = pad.t + (plotH * i) / yTickSteps;
         const v = maxY - ((maxY - minY) * i) / yTickSteps;
         el(svg, "line", { x1: pad.l, x2: width - pad.r, y1: y, y2: y, stroke: p.grid, "stroke-dasharray": "3 4" });
-        el(svg, "text", { x: pad.l - 7, y: y + 4, fill: p.axis, "font-size": 11, "text-anchor": "end", "font-family": "var(--font-mono)" }, fmtNum(v, normalized ? 0 : 1));
+        el(svg, "text", { x: pad.l - 7, y: y + 4, fill: p.axis, "font-size": 11, "text-anchor": "end", "font-family": "var(--font-mono)" }, fmtNum(v, leftDigits));
+        if (dualAxis) {
+          const rv = maxR - ((maxR - minR) * i) / yTickSteps;
+          el(svg, "text", { x: width - pad.r + 7, y: y + 4, fill: rightSpecs[0]?.color || p.axis, "font-size": 11, "text-anchor": "start", "font-family": "var(--font-mono)", opacity: 0.9 }, fmtNum(rv, rightDigits));
+        }
       }
 
       // X 轴时间刻度
-      const tickCount = width < 380 ? 3 : 4;
+      const tickCount = width < 380 ? 3 : 5;
       const tickIdx = [...new Set(Array.from({ length: tickCount }, (_, k) => Math.round(((rows.length - 1) * k) / (tickCount - 1))))];
       tickIdx.forEach((idx) => {
         const anchor = idx === 0 ? "start" : idx === rows.length - 1 ? "end" : "middle";
@@ -179,32 +252,37 @@
         const vals = rows.map((r) => (r[spec.key] == null || r[spec.key] === "" ? null : Number(r[spec.key])));
         const finite = vals.filter((v) => v !== null && Number.isFinite(v));
         if (!finite.length) return;
-        const low = normalized ? Math.min(...finite) : minY;
-        const high = normalized ? Math.max(...finite) : maxY;
+        const isRight = dualAxis && spec.axis === "right";
+        const low = normalized ? Math.min(...finite) : (isRight ? minR : minY);
+        const high = normalized ? Math.max(...finite) : (isRight ? maxR : maxY);
         const isFlatNorm = normalized && Math.abs(high - low) < 1e-9;
         const span = high - low || 1;
         const yOf = (v) => (isFlatNorm ? pad.t + plotH * 0.5 : pad.t + plotH * (1 - (v - low) / span));
         seriesY.push({ spec, color, vals, yOf });
 
-        let d = "";
-        vals.forEach((v, i) => {
-          if (v === null || !Number.isFinite(v)) return;
-          const cmd = i > 0 && vals[i - 1] !== null && Number.isFinite(vals[i - 1]) ? "L" : "M";
-          d += `${cmd} ${xAt(i).toFixed(2)} ${yOf(v).toFixed(2)} `;
-        });
+        const pts = vals.map((v, i) => (v !== null && Number.isFinite(v) ? [xAt(i), yOf(v)] : null));
+        const d = buildSeriesPath(pts, smooth);
 
         if ((specs.length === 1 || spec.area) && d) {
           const gradId = `area-${Math.random().toString(36).slice(2, 8)}`;
           const defs = el(svg, "defs");
           const grad = el(defs, "linearGradient", { id: gradId, x1: "0", y1: "0", x2: "0", y2: "1" });
-          el(grad, "stop", { offset: "0%", "stop-color": color, "stop-opacity": "0.18" });
+          el(grad, "stop", { offset: "0%", "stop-color": color, "stop-opacity": "0.20" });
           el(grad, "stop", { offset: "100%", "stop-color": color, "stop-opacity": "0.0" });
-          const firstIdx = vals.findIndex((v) => v !== null && Number.isFinite(v));
-          let lastIdx = vals.length - 1;
-          while (lastIdx >= 0 && (vals[lastIdx] === null || !Number.isFinite(vals[lastIdx]))) lastIdx--;
-          if (firstIdx >= 0 && lastIdx >= firstIdx) {
-            const areaD = `${d} L ${xAt(lastIdx).toFixed(2)} ${(height - pad.b).toFixed(2)} L ${xAt(firstIdx).toFixed(2)} ${(height - pad.b).toFixed(2)} Z`;
-            el(svg, "path", { d: areaD, fill: `url(#${gradId})`, stroke: "none" });
+          // 按连续有效分段绘制渐隐面积，防止缺失段拉伸断崖
+          let segStart = -1;
+          for (let i = 0; i <= pts.length; i++) {
+            if (i < pts.length && pts[i]) {
+              if (segStart < 0) segStart = i;
+            } else if (segStart >= 0) {
+              const segSlice = pts.slice(segStart, i);
+              if (segSlice.length >= 2) {
+                const segD = buildSeriesPath(segSlice, smooth);
+                const areaD = `${segD} L ${segSlice[segSlice.length - 1][0].toFixed(2)} ${(height - pad.b).toFixed(2)} L ${segSlice[0][0].toFixed(2)} ${(height - pad.b).toFixed(2)} Z`;
+                el(svg, "path", { d: areaD, fill: `url(#${gradId})`, stroke: "none" });
+              }
+              segStart = -1;
+            }
           }
         }
 
@@ -233,9 +311,12 @@
           } catch (_) { /* 兼容非渲染上下文 */ }
         }
 
-        if (finite.length === 1) {
-          const onlyIdx = vals.findIndex((v) => v !== null && Number.isFinite(v));
-          el(svg, "circle", { cx: xAt(onlyIdx), cy: yOf(vals[onlyIdx]), r: 4, fill: color });
+        // 若曲线提前截断（例如当日实时遥测仅到当前时刻），在最后一个有效点绘制发光端珠自然收口
+        let lastValidIdx = vals.length - 1;
+        while (lastValidIdx >= 0 && (vals[lastValidIdx] === null || !Number.isFinite(vals[lastValidIdx]))) lastValidIdx--;
+        if (lastValidIdx >= 0 && (finite.length === 1 || lastValidIdx < vals.length - 2)) {
+          el(svg, "circle", { cx: xAt(lastValidIdx), cy: yOf(vals[lastValidIdx]), r: 5.5, fill: color, "fill-opacity": 0.22 });
+          el(svg, "circle", { cx: xAt(lastValidIdx), cy: yOf(vals[lastValidIdx]), r: 3.1, fill: color, stroke: p.labelBg, "stroke-width": 1.3 });
         }
       });
 
@@ -317,7 +398,20 @@
           updateActive(active + (e.key === "ArrowLeft" ? -1 : 1), true);
         }
       };
-      updateActive(0, false);
+      // 默认定位到包含最多有效序列值的最后一个时刻，避免读数栏空显“—”
+      let defaultIdx = 0;
+      let bestCoverage = -1;
+      for (let i = 0; i < rows.length; i++) {
+        let cov = 0;
+        for (const s of seriesY) {
+          if (s.vals[i] !== null && Number.isFinite(s.vals[i])) cov++;
+        }
+        if (cov >= bestCoverage) {
+          bestCoverage = cov;
+          defaultIdx = i;
+        }
+      }
+      updateActive(defaultIdx, false);
     };
 
     const init = measureBox(svg, options.width || 920, options.height || 260);
@@ -440,8 +534,8 @@
       const fontSize = height / items.length < 18 ? 10.5 : 11.5;
       const maxLblW = Math.max(...items.map((it) => approxTextWidth(it.label, fontSize)));
       const maxValW = Math.max(...valTexts.map((v) => approxTextWidth(v, fontSize)));
-      const padL = Math.round(Math.max(88, Math.min(width * 0.34, maxLblW + 16)));
-      const padR = Math.round(Math.max(62, Math.min(width * 0.28, maxValW + 16)));
+      const padL = Math.round(Math.max(44, Math.min(width * 0.34, maxLblW + 14)));
+      const padR = Math.round(Math.max(56, Math.min(width * 0.44, maxValW + 16)));
       const pad = { l: padL, r: padR, t: 8, b: 8 };
 
       const maxV = Math.max(...items.map((it) => Number(it.value || 0)), 1e-6);
@@ -1037,6 +1131,7 @@
       svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
 
       const pts = (rows || [])
+        .filter((r) => r[xKey] != null && r[xKey] !== "" && r[yKey] != null && r[yKey] !== "")
         .map((r) => ({ x: Number(r[xKey]), y: Number(r[yKey]), ts: r.timestamp || r.timestamp_utc }))
         .filter((pt) => Number.isFinite(pt.x) && Number.isFinite(pt.y));
 
@@ -1049,10 +1144,27 @@
       let maxX = Math.max(...pts.map((pt) => pt.x));
       let minY = Math.min(...pts.map((pt) => pt.y));
       let maxY = Math.max(...pts.map((pt) => pt.y));
-      if (minX > 0 && options.xZeroBase !== false) minX = 0;
-      if (minY > 0) minY = 0;
-      if (Math.abs(maxX - minX) < 1e-6) { minX -= 1; maxX += 1; } else { maxX += (maxX - minX) * 0.08; }
-      if (Math.abs(maxY - minY) < 1e-6) { minY -= 1; maxY += 1; } else { maxY += (maxY - minY) * 0.1; }
+      // 默认按数据真实区间自适应居中缩放，彻底消除“全挤一角、大片死黑”问题
+      if (options.zeroBase === true) {
+        if (minX > 0) minX = 0;
+        if (minY > 0) minY = 0;
+      }
+      if (Math.abs(maxX - minX) < 1e-6) {
+        minX -= 1;
+        maxX += 1;
+      } else {
+        const padX = (maxX - minX) * 0.14;
+        minX -= padX;
+        maxX += padX;
+      }
+      if (Math.abs(maxY - minY) < 1e-6) {
+        minY -= 1;
+        maxY += 1;
+      } else {
+        const padY = (maxY - minY) * 0.16;
+        minY -= padY;
+        maxY += padY;
+      }
 
       const plotW = Math.max(40, width - pad.l - pad.r);
       const plotH = Math.max(30, height - pad.t - pad.b);
@@ -1089,20 +1201,37 @@
       const rVal = sxx > 1e-9 && syy > 1e-9 ? sxy / Math.sqrt(sxx * syy) : 0;
       const slope = sxx > 1e-9 ? sxy / sxx : 0;
       const intercept = meanY - slope * meanX;
+      const residuals = pts.map((pt) => pt.y - (slope * pt.x + intercept));
+      const sigma = Math.max(ySpanS * 0.06, Math.sqrt(residuals.reduce((a, b) => a + b * b, 0) / Math.max(1, pts.length)));
+
+      // 拟合置信包络带与均值十字基准
+      const fx1 = minX + xSpanS * 0.04;
+      const fx2 = maxX - xSpanS * 0.04;
+      const clampY = (v) => Math.max(minY, Math.min(maxY, v));
+      const fy1 = clampY(slope * fx1 + intercept);
+      const fy2 = clampY(slope * fx2 + intercept);
+      const bandPts = [
+        `${xOf(fx1).toFixed(1)},${yOf(clampY(fy1 + sigma)).toFixed(1)}`,
+        `${xOf(fx2).toFixed(1)},${yOf(clampY(fy2 + sigma)).toFixed(1)}`,
+        `${xOf(fx2).toFixed(1)},${yOf(clampY(fy2 - sigma)).toFixed(1)}`,
+        `${xOf(fx1).toFixed(1)},${yOf(clampY(fy1 - sigma)).toFixed(1)}`,
+      ].join(" ");
+      el(svg, "polygon", { points: bandPts, fill: color, "fill-opacity": 0.11, stroke: "none" });
+      el(svg, "line", { x1: xOf(meanX), x2: xOf(meanX), y1: pad.t, y2: height - pad.b, stroke: p.axis, "stroke-dasharray": "2 4", opacity: 0.35 });
+      el(svg, "line", { x1: pad.l, x2: width - pad.r, y1: yOf(meanY), y2: yOf(meanY), stroke: p.axis, "stroke-dasharray": "2 4", opacity: 0.35 });
 
       pts.forEach((pt) => {
-        const dot = el(svg, "circle", { cx: xOf(pt.x).toFixed(1), cy: yOf(pt.y).toFixed(1), r: 3.1, fill: color, "fill-opacity": 0.72, stroke: p.labelBg, "stroke-width": 0.6 });
+        const cx = xOf(pt.x).toFixed(1);
+        const cy = yOf(pt.y).toFixed(1);
+        el(svg, "circle", { cx, cy, r: 5.2, fill: color, "fill-opacity": 0.14 });
+        const dot = el(svg, "circle", { cx, cy, r: 3.1, fill: color, "fill-opacity": 0.82, stroke: p.labelBg, "stroke-width": 0.7 });
         el(dot, "title", {}, `${options.xLabel || xKey} ${fmtNum(pt.x, 2)} ${xUnit} → ${options.yLabel || yKey} ${fmtNum(pt.y, 2)} ${yUnit}`);
       });
 
-      const fx1 = minX;
-      const fx2 = maxX;
-      const fy1 = Math.max(minY, Math.min(maxY, slope * fx1 + intercept));
-      const fy2 = Math.max(minY, Math.min(maxY, slope * fx2 + intercept));
       el(svg, "line", {
         x1: xOf(fx1).toFixed(1), y1: yOf(fy1).toFixed(1),
         x2: xOf(fx2).toFixed(1), y2: yOf(fy2).toFixed(1),
-        stroke: p.warn, "stroke-width": 2, "stroke-dasharray": "5 3",
+        stroke: p.warn, "stroke-width": 1.9, "stroke-dasharray": "5 3",
       });
 
       el(svg, "text", { x: pad.l, y: 14, fill: p.axis, "font-size": 11 }, `${options.yLabel || yKey} (${yUnit}) vs ${options.xLabel || xKey} (${xUnit})`);
@@ -1116,22 +1245,25 @@
   }
 
   /**
-   * 渲染迷你卡片内嵌走势曲线（带柔和渐隐面积与末点光珠）
+   * 渲染迷你卡片内嵌走势曲线（平滑曲线 + 柔和渐隐面积；零波动时呈现克制基线态）
    */
   function sparklineSvg(values, colorVar = "var(--chart-c1)") {
     const nums = (values || []).map(Number).filter(Number.isFinite);
-    if (nums.length < 2) return `<svg class="mini-spark" viewBox="0 0 120 28"></svg>`;
+    if (nums.length < 2) return `<svg class="mini-spark" viewBox="0 0 120 26"></svg>`;
     const min = Math.min(...nums);
     const max = Math.max(...nums);
-    const span = max - min || 1;
+    const span = max - min;
+    if (span < 1e-6) {
+      return `<svg class="mini-spark" viewBox="0 0 120 26" preserveAspectRatio="none"><line x1="2" y1="14" x2="116" y2="14" stroke="${colorVar}" stroke-opacity="0.45" stroke-width="1.3" stroke-dasharray="4 4"/><circle cx="116" cy="14" r="2.2" fill="${colorVar}" fill-opacity="0.75"/></svg>`;
+    }
     const coords = nums.map((v, i) => [
-      Number(((i / (nums.length - 1)) * 116 + 2).toFixed(1)),
-      Number((24 - ((v - min) / span) * 19).toFixed(1)),
+      Number(((i / (nums.length - 1)) * 114 + 3).toFixed(1)),
+      Number((22 - ((v - min) / span) * 17).toFixed(1)),
     ]);
-    const pts = coords.map(([x, y]) => `${x},${y}`).join(" ");
-    const areaPts = `${coords[0][0]},27 ${pts} ${coords[coords.length - 1][0]},27`;
+    const pathD = buildSeriesPath(coords, true);
     const last = coords[coords.length - 1];
-    return `<svg class="mini-spark" viewBox="0 0 120 28" preserveAspectRatio="none"><polygon fill="${colorVar}" fill-opacity="0.14" points="${areaPts}"/><polyline fill="none" stroke="${colorVar}" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" points="${pts}"/><circle cx="${last[0]}" cy="${last[1]}" r="2.2" fill="${colorVar}"/></svg>`;
+    const areaD = `${pathD} L ${last[0]},25 L ${coords[0][0]},25 Z`;
+    return `<svg class="mini-spark" viewBox="0 0 120 26" preserveAspectRatio="none"><path fill="${colorVar}" fill-opacity="0.14" d="${areaD}"/><path fill="none" stroke="${colorVar}" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" d="${pathD}"/><circle cx="${last[0]}" cy="${last[1]}" r="2.3" fill="${colorVar}"/></svg>`;
   }
 
   window.ForecastCharts = {

@@ -36,14 +36,11 @@
   };
 
   const TIME_MODES = [
-    { id: "now", label: "当时" },
     { id: "today", label: "当日" },
     { id: "this_month", label: "当月" },
     { id: "this_year", label: "当年" },
-    { id: "at_time", label: "指定时刻" },
     { id: "date", label: "指定日期" },
     { id: "month", label: "指定月份" },
-    { id: "year", label: "指定年份" },
   ];
 
   const monitorState = {
@@ -268,16 +265,18 @@
 
   /* ==================== 实时监视 · 四线 8 维操作台 ==================== */
   async function renderRealtimeMonitor(ctx) {
-    const { state, api, navigate } = ctx;
+    const { state, api, domain } = ctx;
     if (monitorState.timer) {
       clearInterval(monitorState.timer);
       monitorState.timer = null;
     }
 
-    const pt = state.points.find((p) => p.id === state.selectedPoint) || state.points[0];
-    const pointId = pt?.id || "P001";
+    const activeDom = domain || state.activeDomain || "renewable";
+    const domPts = state.pointsForDomain(activeDom);
+    const pt = domPts.find((p) => p.id === state.selectedPoint) || domPts[0] || state.points[0];
+    const pointId = pt?.id || (activeDom === "weather" ? "P008" : "P001");
     state.selectedPoint = pointId;
-    const metricChoices = METRICS_BY_DOMAIN[pt?.domain || "mixed"] || METRICS_BY_DOMAIN.mixed;
+    const metricChoices = METRICS_BY_DOMAIN[activeDom] || METRICS_BY_DOMAIN.renewable;
     if (!metricChoices.some((m) => m.id === monitorState.metric)) {
       monitorState.metric = metricChoices[0].id;
     }
@@ -332,7 +331,6 @@
               <label style="display:inline-flex;align-items:center;gap:5px;font-size:12px;color:var(--text-secondary);cursor:pointer">
                 <input type="checkbox" id="monAutoChk" ${monitorState.autoRefresh ? "checked" : ""}> 15s 自动刷新
               </label>
-              <button type="button" class="btn" id="monGoStatsBtn">统计分析 →</button>
               <button type="button" class="btn btn-primary" id="monExportCsvBtn">${esc(t("action.exportCsv"))}</button>
             </div>
           </div>
