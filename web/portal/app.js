@@ -14,6 +14,7 @@
   };
 
   const ICONS = {
+    screen: '<svg class="ui-nav-icon" viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4M6 12l3-3 3 2 5-5"/></svg>',
     home: '<svg class="ui-nav-icon" viewBox="0 0 24 24"><path d="M3 10.5 12 3l9 7.5V20a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"/></svg>',
     datasources: '<svg class="ui-nav-icon" viewBox="0 0 24 24"><ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v6c0 1.66 3.58 3 8 3s8-1.34 8-3V5"/><path d="M4 11v6c0 1.66 3.58 3 8 3s8-1.34 8-3v-6"/></svg>',
     points: '<svg class="ui-nav-icon" viewBox="0 0 24 24"><circle cx="12" cy="10" r="3"/><path d="M12 21s7-5.4 7-11a7 7 0 1 0-14 0c0 5.6 7 11 7 11z"/></svg>',
@@ -454,7 +455,9 @@
     const meta = state.domainMeta();
     const bc = document.getElementById("breadcrumb");
     if (bc) {
-      bc.innerHTML = `<span>${esc(meta.label)}</span><span class="sep">/</span><strong>${esc(route.label || "预测总览")}</strong>`;
+      bc.innerHTML = route.id === "screen"
+        ? `<span>全站三域</span><span class="sep">/</span><strong>${esc(route.label || "全景大屏")}</strong>`
+        : `<span>${esc(meta.label)}</span><span class="sep">/</span><strong>${esc(route.label || "预测总览")}</strong>`;
     }
 
     const ctxBar = document.getElementById("contextBar");
@@ -462,8 +465,8 @@
     const ctrlEl = document.getElementById("contextControls");
     const ctxMode = route.ctxMode || "none";
     if (ctxBar) ctxBar.hidden = false;
-    if (tabsEl) tabsEl.hidden = ctxMode === "none";
-    if (ctxMode === "none" || ctxMode === "domain_only") {
+    if (tabsEl) tabsEl.hidden = ctxMode === "none" || ctxMode === "screen";
+    if (ctxMode === "none" || ctxMode === "domain_only" || ctxMode === "screen") {
       if (ctrlEl) ctrlEl.innerHTML = "";
       return;
     }
@@ -572,7 +575,7 @@
     state.ensureDomainPoint();
     document.body.dataset.route = route.routePath || route.path;
     document.body.dataset.pageId = route.id;
-    document.body.classList.toggle("view-home", route.id === "home");
+    document.body.classList.toggle("view-home", route.id === "home" || route.id === "screen");
     syncDomainSwitcherUI();
 
     const kpiStrip = document.getElementById("kpiStrip");
@@ -598,7 +601,9 @@
     };
 
     try {
-      if (route.id === "home") {
+      if (route.id === "screen") {
+        await window.ForecastScreenView.renderGrandScreen(ctx);
+      } else if (route.id === "home") {
         await window.ForecastHomeView.renderDomainHome(ctx);
       } else if (route.id === "points") {
         if (route.initialPointsTab) {
@@ -798,7 +803,7 @@
       await renderCurrentRoute();
       toast("数据已刷新", "ok");
     });
-    document.querySelector(".workbench-brand")?.addEventListener("click", (e) => { e.preventDefault(); navigate("/home"); });
+    document.querySelector(".workbench-brand")?.addEventListener("click", (e) => { e.preventDefault(); navigate("/screen"); });
     window.addEventListener("popstate", () => renderCurrentRoute());
     window.addEventListener("forecast:themechange", () => { if (state.currentRoute) renderCurrentRoute(); });
     window.addEventListener("forecast:langchange", () => { if (state.currentRoute) { renderCurrentRoute(); checkHealth(); } });

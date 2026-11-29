@@ -40,9 +40,11 @@
   }
 
   function calcWindChill(tempC, windMps) {
+    if (tempC === null || tempC === undefined || tempC === "" || windMps === null || windMps === undefined || windMps === "") return null;
     const tc = Number(tempC);
-    const vKmh = Math.max(0, Number(windMps)) * 3.6;
-    if (!Number.isFinite(tc)) return null;
+    const ws = Number(windMps);
+    if (!Number.isFinite(tc) || !Number.isFinite(ws)) return null;
+    const vKmh = Math.max(0, ws) * 3.6;
     if (tc > 10 || vKmh < 4.8) return tc;
     return 13.12 + 0.6215 * tc - 11.37 * Math.pow(vKmh, 0.16) + 0.3965 * tc * Math.pow(vKmh, 0.16);
   }

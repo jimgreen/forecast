@@ -3,6 +3,7 @@
   "use strict";
 
   const NAV_GROUPS = [
+    { id: "screen", label: "主控大屏" },
     { id: "core", label: "核心预测" },
     { id: "analytics", label: "监视与评价" },
     { id: "admin", label: "系统管理" },
@@ -10,6 +11,7 @@
 
   /* ctxMode:
    *  - "none"          : 隐藏上下文栏（仅全局系统设置与运行日志）
+   *  - "screen"        : 全景大屏模式（隐藏单域三切 tab，显示全局 KPI 条与日期控制）
    *  - "domain_only"   : 左侧固定三域切换器，右侧不额外渲染全局控件
    *  - "horizon_only"  : 左侧三域切换器 + 右侧周期选择器（点位改由左侧点位树选择）
    *  - "horizon_date"  : 左侧三域切换器 + 右侧查询日期步进选择器与周期选择器
@@ -17,6 +19,7 @@
    *  - "point_horizon" : 左侧三域切换器 + 右侧当前域点位与周期选择器
    */
   const MAIN_NAV = [
+    { group: "screen", path: "/screen", id: "screen", icon: "screen", label: "全景大屏", ctxMode: "screen" },
     { group: "core", path: "/home", id: "home", icon: "home", label: "预测总览", ctxMode: "domain_only" },
     { group: "core", path: "/points", id: "points", icon: "points", label: "预测点定义", ctxMode: "domain_only" },
     { group: "core", path: "/training", id: "training", icon: "training", label: "模型训练", ctxMode: "horizon_only" },
@@ -35,8 +38,9 @@
 
   // 完整向后兼容既有全部旧路由，原 /data-sources* 统一收敛至 /points 对应子标签
   const LEGACY_MAP = {
-    "/": "/home",
-    "/system": "/home",
+    "/": "/screen",
+    "/system": "/screen",
+    "/dashboard": "/screen",
     "/week-ahead": "/home",
     "/day-ahead": "/home",
     "/intraday": "/home",

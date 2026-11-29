@@ -41,6 +41,7 @@ def test_scada_aligned_web_directory_and_assets_exist() -> None:
         "portal/portal.css",
         "portal/routes.js",
         "portal/app.js",
+        "views/screen.js",
         "views/home.js",
         "views/datasources.js",
         "views/modeling.js",
@@ -86,6 +87,7 @@ def test_all_main_routes_served_by_backend(tmp_path, monkeypatch=None) -> None:
         try:
             main_paths = [
                 "/",
+                "/screen",
                 "/home",
                 "/system",
                 "/data-sources/overview",

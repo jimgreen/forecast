@@ -66,7 +66,7 @@ seed_from_demo_csv(DB, DATA)
 seed_multi_source_nwp_forecasts(DB, DATA)
 
 TRIGGERS = {"manual", "scheduled", "api", "seed"}
-SPA_PREFIXES = ("/home", "/system", "/data-sources", "/points", "/training", "/launch", "/realtime-monitor", "/stats", "/evaluation", "/settings", "/logs", "/week-ahead", "/day-ahead", "/intraday")
+SPA_PREFIXES = ("/screen", "/dashboard", "/home", "/system", "/data-sources", "/points", "/training", "/launch", "/realtime-monitor", "/stats", "/evaluation", "/settings", "/logs", "/week-ahead", "/day-ahead", "/intraday")
 
 
 class _RuntimeProxy:
