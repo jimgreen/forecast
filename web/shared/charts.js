@@ -620,7 +620,7 @@
       const fontSize = height / items.length < 18 ? 10.5 : 11.5;
       const maxLblW = Math.max(...items.map((it) => approxTextWidth(it.label, fontSize)));
       const maxValW = Math.max(...valTexts.map((v) => approxTextWidth(v, fontSize)));
-      const padL = Math.round(Math.max(44, Math.min(width * 0.34, maxLblW + 14)));
+      const padL = Math.round(Math.max(44, Math.min(width * 0.44, maxLblW + 16)));
       const padR = Math.round(Math.max(56, Math.min(width * 0.44, maxValW + 16)));
       const pad = { l: padL, r: padR, t: 8, b: 8 };
 
@@ -737,20 +737,33 @@
       svg.replaceChildren();
       svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
       const total = (segments || []).reduce((s, it) => s + Math.max(0, Number(it.value || 0)), 0);
-      const r = Math.max(24, Math.min(44, height / 2 - 14, width * 0.19));
-      const cx = Math.max(r + 16, Math.min(width * 0.28, r + 26));
-      const cy = height / 2;
+      const segList = segments || [];
+      const r = Math.max(26, Math.min(44, height / 2 - 12, width * 0.20));
       const ringW = Math.max(9, Math.min(13, r * 0.3));
       const circ = 2 * Math.PI * r;
       const colors = [p.c1, p.c2, p.c3, p.c5, p.c4];
 
+      // 根据环径与图例内容实宽整体居中，避免宽面板下环图与数值被拉扯出大片黑洞
+      const valTexts = segList.map((seg) => {
+        const val = Math.max(0, Number(seg.value || 0));
+        return `${fmtNum(val, options.digits ?? 0)}${seg.unit ? " " + seg.unit : ""}`;
+      });
+      const maxLblW = segList.length ? Math.max(...segList.map((seg) => approxTextWidth(seg.label, 11.5))) : 36;
+      const maxValW = valTexts.length ? Math.max(...valTexts.map((v) => approxTextWidth(v, 11.5))) : 36;
+      const legGap = 18;
+      const legW = Math.min(Math.max(116, 18 + maxLblW + 18 + maxValW), Math.max(110, width - (r * 2 + 44)));
+      const contentW = (r + 8) * 2 + legGap + legW;
+      const startX = Math.max(10, (width - contentW) / 2);
+      const cx = startX + r + 8;
+      const cy = height / 2;
+      const legX = cx + r + 8 + legGap;
+      const valRightX = Math.min(width - 10, legX + legW);
+
       el(svg, "circle", { cx, cy, r: r + 7, fill: "none", stroke: p.accent, "stroke-width": 1, "stroke-dasharray": "3 5", opacity: 0.4 });
       el(svg, "circle", { cx, cy, r, fill: "none", stroke: p.grid, "stroke-width": ringW });
       let offset = 0;
-      const segList = segments || [];
-      const rowStep = Math.max(18, Math.min(24, (height - 20) / Math.max(segList.length, 1)));
+      const rowStep = Math.max(19, Math.min(25, (height - 20) / Math.max(segList.length, 1)));
       const startY = cy - ((segList.length - 1) * rowStep) / 2 + 4;
-      const legX = cx + r + 20;
 
       segList.forEach((seg, idx) => {
         const val = Math.max(0, Number(seg.value || 0));
@@ -764,14 +777,13 @@
             transform: `rotate(-90 ${cx} ${cy})`,
             class: "chart-anim-gauge",
           });
-          el(arc, "title", {}, `${seg.label}: ${fmtNum(val, options.digits ?? 0)}${seg.unit ? " " + seg.unit : ""} (${total > 0 ? ((val / total) * 100).toFixed(1) : 0}%)`);
+          el(arc, "title", {}, `${seg.label}: ${valTexts[idx]} (${total > 0 ? ((val / total) * 100).toFixed(1) : 0}%)`);
         }
         offset += len;
         const ly = startY + idx * rowStep;
         el(svg, "rect", { x: legX, y: ly - 8, width: 9, height: 9, rx: 3, fill: color });
         el(svg, "text", { x: legX + 14, y: ly, fill: p.axis, "font-size": 11.5 }, seg.label);
-        el(svg, "text", { x: width - 8, y: ly, fill: p.text, "font-size": 11.5, "font-weight": 600, "text-anchor": "end", "font-family": "var(--font-mono)" },
-          `${fmtNum(val, options.digits ?? 0)}${seg.unit ? " " + seg.unit : ""}`);
+        el(svg, "text", { x: valRightX, y: ly, fill: p.text, "font-size": 11.5, "font-weight": 600, "text-anchor": "end", "font-family": "var(--font-mono)" }, valTexts[idx]);
       });
       el(svg, "text", { x: cx, y: cy - 1, fill: p.text, "font-size": 14, "font-weight": 800, "text-anchor": "middle", "font-family": "var(--font-mono)" },
         total > 0 ? fmtNum(total, options.digits ?? 0) : "—");

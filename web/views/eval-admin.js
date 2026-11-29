@@ -656,17 +656,43 @@
       { label: "弃电事件记录", value: String(curts.length) },
     ]);
 
+    const schCnt = runs.filter((r) => r.trigger_type === "scheduled").length;
+    const manCnt = runs.filter((r) => r.trigger_type === "manual").length;
+    const ptCountsMap = new Map();
+    runs.forEach((r) => {
+      if (!r.point_id) return;
+      ptCountsMap.set(r.point_id, (ptCountsMap.get(r.point_id) || 0) + 1);
+    });
+    const topPts = [...ptCountsMap.entries()]
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 5)
+      .map(([pid, cnt], i) => ({
+        label: `${pid} ${String(state.pointName(pid)).slice(0, 6)}`,
+        value: cnt,
+        highlight: i === 0,
+      }));
+
     const stage = document.getElementById("viewStage");
     stage.innerHTML = `
       <div class="stack-top-bottom">
-        <div class="visual-row-2" style="flex:0 0 175px">
+        <div class="visual-row-3" style="flex:0 0 156px">
           <section class="panel">
-            <div class="panel-head"><h2>运行状态分布</h2><span class="pill ok">成功率 ${runs.length ? num((okCnt / runs.length) * 100, 1) : "100.0"}%</span></div>
+            <div class="panel-head">
+              <h2>运行状态分布</h2>
+              <div class="panel-head-actions">
+                <span class="pill">定时 ${schCnt} · 手动 ${manCnt}</span>
+                <span class="pill ok">${runs.length ? num((okCnt / runs.length) * 100, 1) : "—"}%</span>
+              </div>
+            </div>
             <svg class="chart-svg" id="logStatusDonut"></svg>
           </section>
           <section class="panel">
-            <div class="panel-head"><h2>按预测周期执行频次统计</h2><span class="pill accent">周前 / 日前 / 日内</span></div>
+            <div class="panel-head"><h2>按预测周期执行频次</h2><span class="pill accent">周前 / 日前 / 日内</span></div>
             <svg class="chart-svg" id="logHorizonCols"></svg>
+          </section>
+          <section class="panel">
+            <div class="panel-head"><h2>点位执行分布 (Top 5)</h2><span class="pill">${ptCountsMap.size} 点</span></div>
+            <svg class="chart-svg" id="logPointBars"></svg>
           </section>
         </div>
 
@@ -710,7 +736,13 @@
         color: p.c1,
         values: ["week_ahead", "day_ahead", "ultrashort", "hour_ahead"].map((h) => runs.filter((r) => r.horizon === h).length),
       }],
-      { width: 480, height: 120, unit: "次" }
+      { width: 380, height: 112, unit: "次" }
+    );
+
+    C().renderCompareBars(
+      document.getElementById("logPointBars"),
+      topPts,
+      { width: 380, height: 112, digits: 0, unit: "次" }
     );
 
     let activeTab = "runs";
