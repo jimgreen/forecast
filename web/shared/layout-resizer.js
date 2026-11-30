@@ -1,42 +1,40 @@
-/* 可拖拽侧边栏分隔轨（对齐 SCADA layout-resizer.js） */
+/* 可拖拽侧边栏分隔轨（遵循最新 web-ui-design sidebar-interactions.md 规范）
+ * - 严格夹紧 168px–360px
+ * - 向左拖至 <108px 自动吸附折叠为 56px 紧凑图标轨，向右拖出自动恢复展开
+ * - 拖拽期间禁用宽度 transition 保证跟手零延迟
+ * - 双击复位默认 226px，结束时触发 window resize 通知右侧 SVG/Canvas 重绘
+ */
 (() => {
   "use strict";
   const STORAGE_KEY = "forecast-layout-sidebar-width-v1";
-  const HIDDEN_KEY = "forecast-layout-sidebar-hidden-v1";
+  const DEFAULT_W = 226;
 
   function initResizer() {
     const shell = document.getElementById("workbenchShell");
     const handle = document.getElementById("sidebarResizer");
     if (!shell || !handle) return;
 
-    const minW = 160;
+    const minW = 168;
     const maxW = 360;
-    let lastW = 226;
-    let hidden = false;
+    let lastW = DEFAULT_W;
 
-    const clamp = (v) => Math.max(minW, Math.min(maxW, v));
-    const applyWidth = (w) => {
+    const clamp = (v) => Math.max(minW, Math.min(maxW, Math.round(v)));
+    const notifyResize = () => {
+      try { window.dispatchEvent(new Event("resize")); } catch (_) {}
+    };
+    const applyWidth = (w, persist = true) => {
       const clamped = clamp(w);
       shell.style.setProperty("--workbench-sidebar-width", `${clamped}px`);
       lastW = clamped;
-      try { localStorage.setItem(STORAGE_KEY, String(Math.round(clamped))); } catch (_) {}
-    };
-    const applyHidden = (next) => {
-      hidden = Boolean(next);
-      shell.classList.toggle("layout-first-hidden", hidden);
-      handle.setAttribute("aria-expanded", String(!hidden));
-      handle.textContent = hidden ? "›" : "‹";
-      try { localStorage.setItem(HIDDEN_KEY, hidden ? "1" : "0"); } catch (_) {}
+      if (persist) {
+        try { localStorage.setItem(STORAGE_KEY, String(clamped)); } catch (_) {}
+      }
     };
 
     try {
       const savedW = Number.parseFloat(localStorage.getItem(STORAGE_KEY));
-      if (Number.isFinite(savedW)) applyWidth(savedW);
-      if (localStorage.getItem(HIDDEN_KEY) === "1") applyHidden(true);
-      else applyHidden(false);
-    } catch (_) {
-      applyHidden(false);
-    }
+      if (Number.isFinite(savedW)) applyWidth(savedW, false);
+    } catch (_) {}
 
     let startX = null;
     let startW = lastW;
@@ -59,18 +57,19 @@
       const delta = e.clientX - startX;
       if (Math.abs(delta) > 3) moved = true;
       const raw = startW + delta;
-      if (hidden) {
-        if (delta > 12) {
-          applyHidden(false);
-          applyWidth(Math.max(lastW, minW));
+      const isCollapsed = shell.classList.contains("sidebar-collapsed");
+      if (isCollapsed) {
+        if (raw >= 116) {
+          window.ForecastApp?.setSidebarCollapsed?.(false, true);
+          applyWidth(Math.max(minW, raw), false);
         }
         return;
       }
-      if (raw <= 40) {
-        applyHidden(true);
+      if (raw < 108) {
+        window.ForecastApp?.setSidebarCollapsed?.(true, true);
         return;
       }
-      applyWidth(raw);
+      applyWidth(raw, false);
     });
 
     const endDrag = () => {
@@ -78,17 +77,21 @@
       startX = null;
       handle.classList.remove("is-dragging");
       document.body.classList.remove("layout-resizing");
-      if (!moved) {
-        applyHidden(!hidden);
-        if (!hidden) applyWidth(lastW);
+      if (moved) {
+        if (!shell.classList.contains("sidebar-collapsed")) {
+          applyWidth(lastW, true);
+        }
+        window.ForecastApp?.syncSidebarIndicator?.(true);
+        notifyResize();
       }
     };
 
     handle.addEventListener("pointerup", endDrag);
     handle.addEventListener("pointercancel", endDrag);
     handle.addEventListener("dblclick", () => {
-      applyHidden(false);
-      applyWidth(226);
+      window.ForecastApp?.setSidebarCollapsed?.(false);
+      applyWidth(DEFAULT_W, true);
+      notifyResize();
     });
   }
 

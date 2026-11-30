@@ -416,38 +416,401 @@
     renderCurrentRoute();
   }
 
-  /* ==================== 固定扁平侧边栏 ==================== */
-  function renderSidebar(route) {
+  /* ==================== 高质感侧边栏：滑动指示器 + 手风琴 + 折叠图标轨 + 浮出菜单 + 拖拽排序 ==================== */
+  const SB_ACC_KEY = "forecast.sidebar.acc.v1";
+  const SB_ORDER_KEY = "forecast.sidebar.order.v1";
+
+  function readJsonStorage(key, fallback) {
+    try {
+      const raw = localStorage.getItem(key);
+      if (!raw) return fallback;
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === "object" ? parsed : fallback;
+    } catch (_) {
+      return fallback;
+    }
+  }
+
+  function writeJsonStorage(key, value) {
+    try {
+      localStorage.setItem(key, JSON.stringify(value));
+    } catch (_) {}
+  }
+
+  const sidebarAccState = readJsonStorage(SB_ACC_KEY, {});
+  const sidebarOrderState = readJsonStorage(SB_ORDER_KEY, {});
+  let sidebarBuilt = false;
+  let sidebarResizeObs = null;
+  let flyoutCloseTimer = null;
+  let flyoutActiveGroup = null;
+  let dragCtx = null;
+
+  function getOrderedGroupItems(groupId) {
+    const items = (R().MAIN_NAV || []).filter((it) => it.group === groupId);
+    const saved = Array.isArray(sidebarOrderState[groupId]) ? sidebarOrderState[groupId] : [];
+    if (!saved.length) return items;
+    const rank = new Map(saved.map((id, idx) => [id, idx]));
+    return [...items].sort((a, b) => {
+      const ra = rank.has(a.id) ? rank.get(a.id) : 9999;
+      const rb = rank.has(b.id) ? rank.get(b.id) : 9999;
+      return ra - rb;
+    });
+  }
+
+  function isGroupOpen(groupId) {
+    return sidebarAccState[groupId] !== false;
+  }
+
+  function setGroupOpen(groupId, open, persist = true) {
+    sidebarAccState[groupId] = Boolean(open);
+    if (persist) writeJsonStorage(SB_ACC_KEY, sidebarAccState);
+    const groupEl = document.querySelector(`#sidebarNav .acc-group[data-acc-group="${groupId}"]`);
+    if (!groupEl) return;
+    groupEl.classList.toggle("is-open", Boolean(open));
+    const head = groupEl.querySelector(".acc-head");
+    if (head) head.setAttribute("aria-expanded", open ? "true" : "false");
+  }
+
+  function syncSidebarIndicator(instant = false) {
     const nav = document.getElementById("sidebarNav");
-    if (!nav) return;
+    const indicator = document.getElementById("sidebarNavIndicator");
+    if (!nav || !indicator) return;
+    const activeLink = nav.querySelector(".nav-link.active");
+    if (!activeLink) {
+      indicator.classList.remove("is-ready");
+      return;
+    }
+
+    const shell = document.getElementById("workbenchShell");
+    const isCollapsed = shell?.classList.contains("sidebar-collapsed") && !shell.classList.contains("sidebar-floating");
+    const grp = activeLink.closest(".acc-group");
+    const targetEl = !isCollapsed && grp && !grp.classList.contains("is-open")
+      ? grp.querySelector(".acc-head") || activeLink
+      : activeLink;
+
+    const navRect = nav.getBoundingClientRect();
+    const targetRect = targetEl.getBoundingClientRect();
+    if (targetRect.height < 4) return;
+
+    const y = Math.round(targetRect.top - navRect.top + nav.scrollTop);
+    const h = Math.round(targetRect.height);
+    const shouldInstant = instant || !indicator.classList.contains("is-ready");
+
+    if (shouldInstant) {
+      indicator.style.transition = "none";
+      indicator.style.transform = `translate3d(0, ${y}px, 0)`;
+      indicator.style.height = `${h}px`;
+      void indicator.offsetHeight;
+      indicator.style.transition = "";
+      indicator.classList.add("is-ready");
+    } else {
+      indicator.style.transform = `translate3d(0, ${y}px, 0)`;
+      indicator.style.height = `${h}px`;
+      indicator.classList.add("is-ready");
+    }
+  }
+
+  function clearFlyoutTimer() {
+    if (flyoutCloseTimer) {
+      clearTimeout(flyoutCloseTimer);
+      flyoutCloseTimer = null;
+    }
+  }
+
+  function closeFlyout(immediate = false) {
+    clearFlyoutTimer();
+    const flyout = document.getElementById("sidebarFlyout");
+    if (!flyout) return;
+    if (immediate) {
+      flyout.hidden = true;
+      flyoutActiveGroup = null;
+      return;
+    }
+    flyoutCloseTimer = setTimeout(() => {
+      flyout.hidden = true;
+      flyoutActiveGroup = null;
+      flyoutCloseTimer = null;
+    }, 150);
+  }
+
+  function openFlyoutForGroup(groupId, triggerEl) {
+    const shell = document.getElementById("workbenchShell");
+    if (!shell || !shell.classList.contains("sidebar-collapsed") || shell.classList.contains("sidebar-floating")) {
+      return;
+    }
+    const flyout = document.getElementById("sidebarFlyout");
+    if (!flyout || !triggerEl) return;
+    clearFlyoutTimer();
+
     const groups = R().NAV_GROUPS || [];
-    const items = R().MAIN_NAV || [];
+    const grp = groups.find((g) => g.id === groupId);
+    const grpItems = getOrderedGroupItems(groupId);
+    if (!grp || !grpItems.length) return;
 
-    nav.innerHTML = groups
-      .map((grp) => {
-        const grpItems = items.filter((it) => it.group === grp.id);
-        if (!grpItems.length) return "";
-        return (
-          `<div class="side-section-label">${esc(grp.label)}</div>` +
-          grpItems
-            .map((item) => {
-              const active = route.id === item.id;
-              return `<a class="nav-link ${active ? "active" : ""}" href="${item.path}" data-route="${item.path}" ${active ? 'aria-current="page"' : ""}>
-                <span class="nav-ic">${ICONS[item.icon] || ""}</span>
-                <span class="nav-txt">${esc(item.label)}</span>
-              </a>`;
-            })
-            .join("")
-        );
-      })
-      .join("");
+    const activeId = state.currentRoute?.id || "";
+    flyoutActiveGroup = groupId;
+    flyout.innerHTML =
+      `<div class="flyout-group-head">${esc(grp.label)}</div>` +
+      grpItems
+        .map((item) => {
+          const active = item.id === activeId;
+          return `<a class="flyout-item ${active ? "active" : ""}" href="${item.path}" data-route="${item.path}" role="menuitem">
+            <span class="nav-ic">${ICONS[item.icon] || ""}</span>
+            <span>${esc(item.label)}</span>
+          </a>`;
+        })
+        .join("");
 
-    nav.querySelectorAll("a[data-route]").forEach((a) => {
+    flyout.querySelectorAll("a[data-route]").forEach((a) => {
       a.addEventListener("click", (e) => {
         e.preventDefault();
+        closeFlyout(true);
         navigate(a.dataset.route);
       });
     });
+
+    flyout.hidden = false;
+    const rect = triggerEl.getBoundingClientRect();
+    const sidebarRect = document.getElementById("workbenchSidebar")?.getBoundingClientRect();
+    const flyRect = flyout.getBoundingClientRect();
+    const left = Math.round((sidebarRect ? sidebarRect.right : rect.right) + 6);
+    const maxTop = Math.max(52, window.innerHeight - flyRect.height - 10);
+    const top = Math.max(52, Math.min(Math.round(rect.top - 4), maxTop));
+    flyout.style.left = `${left}px`;
+    flyout.style.top = `${top}px`;
+  }
+
+  function clearDragIndicators(nav) {
+    nav?.querySelectorAll(".nav-link.is-dragging, .nav-link.drop-before, .nav-link.drop-after").forEach((el) => {
+      el.classList.remove("is-dragging", "drop-before", "drop-after");
+    });
+  }
+
+  function persistGroupOrderFromDom(groupId) {
+    const listEl = document.querySelector(`#sidebarNav .acc-inner[data-acc-list="${groupId}"]`);
+    if (!listEl) return;
+    const ids = [...listEl.querySelectorAll(".nav-link[data-item-id]")].map((el) => el.dataset.itemId);
+    if (ids.length) {
+      sidebarOrderState[groupId] = ids;
+      writeJsonStorage(SB_ORDER_KEY, sidebarOrderState);
+    }
+  }
+
+  function moveNavItemByDelta(linkEl, delta) {
+    const groupId = linkEl?.dataset?.groupId;
+    const listEl = linkEl?.closest(".acc-inner");
+    if (!groupId || !listEl) return false;
+    const links = [...listEl.querySelectorAll(".nav-link[data-item-id]")];
+    const idx = links.indexOf(linkEl);
+    const targetIdx = idx + delta;
+    if (idx < 0 || targetIdx < 0 || targetIdx >= links.length) return false;
+    if (delta < 0) {
+      listEl.insertBefore(linkEl, links[targetIdx]);
+    } else {
+      listEl.insertBefore(linkEl, links[targetIdx].nextSibling);
+    }
+    persistGroupOrderFromDom(groupId);
+    linkEl.focus();
+    requestAnimationFrame(() => syncSidebarIndicator(false));
+    return true;
+  }
+
+  function bindSidebarDelegation(nav) {
+    if (nav.dataset.bound === "1") return;
+    nav.dataset.bound = "1";
+
+    const flyout = document.getElementById("sidebarFlyout");
+    if (flyout && flyout.dataset.bound !== "1") {
+      flyout.dataset.bound = "1";
+      flyout.addEventListener("mouseenter", clearFlyoutTimer);
+      flyout.addEventListener("mouseleave", () => closeFlyout(false));
+    }
+
+    // 手风琴展开/收起 & 导航路由切换
+    nav.addEventListener("click", (e) => {
+      const head = e.target.closest(".acc-head[data-acc-toggle]");
+      if (head) {
+        const shell = document.getElementById("workbenchShell");
+        if (shell?.classList.contains("sidebar-collapsed") && !shell.classList.contains("sidebar-floating")) {
+          return;
+        }
+        const gid = head.dataset.accToggle;
+        setGroupOpen(gid, !isGroupOpen(gid), true);
+        requestAnimationFrame(() => syncSidebarIndicator(false));
+        setTimeout(() => syncSidebarIndicator(false), 220);
+        return;
+      }
+
+      if (e.target.closest(".nav-drag-handle")) {
+        e.preventDefault();
+        return;
+      }
+
+      const link = e.target.closest("a.nav-link[data-route]");
+      if (link) {
+        e.preventDefault();
+        closeFlyout(true);
+        navigate(link.dataset.route);
+      }
+    });
+
+    // ④ 折叠图标轨态悬停 / 聚焦浮出子菜单
+    nav.addEventListener("mouseover", (e) => {
+      const link = e.target.closest("a.nav-link[data-group-id]");
+      if (!link) return;
+      openFlyoutForGroup(link.dataset.groupId, link);
+    });
+    nav.addEventListener("focusin", (e) => {
+      const link = e.target.closest("a.nav-link[data-group-id]");
+      if (!link) return;
+      openFlyoutForGroup(link.dataset.groupId, link);
+    });
+    nav.addEventListener("mouseleave", () => {
+      if (flyoutActiveGroup) closeFlyout(false);
+    });
+
+    // ⑥ 仅按住 6 点句柄启动同组 HTML5 拖拽排序，绝不干扰单击切路由
+    nav.addEventListener("pointerdown", (e) => {
+      const handle = e.target.closest(".nav-drag-handle");
+      if (!handle) return;
+      const link = handle.closest(".nav-link");
+      if (link) link.setAttribute("draggable", "true");
+    });
+    const resetDraggables = () => {
+      nav.querySelectorAll('.nav-link[draggable="true"]').forEach((el) => el.setAttribute("draggable", "false"));
+    };
+    window.addEventListener("pointerup", resetDraggables);
+
+    nav.addEventListener("dragstart", (e) => {
+      const link = e.target.closest(".nav-link[data-item-id]");
+      if (!link || link.getAttribute("draggable") !== "true") {
+        e.preventDefault();
+        return;
+      }
+      dragCtx = { groupId: link.dataset.groupId, itemId: link.dataset.itemId, el: link };
+      link.classList.add("is-dragging");
+      if (e.dataTransfer) {
+        e.dataTransfer.effectAllowed = "move";
+        e.dataTransfer.setData("text/plain", link.dataset.itemId || "");
+      }
+    });
+
+    nav.addEventListener("dragover", (e) => {
+      if (!dragCtx) return;
+      const target = e.target.closest(".nav-link[data-item-id]");
+      if (!target || target === dragCtx.el || target.dataset.groupId !== dragCtx.groupId) return;
+      e.preventDefault();
+      if (e.dataTransfer) e.dataTransfer.dropEffect = "move";
+      nav.querySelectorAll(".nav-link.drop-before, .nav-link.drop-after").forEach((el) => {
+        if (el !== target) el.classList.remove("drop-before", "drop-after");
+      });
+      const rect = target.getBoundingClientRect();
+      const before = e.clientY < rect.top + rect.height / 2;
+      target.classList.toggle("drop-before", before);
+      target.classList.toggle("drop-after", !before);
+    });
+
+    nav.addEventListener("drop", (e) => {
+      if (!dragCtx) return;
+      const target = e.target.closest(".nav-link[data-item-id]");
+      if (!target || target === dragCtx.el || target.dataset.groupId !== dragCtx.groupId) return;
+      e.preventDefault();
+      const listEl = target.closest(".acc-inner");
+      if (listEl) {
+        const before = target.classList.contains("drop-before");
+        if (before) listEl.insertBefore(dragCtx.el, target);
+        else listEl.insertBefore(dragCtx.el, target.nextSibling);
+        persistGroupOrderFromDom(dragCtx.groupId);
+      }
+      clearDragIndicators(nav);
+      resetDraggables();
+      dragCtx = null;
+      requestAnimationFrame(() => syncSidebarIndicator(true));
+    });
+
+    nav.addEventListener("dragend", () => {
+      clearDragIndicators(nav);
+      resetDraggables();
+      dragCtx = null;
+      requestAnimationFrame(() => syncSidebarIndicator(true));
+    });
+
+    // 手风琴展开动画结束 & 滚动/尺寸变更时自动校准滑动指示器
+    nav.addEventListener("transitionend", (e) => {
+      if (e.propertyName === "grid-template-rows") syncSidebarIndicator(false);
+    });
+    nav.parentElement?.addEventListener("scroll", () => syncSidebarIndicator(true), { passive: true });
+
+    if (typeof ResizeObserver === "function" && !sidebarResizeObs) {
+      sidebarResizeObs = new ResizeObserver(() => syncSidebarIndicator(true));
+      sidebarResizeObs.observe(nav);
+    }
+  }
+
+  function buildSidebarDom(nav, route) {
+    const groups = R().NAV_GROUPS || [];
+    const activeItem = (R().MAIN_NAV || []).find((it) => it.id === route.id);
+    if (activeItem) sidebarAccState[activeItem.group] = true;
+
+    nav.innerHTML =
+      `<span class="nav-indicator" id="sidebarNavIndicator" aria-hidden="true"></span>` +
+      groups
+        .map((grp) => {
+          const grpItems = getOrderedGroupItems(grp.id);
+          if (!grpItems.length) return "";
+          const open = isGroupOpen(grp.id);
+          return `
+            <section class="acc-group ${open ? "is-open" : ""}" data-acc-group="${esc(grp.id)}">
+              <button type="button" class="acc-head" data-acc-toggle="${esc(grp.id)}" aria-expanded="${open ? "true" : "false"}">
+                <span class="acc-title">${esc(grp.label)}</span>
+                <span class="acc-caret" aria-hidden="true">▸</span>
+              </button>
+              <div class="acc-children">
+                <div class="acc-inner" data-acc-list="${esc(grp.id)}">
+                  ${grpItems
+                    .map((item) => {
+                      const active = route.id === item.id;
+                      return `<a class="nav-link ${active ? "active" : ""}" href="${item.path}" data-route="${item.path}" data-item-id="${esc(item.id)}" data-group-id="${esc(grp.id)}" draggable="false" title="${esc(item.label)}" ${active ? 'aria-current="page"' : ""}>
+                        <span class="nav-ic">${ICONS[item.icon] || ""}</span>
+                        <span class="nav-txt">${esc(item.label)}</span>
+                        <span class="nav-drag-handle" title="按住拖动排序 · Alt+↑/↓ 键盘调序" aria-hidden="true">⋮⋮</span>
+                      </a>`;
+                    })
+                    .join("")}
+                </div>
+              </div>
+            </section>
+          `;
+        })
+        .join("");
+
+    sidebarBuilt = true;
+    bindSidebarDelegation(nav);
+    requestAnimationFrame(() => syncSidebarIndicator(true));
+  }
+
+  function renderSidebar(route, forceRebuild = false) {
+    const nav = document.getElementById("sidebarNav");
+    if (!nav) return;
+
+    if (!sidebarBuilt || forceRebuild) {
+      buildSidebarDom(nav, route);
+      return;
+    }
+
+    const activeItem = (R().MAIN_NAV || []).find((it) => it.id === route.id);
+    if (activeItem && !isGroupOpen(activeItem.group)) {
+      setGroupOpen(activeItem.group, true, true);
+    }
+
+    nav.querySelectorAll("a.nav-link[data-item-id]").forEach((a) => {
+      const active = a.dataset.itemId === route.id;
+      a.classList.toggle("active", active);
+      if (active) a.setAttribute("aria-current", "page");
+      else a.removeAttribute("aria-current");
+    });
+
+    requestAnimationFrame(() => syncSidebarIndicator(false));
   }
 
   /* ==================== 极简上下文条（零重复控件） ==================== */
@@ -641,12 +1004,14 @@
     }
   }
 
-  /* ==================== 左栏控制：默认内嵌固定，可切换悬浮或隐藏 ==================== */
+  /* ==================== 左栏控制：内嵌/悬浮/隐藏 + ② 折叠式图标轨持久化 ==================== */
   const SB_MODE_KEY = "forecast.sidebar.mode.v3";
   const SB_VIS_KEY = "forecast.sidebar.visible";
+  const SB_COLLAPSE_KEY = "forecast.sidebar.collapsed.v1";
   const sidebarState = {
     mode: localStorage.getItem(SB_MODE_KEY) === "floating" ? "floating" : "docked",
     visible: localStorage.getItem(SB_VIS_KEY) !== "0",
+    collapsed: localStorage.getItem(SB_COLLAPSE_KEY) === "1",
     floatOpen: false,
     beforeFullscreen: null,
   };
@@ -655,21 +1020,33 @@
     const shell = document.getElementById("workbenchShell");
     const visBtn = document.getElementById("sidebarVisBtn");
     const modeBtn = document.getElementById("sidebarModeBtn");
+    const collapseBtn = document.getElementById("sidebarCollapseBtn");
     const modeTag = document.getElementById("sidebarModeTag");
     const edgeHandle = document.getElementById("sidebarEdgeHandle");
     const backdrop = document.getElementById("sidebarFloatBackdrop");
     if (!shell) return;
 
     const isFloat = sidebarState.mode === "floating";
+    const isCollapsed = !isFloat && sidebarState.visible && sidebarState.collapsed;
     shell.classList.toggle("sidebar-floating", isFloat);
     shell.classList.toggle("sidebar-float-open", isFloat && sidebarState.floatOpen);
     shell.classList.toggle("sidebar-hidden", !isFloat && !sidebarState.visible);
+    shell.classList.toggle("sidebar-collapsed", isCollapsed);
     if (isFloat || !sidebarState.visible) shell.classList.remove("layout-first-hidden");
+    if (!isCollapsed) closeFlyout(true);
 
     if (modeTag) modeTag.textContent = isFloat ? "悬浮" : "内嵌";
     if (modeBtn) {
       modeBtn.textContent = isFloat ? "内嵌" : "悬浮";
       modeBtn.classList.toggle("active", isFloat);
+    }
+    if (collapseBtn) {
+      collapseBtn.hidden = isFloat;
+      collapseBtn.textContent = isCollapsed ? "»" : "«";
+      collapseBtn.title = isCollapsed ? "展开侧边栏" : "收起为图标轨";
+      collapseBtn.setAttribute("aria-label", isCollapsed ? "展开侧边栏" : "收起为图标轨");
+      collapseBtn.setAttribute("aria-expanded", isCollapsed ? "false" : "true");
+      collapseBtn.classList.toggle("active", isCollapsed);
     }
     if (visBtn) {
       const shown = isFloat ? sidebarState.floatOpen : sidebarState.visible;
@@ -677,6 +1054,30 @@
     }
     if (backdrop) backdrop.hidden = !(isFloat && sidebarState.floatOpen);
     if (edgeHandle) edgeHandle.hidden = !((!isFloat && !sidebarState.visible) || (isFloat && !sidebarState.floatOpen));
+    requestAnimationFrame(() => syncSidebarIndicator(true));
+  }
+
+  function setSidebarCollapsed(collapsed, silent = false) {
+    const next = Boolean(collapsed);
+    if (sidebarState.mode === "floating") {
+      sidebarState.mode = "docked";
+      sidebarState.floatOpen = false;
+      try { localStorage.setItem(SB_MODE_KEY, "docked"); } catch (_) {}
+    }
+    if (!sidebarState.visible) {
+      sidebarState.visible = true;
+      try { localStorage.setItem(SB_VIS_KEY, "1"); } catch (_) {}
+    }
+    sidebarState.collapsed = next;
+    try { localStorage.setItem(SB_COLLAPSE_KEY, next ? "1" : "0"); } catch (_) {}
+    closeFlyout(true);
+    applySidebarLayout();
+    if (!silent) {
+      setTimeout(() => {
+        syncSidebarIndicator(true);
+        window.dispatchEvent(new Event("resize"));
+      }, 215);
+    }
   }
 
   function toggleSidebarVisibility() {
@@ -687,6 +1088,7 @@
       try { localStorage.setItem(SB_VIS_KEY, sidebarState.visible ? "1" : "0"); } catch (_) {}
     }
     applySidebarLayout();
+    setTimeout(() => window.dispatchEvent(new Event("resize")), 215);
   }
 
   function toggleSidebarMode() {
@@ -701,11 +1103,15 @@
     }
     try { localStorage.setItem(SB_MODE_KEY, sidebarState.mode); } catch (_) {}
     applySidebarLayout();
+    setTimeout(() => window.dispatchEvent(new Event("resize")), 215);
   }
 
   function initSidebarDockControls() {
     document.getElementById("sidebarVisBtn")?.addEventListener("click", toggleSidebarVisibility);
     document.getElementById("sidebarModeBtn")?.addEventListener("click", toggleSidebarMode);
+    document.getElementById("sidebarCollapseBtn")?.addEventListener("click", () => {
+      setSidebarCollapsed(!sidebarState.collapsed, false);
+    });
     document.getElementById("sidebarHideBtn")?.addEventListener("click", () => {
       if (sidebarState.mode === "floating") {
         sidebarState.floatOpen = false;
@@ -714,6 +1120,7 @@
         try { localStorage.setItem(SB_VIS_KEY, "0"); } catch (_) {}
       }
       applySidebarLayout();
+      setTimeout(() => window.dispatchEvent(new Event("resize")), 215);
     });
     document.getElementById("sidebarFloatBackdrop")?.addEventListener("click", () => {
       sidebarState.floatOpen = false;
@@ -727,11 +1134,26 @@
         try { localStorage.setItem(SB_VIS_KEY, "1"); } catch (_) {}
       }
       applySidebarLayout();
+      setTimeout(() => window.dispatchEvent(new Event("resize")), 215);
+    });
+    document.getElementById("workbenchShell")?.addEventListener("transitionend", (e) => {
+      if (e.target.id === "workbenchShell" && e.propertyName === "grid-template-columns") {
+        syncSidebarIndicator(true);
+        window.dispatchEvent(new Event("resize"));
+      }
+    });
+    document.addEventListener("click", (e) => {
+      const flyout = document.getElementById("sidebarFlyout");
+      if (!flyout || flyout.hidden) return;
+      if (!flyout.contains(e.target) && !e.target.closest("#sidebarNav")) {
+        closeFlyout(true);
+      }
     });
     applySidebarLayout();
   }
 
   function navigate(targetPath) {
+    closeFlyout(true);
     if (sidebarState.mode === "floating" && sidebarState.floatOpen) {
       sidebarState.floatOpen = false;
       applySidebarLayout();
@@ -781,8 +1203,18 @@
       const tag = (e.target?.tagName || "").toLowerCase();
       const inInput = tag === "input" || tag === "textarea" || tag === "select" || e.target?.isContentEditable;
       if (e.key === "Escape") {
+        const flyout = document.getElementById("sidebarFlyout");
+        if (flyout && !flyout.hidden) { closeFlyout(true); return; }
         if (!document.getElementById("modalBackdrop")?.hidden) { closeModal(); return; }
         if (sidebarState.mode === "floating" && sidebarState.floatOpen) { sidebarState.floatOpen = false; applySidebarLayout(); return; }
+      }
+      // ⑥ 键盘无障碍顺序微调：焦点在侧栏导航项时按 Alt + ↑ / ↓
+      if (!inInput && e.altKey && !e.ctrlKey && !e.metaKey && (e.key === "ArrowUp" || e.key === "ArrowDown")) {
+        const link = e.target?.closest?.("#sidebarNav .nav-link[data-item-id]");
+        if (link && moveNavItemByDelta(link, e.key === "ArrowUp" ? -1 : 1)) {
+          e.preventDefault();
+          return;
+        }
       }
       if (inInput || e.ctrlKey || e.metaKey || e.altKey) return;
       if (e.key.toLowerCase() === "b") toggleSidebarVisibility();
@@ -806,7 +1238,13 @@
     document.querySelector(".workbench-brand")?.addEventListener("click", (e) => { e.preventDefault(); navigate("/screen"); });
     window.addEventListener("popstate", () => renderCurrentRoute());
     window.addEventListener("forecast:themechange", () => { if (state.currentRoute) renderCurrentRoute(); });
-    window.addEventListener("forecast:langchange", () => { if (state.currentRoute) { renderCurrentRoute(); checkHealth(); } });
+    window.addEventListener("forecast:langchange", () => {
+      if (state.currentRoute) {
+        renderSidebar(state.currentRoute, true);
+        renderCurrentRoute();
+        checkHealth();
+      }
+    });
 
     startClock();
     await checkHealth();
@@ -815,7 +1253,16 @@
     await renderCurrentRoute();
   }
 
-  window.ForecastApp = { state, navigate, switchDomain, reloadMeta, renderCurrentRoute, DOMAIN_META };
+  window.ForecastApp = {
+    state,
+    navigate,
+    switchDomain,
+    reloadMeta,
+    renderCurrentRoute,
+    setSidebarCollapsed,
+    syncSidebarIndicator,
+    DOMAIN_META,
+  };
 
   if (document.readyState === "loading") {
     document.addEventListener("DOMContentLoaded", boot);
