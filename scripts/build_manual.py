@@ -1,0 +1,1384 @@
+"""生成《南极考察站高比例新能源预测平台 · 软件说明书》独立单文件 HTML 与原生矢量 PDF。
+
+特点：
+1. 全篇共 11 章，语言平实直白，面向一线值班员、调度员与开发维护人员；
+2. 内嵌 12 张全站模块实景截图 + 第 6 章 6 大实战教学 21 步「一步一图」专属操作截图（全部 Base64 内嵌，离线双击永不裂图）；
+3. 自动调用本机无头 Microsoft Edge / Google Chrome 输出原生矢量中文 PDF（docs/software-manual.pdf）。
+"""
+
+from __future__ import annotations
+
+import base64
+import html
+import shutil
+import subprocess
+import sys
+from datetime import datetime
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+DOCS_DIR = ROOT / "docs"
+ASSETS_DIR = DOCS_DIR / "manual_assets"
+HTML_OUT = DOCS_DIR / "software-manual.html"
+PDF_OUT = DOCS_DIR / "software-manual.pdf"
+
+_B64_CACHE: dict[str, str] = {}
+
+
+def _img_data_uri(filename: str) -> str:
+    if filename not in _B64_CACHE:
+        path = ASSETS_DIR / filename
+        if not path.is_file():
+            raise FileNotFoundError(f"缺少说明书截图文件: {path}")
+        _B64_CACHE[filename] = base64.b64encode(path.read_bytes()).decode("ascii")
+    return f"data:image/png;base64,{_B64_CACHE[filename]}"
+
+
+def _embed_img(filename: str, fig_no: str, caption: str) -> str:
+    uri = _img_data_uri(filename)
+    return (
+        f'<figure class="shot-fig">'
+        f'  <img src="{uri}" alt="{html.escape(caption)}" loading="lazy">'
+        f'  <figcaption><strong>{html.escape(fig_no)}</strong> {html.escape(caption)}</figcaption>'
+        f'</figure>'
+    )
+
+
+def _step_card(step_no: str, title: str, desc_html: str, filename: str, fig_no: str, caption: str) -> str:
+    uri = _img_data_uri(filename)
+    return f"""
+    <div class="step-card">
+      <div class="step-head">
+        <span class="step-num">{html.escape(step_no)}</span>
+        <span class="step-title">{html.escape(title)}</span>
+      </div>
+      <div class="step-desc">{desc_html}</div>
+      <figure class="shot-fig step-fig">
+        <img src="{uri}" alt="{html.escape(caption)}" loading="lazy">
+        <figcaption><strong>{html.escape(fig_no)}</strong> {html.escape(caption)}</figcaption>
+      </figure>
+    </div>
+    """
+
+
+ARCH_SVG = """
+<svg class="arch-svg" viewBox="0 0 960 360" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="系统总体架构图">
+  <defs>
+    <linearGradient id="gTop" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#0ea5e9"/><stop offset="100%" stop-color="#0284c7"/>
+    </linearGradient>
+    <linearGradient id="gMid" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#0f766e"/><stop offset="100%" stop-color="#0d9488"/>
+    </linearGradient>
+    <linearGradient id="gBot" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#334155"/><stop offset="100%" stop-color="#1e293b"/>
+    </linearGradient>
+    <marker id="arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#475569"/>
+    </marker>
+  </defs>
+
+  <rect x="16" y="14" width="928" height="72" rx="10" fill="#f0f9ff" stroke="#0284c7" stroke-width="1.5"/>
+  <rect x="16" y="14" width="140" height="72" rx="10" fill="url(#gTop)"/>
+  <text x="86" y="46" text-anchor="middle" fill="#fff" font-size="13" font-weight="700">Web 操作界面</text>
+  <text x="86" y="64" text-anchor="middle" fill="#e0f2fe" font-size="11">浏览器直接打开</text>
+  <g font-size="11.5" fill="#0f172a" font-weight="600">
+    <rect x="172" y="26" width="112" height="48" rx="6" fill="#fff" stroke="#bae6fd"/>
+    <text x="228" y="47" text-anchor="middle">全景大屏 / 总览</text>
+    <text x="228" y="64" text-anchor="middle" font-size="10" fill="#475569">/screen · /home</text>
+
+    <rect x="296" y="26" width="142" height="48" rx="6" fill="#fff" stroke="#bae6fd"/>
+    <text x="367" y="47" text-anchor="middle">点位定义 &amp; 录数</text>
+    <text x="367" y="64" text-anchor="middle" font-size="10" fill="#475569">/points · NWP赛马/SAMP</text>
+
+    <rect x="450" y="26" width="148" height="48" rx="6" fill="#fff" stroke="#bae6fd"/>
+    <text x="524" y="47" text-anchor="middle">模型训练 &amp; 算法启动</text>
+    <text x="524" y="64" text-anchor="middle" font-size="10" fill="#475569">/training · /launch</text>
+
+    <rect x="610" y="26" width="160" height="48" rx="6" fill="#fff" stroke="#bae6fd"/>
+    <text x="690" y="47" text-anchor="middle">监视 / 统计 / 精度评价</text>
+    <text x="690" y="64" text-anchor="middle" font-size="10" fill="#475569">四线对比 · 多模型定权</text>
+
+    <rect x="782" y="26" width="148" height="48" rx="6" fill="#fff" stroke="#bae6fd"/>
+    <text x="856" y="47" text-anchor="middle">设置 / 日志 / 说明书</text>
+    <text x="856" y="64" text-anchor="middle" font-size="10" fill="#475569">/settings · /logs · /docs</text>
+  </g>
+
+  <line x1="480" y1="86" x2="480" y2="112" stroke="#475569" stroke-width="1.6" marker-end="url(#arr)"/>
+  <text x="492" y="103" font-size="10.5" fill="#475569">HTTP / JSON 接口 (127.0.0.1:18765) · 自动 Gzip 压缩</text>
+
+  <rect x="16" y="116" width="928" height="104" rx="10" fill="#f0fdfa" stroke="#0d9488" stroke-width="1.5"/>
+  <rect x="16" y="116" width="140" height="104" rx="10" fill="url(#gMid)"/>
+  <text x="86" y="160" text-anchor="middle" fill="#fff" font-size="13" font-weight="700">Python 预测服务</text>
+  <text x="86" y="179" text-anchor="middle" fill="#ccfbf1" font-size="11">周前 / 日前 / 日内</text>
+
+  <g font-size="11" fill="#0f172a">
+    <rect x="172" y="128" width="176" height="80" rx="6" fill="#fff" stroke="#99f6e4"/>
+    <text x="260" y="147" text-anchor="middle" font-weight="700" fill="#0f766e">多源天气比武与纠偏</text>
+    <text x="260" y="165" text-anchor="middle">5 路 NWP 按要素 1/RMSE² 定权</text>
+    <text x="260" y="181" text-anchor="middle">≥3 源异常值 MAD 自动剔除</text>
+    <text x="260" y="197" text-anchor="middle">本地微气象校准想开就开</text>
+
+    <rect x="360" y="128" width="188" height="80" rx="6" fill="#fff" stroke="#99f6e4"/>
+    <text x="454" y="147" text-anchor="middle" font-weight="700" fill="#0f766e">4 套算法 + 加权集成</text>
+    <text x="454" y="165" text-anchor="middle">混合特征岭回归 / 物理基线</text>
+    <text x="454" y="181" text-anchor="middle">周期相似日 / 分段非线性增强</text>
+    <text x="454" y="197" text-anchor="middle">24 维特征 · 训练期防偷看答案</text>
+
+    <rect x="560" y="128" width="182" height="80" rx="6" fill="#fff" stroke="#99f6e4"/>
+    <text x="651" y="147" text-anchor="middle" font-weight="700" fill="#0f766e">发电与负荷硬规矩</text>
+    <text x="651" y="165" text-anchor="middle">未知限电 P85 上包络去污</text>
+    <text x="651" y="181" text-anchor="middle">半夜没太阳光伏强制归零</text>
+    <text x="651" y="197" text-anchor="middle">风/光/荷不超装机 · 零串库</text>
+
+    <rect x="754" y="128" width="176" height="80" rx="6" fill="#fff" stroke="#99f6e4"/>
+    <text x="842" y="147" text-anchor="middle" font-weight="700" fill="#0f766e">后台定时排班 &amp; 算分</text>
+    <text x="842" y="165" text-anchor="middle">6 条默认三尺度定时任务</text>
+    <text x="842" y="181" text-anchor="middle">48h 自动切当前 UTC 起报</text>
+    <text x="842" y="197" text-anchor="middle">实测到库自动对账算合格率</text>
+  </g>
+
+  <line x1="295" y1="220" x2="295" y2="250" stroke="#475569" stroke-width="1.6" marker-end="url(#arr)"/>
+  <line x1="555" y1="220" x2="555" y2="250" stroke="#475569" stroke-width="1.6" marker-end="url(#arr)"/>
+  <line x1="810" y1="220" x2="810" y2="250" stroke="#475569" stroke-width="1.6" marker-end="url(#arr)"/>
+
+  <rect x="16" y="254" width="928" height="92" rx="10" fill="#f8fafc" stroke="#334155" stroke-width="1.5"/>
+  <rect x="16" y="254" width="140" height="92" rx="10" fill="url(#gBot)"/>
+  <text x="86" y="295" text-anchor="middle" fill="#fff" font-size="13" font-weight="700">三个 SQLite 库</text>
+  <text x="86" y="314" text-anchor="middle" fill="#cbd5e1" font-size="11">兼容 RTDB Native</text>
+
+  <g font-size="11" fill="#0f172a">
+    <rect x="172" y="266" width="244" height="68" rx="6" fill="#fff" stroke="#cbd5e1"/>
+    <text x="294" y="285" text-anchor="middle" font-weight="700" fill="#15803d">renewgen.db（新能源库 + 主台账）</text>
+    <text x="294" y="302" text-anchor="middle" font-size="10.2" fill="#334155">风光实测/预测、弃电记录</text>
+    <text x="294" y="318" text-anchor="middle" font-size="10.2" fill="#334155">点位表、模型表、运行与评价表</text>
+
+    <rect x="430" y="266" width="244" height="68" rx="6" fill="#fff" stroke="#cbd5e1"/>
+    <text x="552" y="285" text-anchor="middle" font-weight="700" fill="#b45309">load.db（负荷独立分库）</text>
+    <text x="552" y="302" text-anchor="middle" font-size="10.2" fill="#334155">负荷实测 / 负荷预测</text>
+    <text x="552" y="318" text-anchor="middle" font-size="10.2" fill="#334155">纯负荷点只写这里，不串新能源库</text>
+
+    <rect x="688" y="266" width="242" height="68" rx="6" fill="#fff" stroke="#cbd5e1"/>
+    <text x="809" y="285" text-anchor="middle" font-weight="700" fill="#0369a1">weather.db（气象独立分库）</text>
+    <text x="809" y="302" text-anchor="middle" font-size="10.2" fill="#334155">微气象实测、5 源 NWP、气象预测</text>
+    <text x="809" y="318" text-anchor="middle" font-size="10.2" fill="#334155">模型权重另存为 docs/models/*.json</text>
+  </g>
+</svg>
+"""
+
+
+def build_html() -> str:
+    today_str = datetime.now().strftime("%Y-%m-%d")
+
+    # 第 5 章：12 张全站模块实景截图
+    fig_screen = _embed_img("manual_01_screen.png", "图 5-1", "全景大屏（/screen）：一屏看全站风光发了多少、负荷用了多少、三个库各自存了多少数据。")
+    fig_home = _embed_img("manual_02_home.png", "图 5-2", "预测总览（/home）：切到气象域后，单看秦岭主站 P008 今日的风速、气温、辐射变化曲线。")
+    fig_pts_map = _embed_img("manual_03_points_wx_map.png", "图 5-3", "点位定义（/points · 气象域）：左边选站，右上表直接切换「微气象校准（启用/关闭）」，下面看恩克斯堡岛站位地图。")
+    fig_pts_nwp = _embed_img("manual_04_points_wx_nwp.png", "图 5-4", "点位定义 · NWP 赛马页：5 个公开天气源加上「★ 多源 NWP 加权融合」同图对比，点「★ 自动定权」直接算最优权重。")
+    fig_pts_ren = _embed_img("manual_05_points_ren_dev.png", "图 5-5", "点位定义（/points · 新能源域）：勾选站区风机和光伏设备，点「同步装机」自动算总容量，右边配好三个周期的默认模型。")
+    fig_training = _embed_img("manual_06_training.png", "图 5-6", "模型训练（/training）：选好算法和天数点「▶ 训练并落盘」，左表看每个版本是「微气象校准」还是「纯 NWP」，随时切换生效版本。")
+    fig_launch = _embed_img("manual_07_launch.png", "图 5-7", "算法启动（/launch）：左边勾点位，上面选周前/日前/日内点「▶ 启动预测」；下面管定时计划，也能行内直接点「执行」马上跑一次。")
+    fig_monitor = _embed_img("manual_08_monitor.png", "图 5-8", "预测监视（/realtime-monitor）：把实时值和日内、日前、周前三条预测线画在一张图上，右下角直接看三尺度误差有没有越来越小。")
+    fig_stats = _embed_img("manual_09_stats.png", "图 5-9", "周期统计（/stats）：按日、按月、按年汇总发电量、用电量和平均偏差，方便写运行月报。")
+    fig_eval = _embed_img("manual_10_evaluation.png", "图 5-10", "精度评价（/evaluation）：4 套算法同场比误差，新能源支持切「光伏 / 风电」，气象支持切「校准开关 + 三要素」，调好权重直接「★ 发布集成」。")
+    fig_settings = _embed_img("manual_11_settings.png", "图 5-11", "数据仓与设置（/settings）：集中改全站默认参数，下面直接看各气象站 1/RMSE² 自动定权结果和本地测站清单，右边盯紧三个库的数据条数。")
+    fig_logs = _embed_img("manual_12_logs.png", "图 5-12", "运行日志（/logs）：上面三张图看成功率和跑得最多的点位，下面按域、点位、状态一键筛查每次预测用了哪个模型文件。")
+
+    # 第 6 章：6 大实战示例教学（21 个步骤，每一步都配专属高清截图）
+    tut1_steps = "".join([
+        _step_card(
+            "步骤 1 / 4",
+            "打开新增点位窗口，填好基本档案",
+            "<p>顶部切到<strong>「新能源预测」</strong>，左边进<strong>「点位定义」</strong>，点点位树右上角<strong><code>＋ 新增</code></strong>。弹出表单后填编号（如 <code>P010</code>）、名称（<code>屋顶光伏二期 PV-002</code>）、粒度选<strong>单机</strong>、绑定气象站选 <code>P008</code>、SAMP 点位填 <code>samp_renewgen_p010</code>，保存后会立刻出现在左边树里。</p>",
+            "tut_1_1_add_point_modal.png",
+            "图 6-1",
+            "新增点位弹窗：点位编号全网查重，气象输入和粒度全部采用下拉选择，减少手工输错。",
+        ),
+        _step_card(
+            "步骤 2 / 4",
+            "勾选站区设备，一键同步装机容量并保存默认模型",
+            "<p>在左边点位树选中新建或待改点位（以 <code>P001</code> 为例），下面保持在<strong>「设备与参数」</strong>页签。在左栏设备树勾选归属该点位的风机/光伏逆变器，点工具栏<strong><code>同步装机</code></strong>（上方摘要表的风/光装机数字会马上刷新），在右栏选好周前/日前/日内默认算法后点<strong><code>保存配置</code></strong>落库。</p>",
+            "manual_05_points_ren_dev.png",
+            "图 6-2",
+            "设备树多选与装机同步：不用自己拿计算器累加每台设备功率，勾选完点一下即可汇总装机。",
+        ),
+        _step_card(
+            "步骤 3 / 4",
+            "切到「历史实测 (SAMP)」查看和微调新能源分项曲线",
+            "<p>点右侧子标签<strong><code>历史实测 (SAMP)</code></strong>。如果是既有风机又有光伏的混合站（如 <code>P001</code>），工具栏会自动给出<strong><code>总出力 / 风电 / 光伏</code></strong>三个切换按钮；纯风电或纯光伏点则直接锁定对应单列。你可以直接用鼠标拖曲线改数，或在下面的小时×分钟表格里敲数字，改完点<strong><code>保存入库</code></strong>。</p>",
+            "tut_1_3_samp_ren_p001.png",
+            "图 6-3",
+            "新能源 SAMP 历史实测编辑页：上方曲线和下方 15 分钟二维矩阵双向实时联动。",
+        ),
+        _step_card(
+            "步骤 4 / 4",
+            "新投运点位库里没数据？一键新建 96 点空白录入表",
+            "<p>如果选中的是刚建好的点位（例如还没有历史实测的 <code>P005</code>），页面会提示暂无记录并给出日期框和<strong><code>＋ 新建 96 点录入表</code></strong>按钮。选好日期点一下，立刻生成 00:00~23:45 共 96 个点位草稿（此时还没写库，放心拖曲线或填表），确认无误后再点右上角<strong><code>保存入库</code></strong>。</p>",
+            "tut_1_4_samp_blank_draft.png",
+            "图 6-4",
+            "空点位新建 96 点录入草稿：顶部状态亮出「新建待入库」，支持鼠标拖拽整条曲线快速补录。",
+        ),
+    ])
+
+    tut2_steps = "".join([
+        _step_card(
+            "步骤 1 / 4",
+            "进入 NWP 赛马页，先拉最新预报再看风速谁最准",
+            "<p>顶部切到<strong>「气象预测」</strong> → 左边进<strong>「点位定义」</strong> → 选 <code>P008 秦岭主站自动气象站</code> → 点子标签<strong><code>NWP 预报数据</code></strong>。保持<strong><code>赛马</code></strong>模式和<strong><code>风速</code></strong>，先点右上角<strong><code>⚡ 拉取 NWP</code></strong>把 5 个机构最新预报抓回来，再看下面 6 行排行表里谁的 MAE、RMSE 最低。</p>",
+            "manual_04_points_wx_nwp.png",
+            "图 6-5",
+            "风速 5 源赛马视图：支持切换周前 7d / 日前 24h / 日内 4h，6 行排行表一屏看全，无需来回滚动。",
+        ),
+        _step_card(
+            "步骤 2 / 4",
+            "切到「辐射」和「气温」，点「★ 自动定权」让系统按要素打分",
+            "<p>风速准的机构，太阳辐射不一定准。点工具栏的<strong><code>辐射</code></strong>切换查看太阳辐射 5 路曲线，然后直接点右上角<strong><code>★ 自动定权</code></strong>。后台会把 5 个源的历史预报和本地实测逐点对齐，按 <code>1/RMSE²</code> 给风速、气温、辐射<strong>分别</strong>算出最优权重并存进数据库。</p>",
+            "tut_2_2_nwp_race_solar.png",
+            "图 6-6",
+            "太阳辐射 5 源赛马视图：各气象源辐射差异一目了然，自动定权后会按各自强项分配权重。",
+        ),
+        _step_card(
+            "步骤 3 / 4",
+            "发现某个天气源个别时段明显离谱？切「编辑」态人工修点",
+            "<p>平时有 ≥3 个源时，单点离谱值会被后台 MAD 熔断自动踢掉；如果你想手动修某一路天气数据，点工具栏的<strong><code>编辑</code></strong>，下拉选定对应信源，就能在曲线上拖动或在小时×分钟表格里改完点<strong><code>保存入库</code></strong>。</p>",
+            "tut_2_3_nwp_edit_matrix.png",
+            "图 6-7",
+            "单源 NWP 精细编辑态：下拉框实时显示每个源当前的融合权重占比，下方表格无缝内嵌编辑。",
+        ),
+        _step_card(
+            "步骤 4 / 4",
+            "去「数据仓与设置」总览全站自动定权结果",
+            "<p>打开左侧<strong>「数据仓与设置」</strong>，在左下方<strong>「多源 NWP 自动定权概况 (1/RMSE²)」</strong>表里，可以一眼看清 <code>P008</code> 和 <code>P009</code> 的风速、气温、辐射各自是谁占主导权重；以后随时点行尾的<strong><code>赛马 →</code></strong>就能一键跳回对应气象站的赛马页。</p>",
+            "manual_11_settings.png",
+            "图 6-8",
+            "设置页 NWP 自动定权总览：两个气象站三要素主导信源与权重一目了然，右边同步盯紧三库行数。",
+        ),
+    ])
+
+    tut3_steps = "".join([
+        _step_card(
+            "步骤 1 / 3",
+            "先把「校准」设为关闭，看纯公开 NWP 的原始误差",
+            "<p>切到<strong>「气象预测」</strong>域 → 进<strong>「精度评价」</strong> → 选中 <code>P008</code> 并切到有实测数据的日期（例如点表格里的 <code>库内最新</code> 跳到 <code>2025-04-01</code>）。在左上角下拉框选<strong><code>校准: 关闭</code></strong>，记下此时纯公开 NWP 的风速误差：集成 <code>MAE = 0.392 m/s</code>、<code>R² = 0.895</code>。</p>",
+            "tut_3_1_eval_wx_cal_off.png",
+            "图 6-9",
+            "校准关闭（纯公开 NWP）验证结果：风速集成 MAE 为 0.392 m/s，R² 为 0.895，散点分布相对发散。",
+        ),
+        _step_card(
+            "步骤 2 / 3",
+            "在同一页面切为「校准: 启用」，亲眼看误差降了多少",
+            "<p>不动日期和点位，把左上角下拉框改成<strong><code>校准: 启用</code></strong>。系统立刻用本地微气象历史实测对 NWP 做偏差学习并重算：风速集成误差从 <code>0.392 m/s</code> 直接降到 <strong><code>0.095 m/s</code></strong>，<code>R²</code> 从 <code>0.895</code> 升到 <strong><code>0.991</code></strong>，左下散点紧贴 <code>y = x</code> 基准线。</p>",
+            "tut_3_2_eval_wx_cal_on.png",
+            "图 6-10",
+            "校准启用（叠加本地微气象 MOS 校准）验证结果：风速 MAE 下降 75%，R² 达到 0.991。",
+        ),
+        _step_card(
+            "步骤 3 / 3",
+            "按现场传感器健康情况，在「点位定义」一键决定开或关",
+            "<p>确认校准效果好，就在气象域<strong>「点位定义」</strong>的摘要表里保持该站<strong><code>微气象校准：启用</code></strong>；哪天现场风杯结冰或探头维修失真，只要点一下这个绿色徽标改成<strong><code>关闭</code></strong>，全站马上退回纯公开多源 NWP，不会把坏数据带进模型。</p>",
+            "manual_03_points_wx_map.png",
+            "图 6-11",
+            "气象点位摘要表「微气象校准」列：单点一键启停落盘，不需要停服改配置文件。",
+        ),
+    ])
+
+    tut4_steps = "".join([
+        _step_card(
+            "步骤 1 / 3",
+            "在「新能源预测」域给 P001 训练一套「分段非线性增强」模型",
+            "<p>顶部选<strong>「新能源预测」</strong> → 进<strong>「模型训练」</strong> → 左边选混合站 <code>P001</code>，右上策略选<strong><code>分段非线性增强</code></strong>、训练窗选 <code>30 天</code>（后台自动按 <code>30 × 96 = 2880</code> 步处理），点<strong><code>▶ 训练并落盘</code></strong>。这套模型只训 <code>pv_power_kw</code> 和 <code>wind_power_kw</code>，写上「新能源」域标签。</p>",
+            "tut_4_1_train_ren_p001.png",
+            "图 6-12",
+            "新能源域 P001 模型训练页：台账展示算法策略、周期、特性徽标、MAE 和生效状态。",
+        ),
+        _step_card(
+            "步骤 2 / 3",
+            "切到「负荷预测」域给同一个 P001 训练「周期相似日加权」",
+            "<p>顶部切到<strong>「负荷预测」</strong> → 同样选中 <code>P001</code>，这次策略选<strong><code>周期相似日加权</code></strong>，点<strong><code>▶ 训练并落盘</code></strong>。新模型只训 <code>load_kw</code>（受 260 kW 上限约束），挂在「负荷」域下——<strong>绝不会把刚才新能源域的生效模型顶成归档</strong>。</p>",
+            "tut_4_2_train_load_p001.png",
+            "图 6-13",
+            "负荷域 P001 模型训练页：负荷域独立维护自己的生效模型版本，与新能源域完全隔离。",
+        ),
+        _step_card(
+            "步骤 3 / 3",
+            "去「算法启动」核对各点生效模型并按域独立启动",
+            "<p>进入负荷域<strong>「算法启动」</strong>，左边点位树每个点位下面都会写明当前挂的是哪个磁盘生效模型（或在线兜底）。勾选点位点<strong><code>▶ 启动预测</code></strong>，负荷域只会把算出的负荷写进 <code>load.db</code>，绝不往 <code>renewgen.db</code> 串写一行垃圾数据。</p>",
+            "tut_4_3_launch_load.png",
+            "图 6-14",
+            "负荷域算法启动页：支持勾选全网/分区/单体负荷批量计算，并可指定历史归档模型做回放对比。",
+        ),
+    ])
+
+    tut5_steps = "".join([
+        _step_card(
+            "步骤 1 / 3",
+            "在「算法启动」切换周前 / 日前 / 日内（或直接点定时计划「执行」）",
+            "<p>进<strong>「算法启动」</strong>，左边勾选要算的点位，上面依次切<strong><code>周前 7d</code></strong>（672 点）、<strong><code>日前 24h</code></strong>（96 点）、<strong><code>日内 4h</code></strong>（16 点）并点<strong><code>▶ 启动预测</code></strong>。懒得手动勾点位时，直接在左下方「自动定时计划」表里点对应行的<strong><code>执行</code></strong>按钮，马上按计划跑一遍。</p>",
+            "tut_5_1_launch_week_ahead.png",
+            "图 6-15",
+            "算法启动周前 7d 态：左下方定时计划表清晰列出覆盖点位（如 P008,P009）并带行内「执行」按钮。",
+        ),
+        _step_card(
+            "步骤 2 / 3",
+            "打开「预测监视」看四条线贴不贴、误差收不收敛",
+            "<p>进<strong>「预测监视」</strong>，选好点位和日期（以新能源域 <code>P001</code> · <code>2025-04-07</code> 为例）。左上角四条线（绿实测、蓝日内、黄日前、紫周前）叠在一张图里；看右下角「误差矩阵」，正常情况下日内超短期误差最小、日前次之、周前略大，顶部绿标会直接算出日内比周前 RMSE 降了多少百分比。</p>",
+            "manual_08_monitor.png",
+            "图 6-16",
+            "预测监视四线同图：顶部可单独开关任意一条曲线，支持当日/当月/当年步进和一键导出 CSV。",
+        ),
+        _step_card(
+            "步骤 3 / 3",
+            "切到纯风电点位 P002，验证变量自动裁剪与空日快速跳转",
+            "<p>在左边点位树点一下纯风机群 <code>P002</code>：注意左上角监测变量下拉框<strong>自动只剩「风电出力 (kW)」</strong>，不会再出现无意义的光伏选项误导值班员；如果今天还没到实测或预测，工具栏会亮出蓝色<strong><code>库内最新 YYYY-MM-DD</code></strong>按钮，点一下直接跳到有数据的那一天。</p>",
+            "tut_5_3_monitor_p002_wind.png",
+            "图 6-17",
+            "纯风电 P002 监视视图：下拉变量随点位装机自动裁剪，无数据时醒目提示一键跳库内最新日期。",
+        ),
+    ])
+
+    tut6_steps = "".join([
+        _step_card(
+            "步骤 1 / 4",
+            "在「精度评价」先看光伏 4 套算法的对比和散点图",
+            "<p>切到<strong>「新能源预测」</strong> → 进<strong>「精度评价」</strong> → 选 <code>P001</code> 并跳到 <code>2025-04-07</code>，点击左上角<strong><code>光伏</code></strong>按钮。左边看 4 套算法虚线与绿色加权集成实线的走势，左下看散点图是否紧贴 <code>y = x</code> 对角线，右边核对每个算法的 MAE、RMSE 和 R²。</p>",
+            "tut_6_1_eval_ren_pv.png",
+            "图 6-18",
+            "新能源精度评价 · 光伏视图：单点多目标自动出现「光伏 / 风电」切换，所有图表和指标表同步刷新。",
+        ),
+        _step_card(
+            "步骤 2 / 4",
+            "切到「风电」核对误差，微调权重并点击「★ 发布集成」",
+            "<p>点左上角<strong><code>风电</code></strong>按钮查看风电预测精度。觉得自动算的权重还想微调？直接点右边「权重」列里的数字框改好（无多余外框，像 Excel 一样顺手），点<strong><code>应用</code></strong>预览效果，满意后点蓝色主按钮<strong><code>★ 发布集成</code></strong>，系统马上生成一条 <code>ENS-*</code> 正式集成结果入库。</p>",
+            "tut_6_2_eval_ren_wind.png",
+            "图 6-19",
+            "新能源精度评价 · 风电视图：支持自动定权、表格内直接改权重与一键发布集成曲线。",
+        ),
+        _step_card(
+            "步骤 3 / 4",
+            "去「运行日志」按域筛查，确认每次计算到底用了哪个模型",
+            "<p>进<strong>「运行日志」</strong>，在工具栏下拉选<strong><code>气象</code></strong>（或新能源/负荷、具体点位、仅失败），下面的「预测运行」表立刻过滤出对应记录。看<strong><code>使用模型</code></strong>那一列：绿色带编号的是加载了磁盘模型文件，灰色的是在线兜底；遇到失败记录直接点行尾<strong><code>重试</code></strong>。</p>",
+            "tut_6_3_logs_filtered.png",
+            "图 6-20",
+            "运行日志 · 预测运行按域筛选：单行工具栏支持域/点位/状态三联筛选，导出 CSV 同步只导出当前筛选结果。",
+        ),
+        _step_card(
+            "步骤 4 / 4",
+            "切「模型训练」标签查训练台账，并用 API 把结果接给调度系统",
+            "<p>点日志页签<strong><code>模型训练</code></strong>，可核查每次训练的归属域、产出模型编号、样本数和状态。外部微网能量管理系统（EMS）只需按下面三条命令即可直接拉取 96 点调度曲线或主动触发一次预测：</p>"
+            "<pre><code># 1. 拉取 P001 日前 24h 调度输入曲线（JSON，含风光/负荷/净负荷/渗透率）\n"
+            "curl \"http://127.0.0.1:18765/api/dispatch-input?point_id=P001&amp;horizon=day_ahead\"\n\n"
+            "# 2. 导出 CSV 文件，直接喂给离线优化调度程序\n"
+            "curl -o dispatch_p001_da.csv \"http://127.0.0.1:18765/api/dispatch-input?point_id=P001&amp;horizon=day_ahead&amp;format=csv\"\n\n"
+            "# 3. 外部程序触发一次新能源域日前预测（自动读取各点当前生效模型）\n"
+            "curl -X POST \"http://127.0.0.1:18765/api/run\" -H \"Content-Type: application/json\" ^\n"
+            "  -d \"{{\\\"point_ids\\\":[\\\"P001\\\",\\\"P002\\\"],\\\"horizon\\\":\\\"day_ahead\\\",\\\"kind\\\":\\\"energy\\\",\\\"domain\\\":\\\"renewable\\\",\\\"trigger\\\":\\\"api\\\"}}\"</code></pre>",
+            "tut_6_4_logs_train_tab.png",
+            "图 6-21",
+            "运行日志 · 模型训练标签页：完整追溯每一次离线训练或滚动更新的域、产出模型与样本数。",
+        ),
+    ])
+
+    return f"""<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>南极考察站高比例新能源预测平台 · 软件说明书</title>
+  <style>
+    :root {{
+      --ink: #0f172a;
+      --ink-2: #334155;
+      --ink-3: #64748b;
+      --bg: #f8fafc;
+      --paper: #ffffff;
+      --border: #e2e8f0;
+      --border-strong: #cbd5e1;
+      --accent: #0284c7;
+      --accent-dark: #0369a1;
+      --accent-soft: #e0f2fe;
+      --ok: #0f766e;
+      --ok-soft: #ccfbf1;
+      --warn: #b45309;
+      --warn-soft: #fef3c7;
+      --code-bg: #0f172a;
+      --code-ink: #e2e8f0;
+      --font-sans: "Inter", "PingFang SC", "Microsoft YaHei", system-ui, -apple-system, sans-serif;
+      --font-mono: "JetBrains Mono", "Cascadia Code", Consolas, ui-monospace, monospace;
+    }}
+    * {{ box-sizing: border-box; }}
+    html {{ scroll-behavior: smooth; }}
+    body {{
+      margin: 0;
+      font-family: var(--font-sans);
+      font-size: 14px;
+      line-height: 1.75;
+      color: var(--ink);
+      background: var(--bg);
+    }}
+
+    .doc-topbar {{
+      position: sticky;
+      top: 0;
+      z-index: 50;
+      height: 52px;
+      background: rgba(15, 23, 42, 0.96);
+      backdrop-filter: blur(10px);
+      color: #f8fafc;
+      border-bottom: 1px solid rgba(148, 163, 184, 0.25);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 24px;
+    }}
+    .doc-topbar-brand {{
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 700;
+      font-size: 14px;
+    }}
+    .doc-topbar-badge {{
+      display: inline-grid;
+      place-items: center;
+      width: 24px;
+      height: 24px;
+      border-radius: 6px;
+      background: linear-gradient(135deg, #0ea5e9, #0284c7);
+      color: #fff;
+      font-family: var(--font-mono);
+      font-size: 13px;
+    }}
+    .doc-topbar-actions {{ display: flex; align-items: center; gap: 8px; }}
+    .doc-btn {{
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      height: 30px;
+      padding: 0 12px;
+      border-radius: 6px;
+      border: 1px solid rgba(148, 163, 184, 0.35);
+      background: rgba(30, 41, 59, 0.85);
+      color: #f1f5f9;
+      text-decoration: none;
+      font-size: 12.5px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background 140ms ease, border-color 140ms ease;
+    }}
+    .doc-btn:hover {{ background: #1e293b; border-color: #38bdf8; color: #fff; }}
+    .doc-btn.primary {{ background: #0284c7; border-color: #0ea5e9; color: #fff; }}
+    .doc-btn.primary:hover {{ background: #0369a1; }}
+    .doc-btn.ok {{ background: #0f766e; border-color: #14b8a6; color: #fff; }}
+    .doc-btn.ok:hover {{ background: #115e59; }}
+
+    .doc-layout {{
+      max-width: 1360px;
+      margin: 0 auto;
+      display: grid;
+      grid-template-columns: 272px minmax(0, 1fr);
+      gap: 24px;
+      padding: 24px;
+      align-items: start;
+    }}
+    .doc-toc {{
+      position: sticky;
+      top: 72px;
+      max-height: calc(100vh - 96px);
+      overflow-y: auto;
+      background: var(--paper);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 16px 14px;
+      box-shadow: 0 2px 10px rgba(15, 23, 42, 0.04);
+    }}
+    .doc-toc h3 {{
+      margin: 0 0 10px;
+      font-size: 12px;
+      letter-spacing: 0.06em;
+      color: var(--ink-3);
+      padding-bottom: 8px;
+      border-bottom: 1px solid var(--border);
+    }}
+    .doc-toc ul {{ list-style: none; margin: 0; padding: 0; }}
+    .doc-toc li {{ margin: 2px 0; }}
+    .doc-toc a {{
+      display: block;
+      padding: 4px 8px;
+      border-radius: 5px;
+      color: var(--ink-2);
+      text-decoration: none;
+      font-size: 12.5px;
+      line-height: 1.45;
+      transition: background 120ms ease, color 120ms ease;
+    }}
+    .doc-toc a:hover {{ background: var(--accent-soft); color: var(--accent-dark); }}
+    .doc-toc .toc-sub {{ padding-left: 14px; }}
+    .doc-toc .toc-sub a {{ font-size: 12px; color: var(--ink-3); padding: 2.5px 8px; }}
+
+    .doc-paper {{
+      background: var(--paper);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 40px 48px 56px;
+      box-shadow: 0 4px 20px rgba(15, 23, 42, 0.05);
+      min-width: 0;
+    }}
+
+    .doc-cover {{
+      padding: 30px 32px;
+      border-radius: 12px;
+      background: linear-gradient(135deg, #0f172a 0%, #164e63 58%, #0369a1 100%);
+      color: #f8fafc;
+      margin-bottom: 32px;
+    }}
+    .doc-cover-kicker {{
+      display: inline-block;
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      letter-spacing: 0.08em;
+      padding: 3px 10px;
+      border-radius: 999px;
+      background: rgba(56, 189, 248, 0.22);
+      border: 1px solid rgba(56, 189, 248, 0.45);
+      color: #bae6fd;
+      margin-bottom: 12px;
+    }}
+    .doc-cover h1 {{
+      margin: 0 0 10px;
+      font-size: 28px;
+      line-height: 1.25;
+      color: #ffffff;
+    }}
+    .doc-cover-sub {{
+      margin: 0 0 22px;
+      font-size: 14.5px;
+      color: #cbd5e1;
+      max-width: 800px;
+    }}
+    .doc-meta-grid {{
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 10px;
+    }}
+    .doc-meta-card {{
+      background: rgba(15, 23, 42, 0.42);
+      border: 1px solid rgba(148, 163, 184, 0.28);
+      border-radius: 8px;
+      padding: 9px 12px;
+    }}
+    .doc-meta-card span {{ display: block; font-size: 11px; color: #94a3b8; }}
+    .doc-meta-card strong {{ display: block; margin-top: 2px; font-size: 13px; color: #f8fafc; font-family: var(--font-mono); }}
+
+    h2 {{
+      margin: 38px 0 14px;
+      padding: 8px 0 8px 14px;
+      border-left: 4px solid var(--accent);
+      border-bottom: 1px solid var(--border);
+      font-size: 20px;
+      color: var(--ink);
+      line-height: 1.3;
+      scroll-margin-top: 72px;
+    }}
+    h3 {{
+      margin: 24px 0 10px;
+      font-size: 16px;
+      color: var(--accent-dark);
+      line-height: 1.35;
+      scroll-margin-top: 72px;
+    }}
+    h4 {{ margin: 16px 0 6px; font-size: 14.5px; color: var(--ink); }}
+    p {{ margin: 0 0 10px; color: var(--ink-2); }}
+    ul, ol {{ margin: 0 0 12px; padding-left: 22px; color: var(--ink-2); }}
+    li {{ margin: 4px 0; }}
+    code {{
+      font-family: var(--font-mono);
+      font-size: 12.2px;
+      padding: 1.5px 5px;
+      border-radius: 4px;
+      background: #f1f5f9;
+      color: #0f172a;
+      border: 1px solid #e2e8f0;
+    }}
+    pre {{
+      margin: 10px 0 12px;
+      padding: 12px 16px;
+      border-radius: 8px;
+      background: var(--code-bg);
+      color: var(--code-ink);
+      overflow-x: auto;
+      font-family: var(--font-mono);
+      font-size: 12px;
+      line-height: 1.55;
+      border: 1px solid #1e293b;
+    }}
+    pre code {{ background: transparent; color: inherit; border: 0; padding: 0; font-size: inherit; }}
+
+    .callout {{
+      margin: 12px 0 16px;
+      padding: 11px 15px;
+      border-radius: 8px;
+      border-left: 4px solid var(--accent);
+      background: #f0f9ff;
+      color: var(--ink-2);
+      font-size: 13.5px;
+    }}
+    .callout.ok {{ border-left-color: var(--ok); background: #f0fdfa; }}
+    .callout.warn {{ border-left-color: var(--warn); background: #fffbeb; }}
+    .callout strong {{ color: var(--ink); }}
+
+    .feature-grid {{
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 12px;
+      margin: 12px 0 18px;
+    }}
+    .feature-card {{
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      padding: 12px 14px;
+      background: #fafcff;
+      break-inside: avoid;
+    }}
+    .feature-card h4 {{ margin: 0 0 5px; font-size: 14px; color: var(--accent-dark); }}
+    .feature-card p {{ margin: 0; font-size: 13px; line-height: 1.6; }}
+
+    /* 示例教学区块 & 一步一图卡片 */
+    .tutorial-section {{
+      margin: 22px 0 30px;
+      border: 1px solid var(--border-strong);
+      border-radius: 12px;
+      overflow: hidden;
+      background: #fff;
+    }}
+    .tutorial-head {{
+      background: linear-gradient(90deg, #0f172a, #1e3a5f);
+      color: #f8fafc;
+      padding: 12px 18px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }}
+    .tutorial-head h3 {{
+      margin: 0;
+      font-size: 15.5px;
+      color: #ffffff;
+    }}
+    .tutorial-tag {{
+      font-family: var(--font-mono);
+      font-size: 11px;
+      padding: 3px 9px;
+      border-radius: 999px;
+      background: rgba(56, 189, 248, 0.25);
+      border: 1px solid rgba(125, 211, 252, 0.45);
+      color: #e0f2fe;
+      font-weight: 600;
+      white-space: nowrap;
+    }}
+    .tutorial-intro {{
+      padding: 12px 18px 8px;
+      background: #f8fafc;
+      border-bottom: 1px solid var(--border);
+      font-size: 13.5px;
+      color: var(--ink-2);
+    }}
+    .tutorial-steps-wrap {{
+      padding: 14px 18px 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }}
+    .step-card {{
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      padding: 12px 14px 10px;
+      background: #ffffff;
+      break-inside: avoid;
+    }}
+    .step-head {{
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      margin-bottom: 6px;
+    }}
+    .step-num {{
+      display: inline-block;
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      font-weight: 700;
+      padding: 2px 9px;
+      border-radius: 999px;
+      background: var(--accent);
+      color: #fff;
+      white-space: nowrap;
+    }}
+    .step-title {{
+      font-size: 14.5px;
+      font-weight: 700;
+      color: var(--ink);
+    }}
+    .step-desc p {{ margin: 0 0 8px; font-size: 13.5px; }}
+    .step-fig {{ margin: 8px 0 2px !important; padding: 8px !important; }}
+    .tutorial-result {{
+      margin: 0 18px 16px;
+      padding: 10px 14px;
+      border-radius: 8px;
+      background: #f0fdfa;
+      border: 1px solid #99f6e4;
+      font-size: 13px;
+      color: #115e59;
+      break-inside: avoid;
+    }}
+
+    table {{
+      width: 100%;
+      border-collapse: collapse;
+      margin: 10px 0 16px;
+      font-size: 13px;
+    }}
+    th, td {{
+      border: 1px solid var(--border);
+      padding: 7px 10px;
+      text-align: left;
+      vertical-align: middle;
+    }}
+    th {{ background: #f1f5f9; color: var(--ink); font-weight: 700; white-space: nowrap; }}
+    tbody tr:nth-child(even) {{ background: #fafcff; }}
+    td.mono, th.mono {{ font-family: var(--font-mono); font-size: 12px; }}
+
+    .arch-wrap {{
+      margin: 14px 0 18px;
+      padding: 14px;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      background: #fff;
+      break-inside: avoid;
+    }}
+    .arch-svg {{ width: 100%; height: auto; display: block; }}
+    .shot-fig {{
+      margin: 14px 0 20px;
+      padding: 10px;
+      border: 1px solid var(--border-strong);
+      border-radius: 10px;
+      background: #f8fafc;
+      break-inside: avoid;
+    }}
+    .shot-fig img {{
+      width: 100%;
+      height: auto;
+      display: block;
+      border-radius: 6px;
+      border: 1px solid #cbd5e1;
+      box-shadow: 0 4px 12px rgba(15, 23, 42, 0.12);
+    }}
+    .shot-fig figcaption {{
+      margin-top: 7px;
+      font-size: 12.5px;
+      color: var(--ink-2);
+      line-height: 1.5;
+      padding: 0 4px;
+    }}
+    .shot-fig figcaption strong {{ color: var(--accent-dark); margin-right: 4px; }}
+
+    .badge {{
+      display: inline-block;
+      padding: 1px 7px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 600;
+      background: var(--accent-soft);
+      color: var(--accent-dark);
+      vertical-align: middle;
+    }}
+    .badge.ok {{ background: var(--ok-soft); color: var(--ok); }}
+    .badge.warn {{ background: var(--warn-soft); color: var(--warn); }}
+
+    .doc-footer {{
+      margin-top: 40px;
+      padding-top: 16px;
+      border-top: 1px solid var(--border);
+      font-size: 12px;
+      color: var(--ink-3);
+      display: flex;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 8px;
+    }}
+
+    @media (max-width: 1024px) {{
+      .doc-layout {{ grid-template-columns: 1fr; padding: 14px; }}
+      .doc-toc {{ position: static; max-height: none; }}
+      .doc-paper {{ padding: 24px 20px; }}
+      .doc-meta-grid, .feature-grid {{ grid-template-columns: 1fr; }}
+    }}
+
+    @media print {{
+      @page {{ size: A4 portrait; margin: 13mm 11mm 14mm 11mm; }}
+      body {{ background: #fff; font-size: 10.5pt; line-height: 1.55; }}
+      .doc-topbar, .doc-toc {{ display: none !important; }}
+      .doc-layout {{ display: block; max-width: none; padding: 0; margin: 0; }}
+      .doc-paper {{ border: 0; box-shadow: none; padding: 0; border-radius: 0; }}
+      .doc-cover {{
+        -webkit-print-color-adjust: exact;
+        print-color-adjust: exact;
+        page-break-after: always;
+      }}
+      .tutorial-head, .step-num, pre {{
+        -webkit-print-color-adjust: exact;
+        print-color-adjust: exact;
+      }}
+      h2 {{ page-break-after: avoid; margin-top: 20px; font-size: 14.5pt; }}
+      h3 {{ page-break-after: avoid; margin-top: 14px; font-size: 12pt; }}
+      .shot-fig, .arch-wrap, .step-card, .feature-card, .callout, .tutorial-result, pre {{ break-inside: avoid; }}
+      .tutorial-section {{ break-inside: auto; }}
+      table {{ font-size: 9.2pt; }}
+      pre {{ white-space: pre-wrap; word-break: break-all; }}
+      a {{ color: var(--ink); text-decoration: none; }}
+    }}
+  </style>
+</head>
+<body>
+  <header class="doc-topbar">
+    <div class="doc-topbar-brand">
+      <span class="doc-topbar-badge">F</span>
+      <span>南极考察站高比例新能源预测平台 · 软件说明书</span>
+    </div>
+    <div class="doc-topbar-actions">
+      <a class="doc-btn" href="/screen">← 返回预测平台</a>
+      <a class="doc-btn primary" href="/api/manual/download?format=html" download>↓ 下载 HTML</a>
+      <a class="doc-btn ok" href="/api/manual/download?format=pdf" download>↓ 下载 PDF</a>
+      <button type="button" class="doc-btn" onclick="window.print()">打印</button>
+    </div>
+  </header>
+
+  <div class="doc-layout">
+    <aside class="doc-toc" aria-label="说明书目录">
+      <h3>目录导航</h3>
+      <ul>
+        <li><a href="#ch1">1. 项目背景、设计目的与产品特征</a>
+          <ul class="toc-sub">
+            <li><a href="#sec1-1">1.1 项目背景</a></li>
+            <li><a href="#sec1-2">1.2 设计目的</a></li>
+            <li><a href="#sec1-3">1.3 产品特征</a></li>
+          </ul>
+        </li>
+        <li><a href="#ch2">2. 系统怎么搭的、数据怎么流</a></li>
+        <li><a href="#ch3">3. 预测是怎么算出来的</a>
+          <ul class="toc-sub">
+            <li><a href="#sec3-1">3.1 模型看哪些信息（24 维特征）</a></li>
+            <li><a href="#sec3-2">3.2 4 套算法与加权集成</a></li>
+            <li><a href="#sec3-3">3.3 气象防偷看与微气象校准</a></li>
+            <li><a href="#sec3-4">3.4 五个天气源怎么比武定权</a></li>
+            <li><a href="#sec3-5">3.5 发电和负荷必须守的硬规矩</a></li>
+          </ul>
+        </li>
+        <li><a href="#ch4">4. 周前、日前、日内怎么排班</a></li>
+        <li><a href="#ch5">5. 网页每个页面怎么用（图解）</a>
+          <ul class="toc-sub">
+            <li><a href="#sec5-0">5.0 顶栏与侧边栏通用操作</a></li>
+            <li><a href="#sec5-1">5.1 全景大屏 (/screen)</a></li>
+            <li><a href="#sec5-2">5.2 预测总览 (/home)</a></li>
+            <li><a href="#sec5-3">5.3 点位定义 (/points)</a></li>
+            <li><a href="#sec5-4">5.4 模型训练 (/training)</a></li>
+            <li><a href="#sec5-5">5.5 算法启动 (/launch)</a></li>
+            <li><a href="#sec5-6">5.6 预测监视 (/realtime-monitor)</a></li>
+            <li><a href="#sec5-7">5.7 周期统计 (/stats)</a></li>
+            <li><a href="#sec5-8">5.8 精度评价 (/evaluation)</a></li>
+            <li><a href="#sec5-9">5.9 数据仓与设置 (/settings)</a></li>
+            <li><a href="#sec5-10">5.10 运行日志 (/logs)</a></li>
+          </ul>
+        </li>
+        <li><a href="#ch6">6. 手把手实战示例教学（一步一图）</a>
+          <ul class="toc-sub">
+            <li><a href="#tut1">示例 1：新建点位、同步装机与录数</a></li>
+            <li><a href="#tut2">示例 2：多源 NWP 赛马与自动定权</a></li>
+            <li><a href="#tut3">示例 3：微气象校准开关效果对比</a></li>
+            <li><a href="#tut4">示例 4：混合站分域独立训练</a></li>
+            <li><a href="#tut5">示例 5：三尺度启动与四线收敛监视</a></li>
+            <li><a href="#tut6">示例 6：调权发布集成与日志/API 追溯</a></li>
+          </ul>
+        </li>
+        <li><a href="#ch7">7. 怎么判断预测准不准（指标说明）</a></li>
+        <li><a href="#ch8">8. 三个数据库与 RTDB 怎么对接</a></li>
+        <li><a href="#ch9">9. REST API 接口速查表</a></li>
+        <li><a href="#ch10">10. 启动部署、测试与故障排查</a></li>
+        <li><a href="#ch11">11. 项目总结</a></li>
+      </ul>
+    </aside>
+
+    <main class="doc-paper">
+      <section class="doc-cover">
+        <span class="doc-cover-kicker">FORECAST · 南极秦岭站微电网预测软件手册</span>
+        <h1>南极考察站高比例新能源预测平台<br>软件使用与技术说明书</h1>
+        <p class="doc-cover-sub">
+          一份写给一线值班员、微网调度员和运维开发同事的实用手册：讲清楚这套软件为什么做、怎么算、每个页面怎么点、每步操作长什么样，照着看就能上手干活。
+        </p>
+        <div class="doc-meta-grid">
+          <div class="doc-meta-card"><span>软件版本</span><strong>v3.2 (Schema v9)</strong></div>
+          <div class="doc-meta-card"><span>时间颗粒度</span><strong>15 分钟 (96 点/天)</strong></div>
+          <div class="doc-meta-card"><span>实景配图</span><strong>33 幅高清图解</strong></div>
+          <div class="doc-meta-card"><span>更新日期</span><strong>{today_str}</strong></div>
+        </div>
+      </section>
+
+      <!-- ==================== 第 1 章 ==================== -->
+      <h2 id="ch1">1. 项目背景、设计目的与产品特征</h2>
+
+      <h3 id="sec1-1">1.1 项目背景</h3>
+      <p>
+        中国南极秦岭站建在罗斯海恩克斯堡岛（74°56'S, 163°42'E），四周全是冰海和裸岩，没有外部大电网可以依托，是一座完完全全自己发、自己用的孤立微电网。站上运一吨柴油成本极高，还会带来碳排放和环保压力，因此规划了高比例的风电、光伏配合储能和柴油机备用。
+      </p>
+      <p>
+        但极地跑高比例新能源，比内陆电站难得多：
+      </p>
+      <ul>
+        <li><strong>天气脾气大：</strong>这里动辄零下二三十度，恩克斯堡岛北坡常年有突发性下降风，风速几小时内可以从 3 m/s 飙到 20 m/s 以上；太阳半年极昼、半年极夜，光伏出力季节落差极大。</li>
+        <li><strong>用电跟着冷暖走：</strong>考察站不是普通小区，供暖锅炉、海水淡化和科研设备是大头。寒潮和大风一来，屋里散热量猛增，负荷跟着往上窜，正好撞上天气剧变。</li>
+        <li><strong>历史数据不干净：</strong>微网孤网运行时经常主动限风限光，如果直接拿被限电拉低的历史功率去训练模型，算出来的预测值也会跟着偏低；另外各家公开气象预报在南极高纬地区各有偏差，靠人肉猜哪家准根本不靠谱。</li>
+        <li><strong>靠人盯屏算不过来：</strong>如果提前不知道未来 4 小时、明天 24 小时和下周 7 天大概能发多少风光、要用多少电，调度员就很难提前决定储能该充还是该放、柴油机要不要热备用，结果要么白白弃风弃光，要么突发供电缺口。</li>
+      </ul>
+
+      <h3 id="sec1-2">1.2 设计目的</h3>
+      <p>
+        做这套软件的目的很实在——<strong>把“未来一段时间能发多少电、要用多少电、刮多大风、有多冷”提前算准，并直接送给微网调度系统用</strong>，具体要解决 5 件具体的事：
+      </p>
+      <ol>
+        <li><strong>管好三类预测，各干各的不打架：</strong>把<strong>气象预测</strong>（风速、气温、太阳辐射）、<strong>新能源预测</strong>（光伏、风电）和<strong>负荷预测</strong>（全站、分区、单台大负荷）分清边界，先算准天气，再拿天气算发电和用电。</li>
+        <li><strong>覆盖三个常用调度时间尺度：</strong>
+          <strong>周前（7 天，672 点）</strong>拿来排检修和周计划；
+          <strong>日前（24 小时，96 点）</strong>拿来做次日发用电与储能计划；
+          <strong>日内超短期（4 小时，16 点）</strong>每 15 分钟滚一次，紧跟眼前的阵风和云层变化。</li>
+        <li><strong>解决“天气源太多不知信谁”和“本地气象站怎么用”：</strong>同时接 5 路公开 NWP，让它们拿历史实测公开比武、自动定权重；现场有测风塔/自动气象站时可以打开本地微气象校准来纠偏，传感器坏了也能一键关掉切回纯公开天气。</li>
+        <li><strong>让模型守住物理常识：</strong>半夜没太阳时，光伏不能算出零点几千瓦的“鬼电”；额定 65 kW 的供暖主机，预测负荷绝不能飙到 80 kW；纯风电场绝不能算出负荷写进负荷库。</li>
+        <li><strong>打开浏览器就能干完所有活：</strong>从新建点位、勾设备同步装机、补录历史数据、训练切模型、定时自动跑，到画图查误差、导 CSV、给 EMS 供数，全在一个轻量本地网页里完成，不依赖复杂云端组件。</li>
+      </ol>
+
+      <h3 id="sec1-3">1.3 产品特征</h3>
+      <div class="feature-grid">
+        <div class="feature-card">
+          <h4>1. 三域硬隔离，数据绝不串库</h4>
+          <p>气象入 <code>weather.db</code>、新能源入 <code>renewgen.db</code>、负荷入 <code>load.db</code>。纯风电、纯光伏、纯负荷点位只训、只算、只写自己该有的列；混合站 <code>P001</code> 在新能源域和负荷域各自维护独立生效模型，互不顶替。</p>
+        </div>
+        <div class="feature-card">
+          <h4>2. 五路天气源按要素比武 + 脏数据熔断</h4>
+          <p>同一套气象源，风速、气温、辐射分开按 <code>1/RMSE²</code> 算最优权重（谁哪项准就多听谁的）；只要有 3 个以上可用源，某个接口抽风传个离谱极值会被中位数算法自动踢出融合。</p>
+        </div>
+        <div class="feature-card">
+          <h4>3. 本地微气象校准，想开就开、想关就关</h4>
+          <p>支持全局默认、单站开关、单次训练/启动/评价临时覆写三层控制。实测在 <code>P008</code> 上开启校准后风速 MAE 从 <code>0.392</code> 降到 <code>0.095 m/s</code>；探头检修时一键关闭即可零风险切回纯 NWP。</p>
+        </div>
+        <div class="feature-card">
+          <h4>4. 懂极地物理规律，不乱报越限和“夜光”</h4>
+          <p>特征里直接塞进极地采暖温差、风寒热损和风速立方项；全 4 套算法统一强制夜间零辐照光伏归零（同时带辐射传感器离线守卫，不误杀缺测历史）；限电历史自动上包络去污；风/光/荷全部有容量硬顶。</p>
+        </div>
+        <div class="feature-card">
+          <h4>5. 离线单机可跑，直通 RTDB 实时库</h4>
+          <p>纯 Python + SQLite3（WAL 模式），不需要装 MySQL、Redis 或前端编译环境；三库自带 RTDB Native 元数据目录，外部实时库程序可直接读写；每个训练好的模型都落盘成可读 JSON 文件，版本随时切换。</p>
+        </div>
+        <div class="feature-card">
+          <h4>6. 高密度工控界面，曲线能拿鼠标直接拖</h4>
+          <p>少废话、多图表，80% 以上屏幕留给曲线和数据表；支持 14 套深浅/科幻主题和中/英/俄三语；NWP 和 SAMP 历史曲线支持鼠标直接拖拽改点，改完与下方小时×分钟无框表格同步入库。</p>
+        </div>
+      </div>
+
+      <!-- ==================== 第 2 章 ==================== -->
+      <h2 id="ch2">2. 系统怎么搭的、数据怎么流</h2>
+      <p>
+        整套软件结构很清爽，分成三层：最上面是浏览器打开的 Web 操作台，中间是一个 Python 服务进程（既管网页接口，也管模型训练计算和后台定时排班），最下面是三个分工明确的 SQLite3 数据库外加存放模型权重的 <code>docs/models/</code> 文件夹。
+      </p>
+      <div class="arch-wrap">{ARCH_SVG}</div>
+      <p><strong>数据在系统里是按下面 4 步流转的：</strong></p>
+      <ol>
+        <li><strong>进料：</strong>定时或手动点「拉取 NWP」把 5 家公开气象预报存进 <code>weather.db</code>；本地气象站和 SCADA/SAMP 采集到的历史实测分别落进三库对应的实测表。</li>
+        <li><strong>先算天气：</strong>气象点位 <code>P008 / P009</code> 把 5 路天气按权重融成一条更稳的基准线，若开了微气象校准再叠加本地偏差修正，算出周前/日前/日内天气预报存进 <code>weather_forecasts</code>。</li>
+        <li><strong>再算发电和用电：</strong>每个新能源和负荷点位都绑了一个气象点（<code>weather_point_id</code>）。开算时，系统自动去拿对应气象点最新的天气预报，套进当前生效的磁盘 JSON 模型，经过夜间光伏归零和容量封顶后，精准落进 <code>renewgen.db</code> 或 <code>load.db</code>。</li>
+        <li><strong>事后对账与送调度：</strong>预测跑完会立刻尝试跟实测对账算分；等未来的真实数据进库后，点一下「刷新待评」就能补齐合格率。下游 EMS 调度系统通过 <code>/api/dispatch-input</code> 直接拿走 96 点（或 672/16 点）标准发用电计划。</li>
+      </ol>
+
+      <!-- ==================== 第 3 章 ==================== -->
+      <h2 id="ch3">3. 预测是怎么算出来的（算法与硬规矩）</h2>
+
+      <h3 id="sec3-1">3.1 模型看哪些信息（24 维极地特征）</h3>
+      <p>
+        预测每个 15 分钟点位时，底层模型会同时参考 24 个数值，既看天、也看表、还看刚过去的惯性：
+      </p>
+      <table>
+        <thead><tr><th>类别</th><th>数量</th><th>具体算什么</th><th>通俗解释（为什么有用）</th></tr></thead>
+        <tbody>
+          <tr><td>基准截距</td><td class="mono">1</td><td>常数 <code>1.0</code></td><td>相当于底数</td></tr>
+          <tr><td>三项气象</td><td class="mono">3</td><td>风速、气温、太阳辐射</td><td>风吹动风机、太阳照光伏、天冷要开暖气</td></tr>
+          <tr><td>极地专用项</td><td class="mono">3</td><td>采暖温差 <code>max(0, 18-T)</code><br>风寒热损 <code>max(0, 10-T)·√v</code><br>风速立方 <code>min(v, 25)³/1000</code></td><td>南极刮大风+低温时屋里散热极快，采暖负荷涨得凶；风机出力近似跟风速三次方走</td></tr>
+          <tr><td>时间周期</td><td class="mono">6</td><td>一天内小时/15分钟的 <code>sin/cos</code>、星期 <code>sin/cos</code></td><td>告诉模型现在是白天还是半夜、工作日还是周末</td></tr>
+          <tr><td>历史记忆</td><td class="mono">5</td><td>15分钟前、30分钟前、1小时前、昨天此时、上周此时</td><td>刚过去一小时的惯性最强，昨天同刻和上周同刻最像作息规律</td></tr>
+          <tr><td>近期波动</td><td class="mono">6</td><td>过去 1h / 4h / 24h 的均值与标准差</td><td>反映最近出力稳不稳（严格往前错一位，绝不偷看当前值）</td></tr>
+        </tbody>
+      </table>
+
+      <h3 id="sec3-2">3.2 4 套算法与多模型加权集成</h3>
+      <p>没有哪一套算法能在所有点位、所有天气下都拿第一，所以软件内置了 4 套风格不同的模型，外加一套把它们合起来的加权集成：</p>
+      <table>
+        <thead><tr><th>算法名称</th><th>代码标识</th><th>人话讲原理</th><th>什么时候用它最合适</th></tr></thead>
+        <tbody>
+          <tr><td><strong>混合特征岭回归</strong></td><td class="mono">hybrid_ridge</td><td>主力基础模型，把上面 24 个特征带 L2 正则化一起算，抗干扰稳得住。</td><td>绝大多数风电、光伏、负荷和气象点位都能直接当主力。</td></tr>
+          <tr><td><strong>物理基线岭回归</strong></td><td class="mono">ridge_baseline</td><td>在主力模型算完后再做 3 点（45 分钟）平滑，把锯齿毛刺磨圆。</td><td>出日前、周前调度计划曲线时，曲线更平滑好执行。</td></tr>
+          <tr><td><strong>周期相似日加权</strong></td><td class="mono">seasonal_persistence</td><td>65% 听“历史每天同一刻的平均值”，35% 听岭回归动态调整。</td><td>生活区、食堂、主机这类作息非常规律的负荷点效果极好。</td></tr>
+          <tr><td><strong>气象分段非线性增强</strong></td><td class="mono">nonlinear_boost</td><td>在岭回归基础上按历史均值偏离做温和的<strong>零均值物理微调</strong>：风速低于切入自动压低、寒潮突发降温时多补 4h 热惯性采暖增量（严格限幅，不会像老版本那样把负荷白白抬高 20%）。</td><td>风速大起大落、寒潮突然降温或阵风较强的场景。</td></tr>
+          <tr><td><strong>多模型加权平均集成</strong></td><td class="mono">weighted_ensemble</td><td>让上面 4 套模型在验证集上真刀真枪比一遍，谁 RMSE 小就多给谁权重，合成一条最稳的线。</td><td>精度评价完准备正式发给调度用时，优先发布它。</td></tr>
+        </tbody>
+      </table>
+
+      <h3 id="sec3-3">3.3 气象防“偷看答案”与本地微气象可选校准</h3>
+      <ul>
+        <li><strong>防数据泄露：</strong>以前老版本训练气象模型时，把当前时刻的实测风速直接放进特征里去预测当前风速，结果验证误差虚假接近 0，一到真实预测就露馅。现在训练和验证严格禁用同刻实测，统一改用同期外生 NWP（或上一时刻滞后值），算出来的 MAE 和 R² 全是实打实的真本事。</li>
+        <li><strong>本地微气象校准怎么控制：</strong>现场有本地气象站数据时，默认开启校准来修正 NWP 的局地偏差；如果不想用（或者测站检修数据异常），有三层开关随时管：<strong>单次覆写</strong>（训练/启动/评价页下拉） &gt; <strong>单站开关</strong>（点位定义气象摘要表一键切换） &gt; <strong>全局默认</strong>（数据仓与设置页）。</li>
+        <li><strong>防止重复纠偏：</strong>如果当前加载的磁盘模型本身就已经学会了“原始 NWP → 本地实测”的偏差映射，推理时系统会自动喂原始 NWP，不会在外部再叠加一遍偏差修正。</li>
+      </ul>
+
+      <h3 id="sec3-4">3.4 五个天气源怎么比武定权与剔除坏数据</h3>
+      <p>
+        接入了 Open-Meteo、Visual Crossing、Solcast、Meteoblue、NOAA GFS 共 5 家天气源后，不用人去猜哪家好：
+      </p>
+      <ul>
+        <li><strong>分要素打分定权：</strong>点一下「★ 自动定权」，系统分别把各家历史风速、气温、辐射和本地实测对账，按 <code>1 / (RMSE² + ε)</code> 算权重——比如 Solcast 辐射最准就让它主扛辐射，Open-Meteo 风速准就多听它算风速。如果暂时还没对齐到实测，自动按等权平均兜底。</li>
+        <li><strong>单源抽风自动熔断：</strong>融合任意时刻数据时，只要可用信源 ≥ 3 路，系统会算中位数和偏离度（MAD），哪家突然报出一个离群脏值（偏离超过风速 1.5 m/s、气温 2°C 或辐射 60 W/m² 门限），该时刻直接踢掉它，避免一颗老鼠屎坏一锅汤。</li>
+      </ul>
+
+      <h3 id="sec3-5">3.5 发电和负荷必须守的 5 条物理硬规矩</h3>
+      <ol>
+        <li><strong>半夜没太阳，光伏必须归零：</strong>只要输入气象里白天有正常光照（峰值 &gt; 15 W/m²），凡是辐射 ≤ 5 W/m² 的夜间时段，全部 4 套算法和在线兜底的光伏出力统统置 0；同时带了“传感器离线守卫”——如果整段历史辐射传感器坏了全是 0，不乱清零，保留模型学到的昼夜曲线。</li>
+        <li><strong>不准超装机、不准超额定负荷：</strong>风电、光伏、负荷三类容量全部做上限封顶。比如额定 65 kW 的供暖制淡主机 <code>P007</code>，算出来的负荷绝不会冲出 65 kW。</li>
+        <li><strong>纯点位绝不串库：</strong>纯风电（<code>P002/P004</code>）只训风电、只写 <code>renewgen.db</code>；纯光伏（<code>P005</code>）只训光伏；纯负荷（<code>P003/P006/P007</code>）只训负荷、只写 <code>load.db</code>。</li>
+        <li><strong>没历史数据的新点位，冷启动按装机缩放：</strong>刚建好的点位还凑不够 64 条实测时，系统会借用演示基线并按新点位实际装机/额定负荷等比缩放，同时清零无关列，保证新点位第一天就能合理出数。</li>
+        <li><strong>限电历史不拖后腿：</strong>明确标了弃电标志的样本，用理论可用功率训练评价；没标弃电标志的，按风速/辐照分箱做 P85 上包络去污，自动剔除出力掉到包络 45% 以下的疑似限电点。</li>
+      </ol>
+
+      <!-- ==================== 第 4 章 ==================== -->
+      <h2 id="ch4">4. 周前、日前、日内怎么排班和起报</h2>
+      <table>
+        <thead><tr><th>尺度</th><th>步数</th><th>看多久</th><th>多久自动跑一次</th><th>系统自带定时任务</th></tr></thead>
+        <tbody>
+          <tr><td><strong>周前预测</strong> (<code>week_ahead</code>)</td><td class="mono">672 点</td><td>未来 7 天</td><td>每 7 天</td><td>气象：<code>SCH-WEATHER-WEEK-AHEAD</code> (P008,P009)<br>调度：<code>SCH-DEFAULT-WEEK-AHEAD</code> (P001,P002,P003)</td></tr>
+          <tr><td><strong>日前短期</strong> (<code>day_ahead</code>)</td><td class="mono">96 点</td><td>未来 24 小时</td><td>每天一次</td><td>气象：<code>SCH-WEATHER-DAY-AHEAD</code> (P008,P009)<br>调度：<code>SCH-DEFAULT-DAY-AHEAD</code> (P001,P002,P003)</td></tr>
+          <tr><td><strong>日内超短期</strong> (<code>ultrashort</code>)</td><td class="mono">16 点</td><td>未来 4 小时</td><td>每 15 分钟</td><td>气象：<code>SCH-WEATHER-ULTRASHORT</code> (P008,P009)<br>调度：<code>SCH-DEFAULT-ULTRASHORT</code> (P001,P002,P003)</td></tr>
+        </tbody>
+      </table>
+      <div class="callout">
+        <strong>为什么起报时间不会卡死在老日期？</strong><br>
+        不管是气象还是新能源/负荷，软件都用了“48 小时智能起报锚点”：如果点位最近 48 小时内刚进了新实测，就紧接着最后一条实测往后算；如果库里实测是好几个月前的历史数据，起报时间自动切到<strong>当前 UTC 15 分钟整点</strong>，保证气象和发电、负荷永远对齐在今天，不会错位。
+      </div>
+
+      <!-- ==================== 第 5 章 ==================== -->
+      <h2 id="ch5">5. 网页每个页面怎么用（全模块图解）</h2>
+
+      <h3 id="sec5-0">5.0 顶栏和侧边栏怎么顺手用</h3>
+      <ul>
+        <li><strong>顶栏右边：</strong>带了<strong>「说明书」</strong>下拉按钮（点开就能在线看、下 HTML、下 PDF）、刷新按钮、<strong>14 套主题 + 中/英/俄三语</strong>切换、全屏和电子钟。</li>
+        <li><strong>左侧导航栏：</strong>按键盘 <code>B</code> 能一键藏起或拉出；点 <code>«</code> 缩成窄图标条把屏幕全让给图表；拖侧栏右边缘能随便调宽（双击还原默认宽度）；选「悬浮」模式后点完自动收起。</li>
+        <li><strong>主区最上面一行：</strong>左边永远是<strong>「气象预测 / 新能源预测 / 负荷预测」</strong>三个业务域切换，点哪个域，下面的点位、模型、曲线和分库就全部切成哪个域，绝不混在一起。</li>
+      </ul>
+
+      <h3 id="sec5-1">5.1 全景大屏（<code>/screen</code>）</h3>
+      <p>值班室大屏幕常驻页。一屏汇总全站源荷总曲线、光伏/风电/负荷峰值、极地风速曲线、三尺度合格率仪表盘，以及三个数据库里最新的调度运行流水。点上面任意小卡片都能直接跳进对应明细页。</p>
+      {fig_screen}
+
+      <h3 id="sec5-2">5.2 预测总览（<code>/home</code>）</h3>
+      <p>单域驾驶舱，专门看当前选中业务域（气象、新能源或负荷）今天和明天的 15 分钟预测曲线。气象域看风速、气温、辐射；新能源域看风光出力；负荷域看用电峰谷。支持切换今日/次日或指定历史日期。</p>
+      {fig_home}
+
+      <h3 id="sec5-3">5.3 点位定义（<code>/points</code>）</h3>
+      <p>管资产、管数据源的大本营。左边是按全网/场群/单机分好组的点位树，右上永远锁定显示当前选中点位的关键参数，下面通过标签页切换，不用跳页也不会闪白。</p>
+      <ul>
+        <li><strong>气象域：</strong>摘要表可以直接点<strong>「微气象校准（启用/关闭）」</strong>；下面有三个页签——<strong>站点地图</strong>（点空白处能带经纬度直接新建测站）、<strong>NWP 预报数据</strong>（赛马看 5 家天气谁准 + 点「★ 自动定权」+ 切编辑态拖曲线修数）、<strong>历史实测 (SAMP)</strong>（看和补录本地气象站实测）。</li>
+        <li><strong>新能源 / 负荷域：</strong>下面有两个页签——<strong>设备与参数 / 负荷与参数</strong>（勾设备 → 点「同步装机/同步负荷」→ 设三尺度默认模型 → 保存）、<strong>历史实测 (SAMP)</strong>（新能源支持切「总出力 / 风电 / 光伏」分项编辑，空点位支持一键建 96 点录入表）。</li>
+      </ul>
+      {fig_pts_map}
+      {fig_pts_nwp}
+      {fig_pts_ren}
+
+      <h3 id="sec5-4">5.4 模型训练（<code>/training</code>）</h3>
+      <p>左边选点位，上面挑算法策略（4 选 1）和训练窗天数（14 / 30 / 90 天，按每天 96 个 15 分钟点准确换算），气象域还能单次覆写微气象校准开关，点<strong><code>▶ 训练并落盘</code></strong>即可。左表看每个落盘 JSON 模型的特性徽标、MAE 和生效状态，随时点「设为生效」「滚动更新」或「删除」（带二次确认弹窗）；右表记录每次训练的域、模型和样本数。</p>
+      {fig_training}
+
+      <h3 id="sec5-5">5.5 算法启动（<code>/launch</code>）</h3>
+      <p>手动算一次和管定时自动算都在这里。左边多选树可以整组勾选，每个点位后面写清了现在挂的是哪个生效模型；上面选周前 7d / 日前 24h / 日内 4h 点<strong><code>▶ 启动预测</code></strong>就行，也可以下拉挑某个历史模型版本重跑对比。左下管自动定时任务（点行内「执行」马上跑一次、点「停用/启用」切开关），右下看近期执行记录，遇到失败记录点行内「重试」直接重跑。</p>
+      {fig_launch}
+
+      <h3 id="sec5-6">5.6 预测监视（<code>/realtime-monitor</code>）</h3>
+      <p>用来盯紧单点预测到底漂没漂。左上把实时值和日内、日前、周前四条线叠在一张图上，可以点按钮单看其中几条；左上变量下拉会按点位装机自动裁剪（纯风电只出风电，纯光伏只出光伏）；支持按当日、当月、当年翻页，没数据时自动亮出「库内最新」主按钮一键跳转；右下误差矩阵直接给出三尺度的 MAE、RMSE、BIAS、R² 和合格率，点「导出 CSV」直接带走表格。</p>
+      {fig_monitor}
+
+      <h3 id="sec5-7">5.7 周期统计（<code>/stats</code>）</h3>
+      <p>给运行分析和写月报、年报用的。切日、月、年三种粒度，看每个时段的累计电量（kWh）或气象均值，以及平均偏差走势，下方带完整明细表和 CSV 导出。</p>
+      {fig_stats}
+
+      <h3 id="sec5-8">5.8 精度评价（<code>/evaluation</code>）</h3>
+      <p>横向对比 4 套算法谁最准、调权重发集成的地方。气象域支持「校准开关 + 风速/气温/辐射」切换，新能源多目标点支持「光伏 / 风电」切换；右边误差表能直接在权重列里改数，点「自动定权」「应用」或「★ 发布集成」；左下看预测 vs 实测散点图和正负残差；右下查历史评价记录，点「重评」「监视」或「刷新待评」。</p>
+      {fig_eval}
+
+      <h3 id="sec5-9">5.9 数据仓与设置（<code>/settings</code>）</h3>
+      <p>管全局默认规矩和盯三库健康状态。上面改全局微气象校准开关、融合窗口、未知限电去污门槛和默认策略；左下方两张全宽表直接看各气象站的 <code>1/RMSE²</code> 自动定权结果（点「赛马 →」直达）以及本地微气象站接入清单；右边看三个 SQLite 文件的磁盘路径、RTDB Native 状态、Schema 版本和 7 张核心表的实时条数。</p>
+      {fig_settings}
+
+      <h3 id="sec5-10">5.10 运行日志（<code>/logs</code>）</h3>
+      <p>出问题查账、做运维审计的地方。上面三张小图一眼看成功率、周前/日前/日内各自跑了多少次、哪些点跑得最勤；下面分「预测运行」「模型训练」「滚动修正」「弃电事件」4 个标签，工具栏一行塞进了「域 / 点位 / 状态 / 导出 CSV」四个控件，直接查到每次运行到底调用了哪个磁盘模型文件。</p>
+      {fig_logs}
+
+      <!-- ==================== 第 6 章 ==================== -->
+      <h2 id="ch6">6. 手把手实战示例教学（每一步都有截图）</h2>
+      <p>
+        光看按钮介绍不如跟着走几遍真实任务。下面准备了 <strong>6 个现场最常干的完整操作示例（共 21 步）</strong>，每一步都配了对应的真实系统截图，照着一步步点，10 分钟就能把整套平台玩透。
+      </p>
+
+      <section class="tutorial-section" id="tut1">
+        <div class="tutorial-head">
+          <h3>示例 1：新建一个光伏点位、绑定设备同步装机并补录 96 点实测</h3>
+          <span class="tutorial-tag">4 步 · 新能源点位定义</span>
+        </div>
+        <div class="tutorial-intro">
+          <strong>什么场景会用到：</strong>站上新装了一组屋顶光伏（或者新划了一个负荷区），需要录入系统、挂上对应设备和气象站，再补一份初始历史数据方便训练模型。
+        </div>
+        <div class="tutorial-steps-wrap">{tut1_steps}</div>
+        <div class="tutorial-result">
+          <strong>做完怎么算成功：</strong>新点位出现在左侧树里，摘要表装机数字正确；给它跑一次日前预测，只会往 <code>renewgen.db</code> 写 96 行，<code>load.db</code> 保持 0 行，而且半夜没太阳时段光伏严格为 <code>0.00 kW</code>。
+        </div>
+      </section>
+
+      <section class="tutorial-section" id="tut2">
+        <div class="tutorial-head">
+          <h3>示例 2：5 个气象数据源不知道哪个更准，怎么赛马并自动定权？</h3>
+          <span class="tutorial-tag">4 步 · 多源 NWP 赛马</span>
+        </div>
+        <div class="tutorial-intro">
+          <strong>什么场景会用到：</strong>手里接了好几家天气预报，不想靠感觉拍脑袋分权重，希望系统拿历史实测当裁判，风速、气温、辐射分开选优。
+        </div>
+        <div class="tutorial-steps-wrap">{tut2_steps}</div>
+        <div class="tutorial-result">
+          <strong>做完怎么算成功：</strong>「★ 多源 NWP 加权融合」的 RMSE 低于落后单源；在「数据仓与设置」能看到两个气象站三要素各自的主导信源权重，后续训练和预测自动按这套权重融合。
+        </div>
+      </section>
+
+      <section class="tutorial-section" id="tut3">
+        <div class="tutorial-head">
+          <h3>示例 3：在线对比「纯公开 NWP」和「本地微气象校准」到底差多少</h3>
+          <span class="tutorial-tag">3 步 · 微气象校准开关</span>
+        </div>
+        <div class="tutorial-intro">
+          <strong>什么场景会用到：</strong>想验证本地自动气象站/测风塔的历史实测到底能把预报误差压低多少，或者现场传感器检修时需要临时把本地校准关掉。
+        </div>
+        <div class="tutorial-steps-wrap">{tut3_steps}</div>
+        <div class="tutorial-result">
+          <strong>做完怎么算成功：</strong>通过同页切换直观看到 <code>P008</code> 风速 MAE 从 <code>0.392 m/s</code> 降至 <code>0.095 m/s</code>（R² 从 <code>0.895</code> 升至 <code>0.991</code>）；掌握单点一键关闭校准的应急保底手法。
+        </div>
+      </section>
+
+      <section class="tutorial-section" id="tut4">
+        <div class="tutorial-head">
+          <h3>示例 4：混合站 P001 在新能源域和负荷域各自训练不同模型，互不覆盖</h3>
+          <span class="tutorial-tag">3 步 · 分域独立建模</span>
+        </div>
+        <div class="tutorial-intro">
+          <strong>什么场景会用到：</strong><code>P001</code> 既是全网发电汇总、也是全网总负荷。发电适合用「分段非线性增强」，负荷适合用「周期相似日加权」，两边各训各的互不打架。
+        </div>
+        <div class="tutorial-steps-wrap">{tut4_steps}</div>
+        <div class="tutorial-result">
+          <strong>做完怎么算成功：</strong>两个业务域在台账里同时各自保留一个绿色的 <code>生效</code> 模型；去「算法启动」能看到各自对应的生效模型短码，启动预测各写各的分库。
+        </div>
+      </section>
+
+      <section class="tutorial-section" id="tut5">
+        <div class="tutorial-head">
+          <h3>示例 5：执行周前 / 日前 / 日内三尺度预测，并在预测监视核验收敛</h3>
+          <span class="tutorial-tag">3 步 · 三尺度排班与监视</span>
+        </div>
+        <div class="tutorial-intro">
+          <strong>什么场景会用到：</strong>日常值班需要同时备齐 7 天、24 小时和 4 小时三套预测，并在监视页确认离实时越近、误差是不是真的在逐步缩小。
+        </div>
+        <div class="tutorial-steps-wrap">{tut5_steps}</div>
+        <div class="tutorial-result">
+          <strong>做完怎么算成功：</strong>三个尺度都写入正确行数（672 / 96 / 16）且起报时间自动对齐当前 UTC；四线监视清晰展示误差收敛，切纯风电 <code>P002</code> 时变量自动只留风电。
+        </div>
+      </section>
+
+      <section class="tutorial-section" id="tut6">
+        <div class="tutorial-head">
+          <h3>示例 6：微调权重发布集成曲线、日志追溯模型并对接下游调度 API</h3>
+          <span class="tutorial-tag">4 步 · 集成发布与系统对接</span>
+        </div>
+        <div class="tutorial-intro">
+          <strong>什么场景会用到：</strong>单模型各有千秋时，把 4 套模型按最优权重合成一条正式曲线发布入库，在日志里查清来龙去脉，并交给下游 EMS 调度程序直接拉走。
+        </div>
+        <div class="tutorial-steps-wrap">{tut6_steps}</div>
+        <div class="tutorial-result">
+          <strong>做完怎么算成功：</strong>发布集成后生成 <code>ENS-*</code> 记录并自动完成评价；日志页能按域和点位查到具体模型编号；<code>curl</code> 拉取 <code>/api/dispatch-input</code> 立即拿到 96 行标准调度曲线。
+        </div>
+      </section>
+
+      <!-- ==================== 第 7 章 ==================== -->
+      <h2 id="ch7">7. 怎么判断预测准不准（评价指标大白话对照）</h2>
+      <table>
+        <thead><tr><th>页面上的指标</th><th>公式</th><th>大白话怎么看</th></tr></thead>
+        <tbody>
+          <tr><td><strong>MAE</strong></td><td class="mono">mean(|预测 - 实测|)</td><td>平均每次差多少（单位跟物理量一样，比如差 0.5 kW 或 0.8 m/s），越小越好。</td></tr>
+          <tr><td><strong>RMSE</strong></td><td class="mono">√mean((预测 - 实测)²)</td><td>和 MAE 类似，但对“偶尔错得很离谱的大偏差”罚得更重，自动定权主要看它。</td></tr>
+          <tr><td><strong>BIAS</strong></td><td class="mono">mean(预测 - 实测)</td><td>看模型是不是总偏高（正数）或总偏低（负数），越接近 0 越说明没系统性跑偏。</td></tr>
+          <tr><td><strong>nMAE%</strong></td><td class="mono">MAE / 参考量级 × 100%</td><td>换成百分比方便跨点位比。气象项内置了物理底限，避免 0°C 或半夜 0 辐射把百分比除爆。</td></tr>
+          <tr><td><strong>R²</strong></td><td class="mono">1 - 残差平方和/总波动</td><td>越接近 1 说明曲线走势贴得越紧（0.9 以上非常优秀）。</td></tr>
+          <tr><td><strong>合格率 (%)</strong></td><td class="mono">落在容差内的点数占比</td><td>调度考核最直接的数字。气象按实用容差判合格：风速 <code>±1.5 m/s</code>、气温 <code>±2.0°C</code>、辐射 <code>±50 W/m²</code>。</td></tr>
+        </tbody>
+      </table>
+      <p>另外，纯风电点评价时系统只算风电、绝不把全 0 的光伏列掺进去拉低均误差；已确认限电的时段统一按理论可用功率对账。</p>
+
+      <!-- ==================== 第 8 章 ==================== -->
+      <h2 id="ch8">8. 三个数据库里存了什么、怎么接 RTDB</h2>
+      <p>
+        默认数据目录在 <code>D:\\codex\\workspace\\realtime\\qinling\\sqldb\\forecast\\</code>，拆成三个 SQLite3（WAL 模式）文件，全带 RTDB Native 目录表，外部 RTDB 工具直接就能打开读写：
+      </p>
+      <table>
+        <thead><tr><th>文件名</th><th>改路径用的环境变量</th><th>核心表</th><th>存什么</th></tr></thead>
+        <tbody>
+          <tr>
+            <td class="mono">renewgen.db</td>
+            <td class="mono">FORECAST_RENEWGEN_DB_PATH</td>
+            <td><code>renewgen_measurements</code>, <code>renewgen_forecasts</code>, <code>curtailment_events</code>, <code>forecast_points</code>, <code>model_registry</code>, <code>training_runs</code>, <code>forecast_runs</code>, <code>forecast_schedules</code>, <code>forecast_evaluations</code>, <code>ensemble_weights</code></td>
+            <td>风光实测/预测与弃电事件，外加全站共用的点位表、模型注册表（带 <code>domain</code> 分域列）、运行日志与评价表。</td>
+          </tr>
+          <tr>
+            <td class="mono">load.db</td>
+            <td class="mono">FORECAST_LOAD_DB_PATH</td>
+            <td><code>load_measurements</code>, <code>load_forecasts</code></td>
+            <td>只存负荷实测和负荷预测，和新能源物理分开。</td>
+          </tr>
+          <tr>
+            <td class="mono">weather.db</td>
+            <td class="mono">FORECAST_WEATHER_DB_PATH</td>
+            <td><code>weather_observations</code>, <code>weather_forecasts</code>, <code>nwp_sources</code>, <code>nwp_forecasts</code></td>
+            <td>本地微气象实测、5 家 NWP 预报缓存和气象预测输出。</td>
+          </tr>
+        </tbody>
+      </table>
+      <p>训练好的模型权重单独落盘在 <code>docs/models/MDL-*.json</code>（可用 <code>FORECAST_MODEL_DIR</code> 改路径），明文 JSON，随时可审计、可备份。</p>
+
+      <!-- ==================== 第 9 章 ==================== -->
+      <h2 id="ch9">9. 外部系统怎么通过接口拿数（REST API 速查）</h2>
+      <table>
+        <thead><tr><th>用途</th><th>方法与路径</th><th>常用参数</th></tr></thead>
+        <tbody>
+          <tr><td>健康检查与 RTDB 读写</td><td class="mono">GET /api/health<br>GET /api/rtdb/catalog<br>GET|POST /api/rtdb/table</td><td>查三库路径和表行数；按 <code>db=renewgen|load|weather&amp;table=...</code> 标准读写任意表</td></tr>
+          <tr><td>点位与设备</td><td class="mono">GET|POST /api/points<br>DELETE /api/points/&lt;id&gt;<br>GET /api/model-devices</td><td>按 <code>domain / scope_level</code> 筛点位；查站区设备清单</td></tr>
+          <tr><td>天气源与微气象校准</td><td class="mono">POST /api/nwp-fetch<br>GET /api/nwp-compare<br>POST /api/nwp-weights/auto<br>POST /api/micro-weather/config</td><td>拉最新 5 源 NWP、查赛马对比、按要素 <code>1/RMSE²</code> 自动定权、改单点微气象校准开关</td></tr>
+          <tr><td>实测数据写入</td><td class="mono">POST /api/weather-observations<br>POST /api/nwp-forecasts<br>POST /api/energy-measurements</td><td>批量写入微气象、NWP 或风光/负荷实测（支持 <code>rows</code> 数组）</td></tr>
+          <tr><td>训练与模型管理</td><td class="mono">POST /api/train<br>POST /api/model-update<br>GET /api/models<br>POST /api/models/activate</td><td>支持 <code>point_id / target_kind / domain / horizon / strategy / window_size / use_local_weather</code></td></tr>
+          <tr><td>启动预测与供调度</td><td class="mono">POST /api/run<br>POST /api/run/retry<br>GET /api/dispatch-input</td><td>手动/API 触发预测（支持指定 <code>model_id</code> 与 <code>domain</code>）；EMS 拉取 JSON/CSV 调度曲线</td></tr>
+          <tr><td>监视统计与评价</td><td class="mono">GET /api/realtime-monitor<br>GET /api/period-stats<br>POST /api/ensemble/compare<br>POST /api/evaluate-pending</td><td>四线监视、日/月/年统计、多模型对比定权发布集成、批量补评历史运行</td></tr>
+          <tr><td>说明书在线与下载</td><td class="mono">GET /docs/manual<br>GET /api/manual/download?format=html|pdf</td><td>在线阅读本手册，或以附件方式下载离线 HTML / 印刷版 PDF</td></tr>
+        </tbody>
+      </table>
+
+      <!-- ==================== 第 10 章 ==================== -->
+      <h2 id="ch10">10. 怎么启动、怎么测试、常见毛病怎么查</h2>
+      <h3>10.1 常用命令</h3>
+<pre><code># 1. 启动 Web 服务（默认本机 18765 端口，启动时自动拉起后台定时调度线程）
+python scripts/serve_web.py --host 127.0.0.1 --port 18765
+
+# 2. 跑一遍全量自动化测试（全部在临时目录隔离跑，绝对不碰生产三库）
+python -m pytest tests -v
+
+# 3. 以后改了说明书文字或换了截图，一行命令重新生成 HTML 和 PDF
+python scripts/build_manual.py</code></pre>
+
+      <h3>10.2 常见毛病速查</h3>
+      <table>
+        <thead><tr><th>遇到什么情况</th><th>多半是什么原因</th><th>怎么快速解决</th></tr></thead>
+        <tbody>
+          <tr><td>今天的大屏或监视页曲线是空的</td><td>要么还没对今天跑过预测，要么库里只有历史日期的实测</td><td>想看历史就点高亮的 <code>库内最新</code>；想看今天就去「算法启动」跑一遍周前/日前/日内（起报时间自动对齐今天）</td></tr>
+          <tr><td>精度评价提示“暂无可验证实测”</td><td>所选点位（比如 <code>P002~P007</code>）在那个日期还没录入实测真值</td><td>到「点位定义 → 历史实测 (SAMP)」补录，或通过 <code>POST /api/energy-measurements</code> 灌入至少 32 点实测</td></tr>
+          <tr><td>本地气象站坏了，怕把预报带偏</td><td>风杯结冰或探头离线传回异常实测</td><td>去「点位定义」气象摘要表点一下该站的 <code>启用 → 关闭</code>，立刻切回纯公开多源 NWP</td></tr>
+          <tr><td>某家天气源接口突然报错或出怪数</td><td>海外网络波动或第三方接口抽风</td><td>≥3 个源在线时后台自动踢掉离群源；必要时在 NWP「编辑」态手动修一下曲线保存</td></tr>
+          <tr><td>执行记录显示「在线兜底」没用磁盘模型</td><td>该点位在当前域、当前周期还没训过模型，或者临时开关了与旧模型相反的校准模式</td><td>去「模型训练」对应域和周期点一次 <code>▶ 训练并落盘</code>，立刻生成并激活新模型</td></tr>
+        </tbody>
+      </table>
+
+      <!-- ==================== 第 11 章 ==================== -->
+      <h2 id="ch11">11. 项目总结</h2>
+      <p>
+        到这里，这套面向南极秦岭站高比例新能源微电网的预测平台，已经从“能演示的原型”完整走到了“三域独立、物理合规、可离线交付、能真接调度”的工程实用阶段。回头盘一盘整个项目，核心成果和接下来的发力点都很清楚：
+      </p>
+      <h3>11.1 已经扎实落地的核心成果</h3>
+      <ul>
+        <li><strong>三大专业域全部打通且边界干净：</strong>气象、新能源、负荷从数据库分仓、模型注册表、预测计算到网页操作台全部彻底解耦。纯新能源点、纯负荷点零跨库串写，混合站 <code>P001</code> 两域模型各自独立生效，互不踩脚。</li>
+        <li><strong>把几个最隐蔽的算法坑一次性填平了：</strong>彻底消除了气象训练的同刻数据泄露；重构了 <code>nonlinear_boost</code> 消除了极地低温负荷双倍增益正偏（实测 MAE 从 <code>10.79 kW</code> 压回到 <code>0.94 kW</code>）；补齐了负荷额定容量上限与全 4 套算法的夜间零辐照光伏归零；实现了 5 路 NWP 分要素自动定权、离群熔断和本地微气象三层可选校准。</li>
+        <li><strong>人机界面与运维体验一步到位：</strong>全站 10 个模块全部按高密度工控台打磨，支持 14 套主题、三语切换、曲线鼠标拖拽编辑、日志按域/模型追溯，并把图文说明书直接挂到网站顶栏，支持随时在线看或打包下载 HTML/PDF。</li>
+        <li><strong>测试兜底让人放心改代码：</strong>配套了 53 项自动化单元测试与端到端回归测试（覆盖气象、新能源、负荷、分库隔离、RTDB 互通、模型落盘与网页接口），每次改完跑一遍几十秒就知道有没有回归。</li>
+      </ul>
+      <h3>11.2 现场上线最关键的前提与下一步建议</h3>
+      <ul>
+        <li><strong>尽快把各点位真实 SAMP 实时数据接进来：</strong>目前演示库里只有 <code>P001</code> 和气象站 <code>P008/P009</code> 存了较完整的历史实测，<code>P002~P007</code> 仍靠冷启动按装机缩放跑。现场一旦把每台风机、光伏阵列和负荷支路的真实 15 分钟实测陆续灌进对应分库，精度评价、自动定权和滚动更新的威力会立刻成倍发挥出来。</li>
+        <li><strong>持续积累跨季节样本（极昼 / 极夜）：</strong>随着南极春、夏、秋、冬完整周期的实测入库，建议结合定时「滚动更新」机制，让模型自动适应极昼满发和极夜低辐射的季节切换。</li>
+        <li><strong>后续演进方向：</strong>当前岭回归 + 物理残差微调已经做到轻快、透明、可解释、零重依赖；未来在现场积累满数月以上高质量实测后，可依托现有的模型 JSON/策略插件架构，平滑引入梯度提升树（LightGBM）或概率分位区间预测（P10/P50/P90），给储能备用容量决策提供更细的风险边界。</li>
+      </ul>
+
+      <footer class="doc-footer">
+        <span>南极考察站高比例新能源预测平台 · 软件使用与技术说明书（v3.2）</span>
+        <span>在线阅读：<code>/docs/manual</code> · 离线下载：<code>/api/manual/download?format=html|pdf</code></span>
+      </footer>
+    </main>
+  </div>
+</body>
+</html>
+"""
+
+
+def _find_headless_browser() -> Path | None:
+    candidates = [
+        Path(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"),
+        Path(r"C:\Program Files\Microsoft\Edge\Application\msedge.exe"),
+        Path(r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
+        Path(r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe"),
+    ]
+    for path in candidates:
+        if path.is_file():
+            return path
+    for cmd in ("msedge", "chrome", "chromium", "google-chrome"):
+        found = shutil.which(cmd)
+        if found:
+            return Path(found)
+    return None
+
+
+def build_pdf(html_path: Path, pdf_path: Path) -> None:
+    browser = _find_headless_browser()
+    if browser is None:
+        raise RuntimeError("未找到可用的无头 Edge/Chrome 浏览器，无法生成 PDF")
+    file_url = html_path.resolve().as_uri()
+    cmd = [
+        str(browser),
+        "--headless=new",
+        "--disable-gpu",
+        "--no-sandbox",
+        "--no-pdf-header-footer",
+        f"--print-to-pdf={pdf_path.resolve()}",
+        file_url,
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+    if proc.returncode != 0 or not pdf_path.is_file() or pdf_path.stat().st_size < 1024:
+        cmd[1] = "--headless"
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+    if not pdf_path.is_file() or pdf_path.stat().st_size < 1024:
+        raise RuntimeError(f"PDF 生成失败: rc={proc.returncode}, stderr={proc.stderr}")
+
+
+def main() -> int:
+    DOCS_DIR.mkdir(parents=True, exist_ok=True)
+    html_text = build_html()
+    HTML_OUT.write_text(html_text, encoding="utf-8")
+    img_count = html_text.count("data:image/png;base64,")
+    print(f"[manual] HTML 已生成: {HTML_OUT} ({HTML_OUT.stat().st_size / 1024:.1f} KB, 内嵌截图 {img_count} 张)")
+    build_pdf(HTML_OUT, PDF_OUT)
+    header = PDF_OUT.read_bytes()[:8]
+    assert header.startswith(b"%PDF-"), f"生成的 PDF 文件头异常: {header!r}"
+    print(f"[manual] PDF  已生成: {PDF_OUT} ({PDF_OUT.stat().st_size / 1024:.1f} KB)")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

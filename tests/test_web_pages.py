@@ -118,6 +118,33 @@ def test_all_main_routes_served_by_backend(tmp_path, monkeypatch=None) -> None:
                     body = resp.read().decode("utf-8")
                     assert "workbench-shell" in body
                     assert "bridge-crest" in body
+                    assert "manualMenuBtn" in body
+
+            # 校验软件说明书在线浏览与 HTML / PDF 附件下载接口
+            with urlopen(base + "/docs/manual") as resp:
+                assert resp.status == 200
+                assert "text/html" in (resp.headers.get("Content-Type") or "")
+                manual_html = resp.read().decode("utf-8")
+                assert "软件使用与技术说明书" in manual_html
+                assert "项目背景、设计目的与产品特征" in manual_html
+                assert "项目总结" in manual_html
+                assert manual_html.count("data:image/png;base64,") >= 30
+
+            with urlopen(base + "/api/manual/download?format=html") as resp:
+                assert resp.status == 200
+                assert "attachment" in (resp.headers.get("Content-Disposition") or "")
+                assert ".html" in (resp.headers.get("Content-Disposition") or "")
+                assert "text/html" in (resp.headers.get("Content-Type") or "")
+                assert len(resp.read()) > 100_000
+
+            with urlopen(base + "/api/manual/download?format=pdf") as resp:
+                assert resp.status == 200
+                assert "attachment" in (resp.headers.get("Content-Disposition") or "")
+                assert ".pdf" in (resp.headers.get("Content-Disposition") or "")
+                assert "application/pdf" in (resp.headers.get("Content-Type") or "")
+                pdf_bytes = resp.read()
+                assert pdf_bytes.startswith(b"%PDF-")
+                assert len(pdf_bytes) > 100_000
         finally:
             server.shutdown()
             server.server_close()

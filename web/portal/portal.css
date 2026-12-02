@@ -3546,6 +3546,92 @@ html[data-color-scheme="light"] .dom-tab.active {
   font-size: var(--fs-sm, 12px);
 }
 
+/* 顶栏软件说明书浮层菜单 */
+.manual-menu-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+.manual-menu-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 26px;
+  padding: 0 8px;
+  border-radius: var(--radius-btn);
+  border: 1px solid var(--border-color);
+  background: var(--bg-subtle);
+  color: var(--text-primary);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 150ms ease, border-color 150ms ease, color 150ms ease;
+}
+.manual-menu-btn .ui-nav-icon {
+  width: 13px;
+  height: 13px;
+  color: var(--accent);
+}
+.manual-menu-btn:hover,
+.manual-menu-btn[aria-expanded="true"] {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--text-primary);
+}
+.manual-popover {
+  position: fixed;
+  top: 48px;
+  right: 140px;
+  min-width: 204px;
+  padding: 5px;
+  border-radius: var(--radius-card, 8px);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-strong);
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.36);
+  z-index: 2600;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.manual-popover[hidden] { display: none; }
+.manual-pop-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 9px;
+  border-radius: calc(var(--radius-btn) - 1px);
+  color: var(--text-primary);
+  text-decoration: none;
+  font-size: 12.5px;
+  white-space: nowrap;
+  transition: background 140ms ease, color 140ms ease;
+}
+.manual-pop-item:hover {
+  background: var(--bg-hover);
+  color: var(--accent);
+}
+.manual-pop-tag {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--bg-subtle);
+  color: var(--text-secondary);
+  border: 1px solid var(--border-color);
+}
+.manual-pop-tag.accent {
+  background: var(--accent-soft);
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 45%, transparent);
+}
+.manual-pop-tag.ok {
+  background: var(--ok-soft);
+  color: var(--ok);
+  border-color: color-mix(in srgb, var(--ok) 45%, transparent);
+}
+
 /* 1280px 宽段三语零碰撞响应式收紧 */
 @media (max-width: 1460px) {
   .brand-titles, .crest-wing, .breadcrumb { display: none; }

@@ -1235,6 +1235,34 @@
       await renderCurrentRoute();
       toast("数据已刷新", "ok");
     });
+    const manualBtn = document.getElementById("manualMenuBtn");
+    const manualPop = document.getElementById("manualPopover");
+    if (manualBtn && manualPop) {
+      const closeManualMenu = () => {
+        manualPop.hidden = true;
+        manualBtn.setAttribute("aria-expanded", "false");
+      };
+      const positionManualPop = () => {
+        const rect = manualBtn.getBoundingClientRect();
+        manualPop.style.top = `${Math.round(rect.bottom + 6)}px`;
+        manualPop.style.right = `${Math.max(8, Math.round(window.innerWidth - rect.right))}px`;
+      };
+      manualBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const nextOpen = manualPop.hidden;
+        if (nextOpen) positionManualPop();
+        manualPop.hidden = !nextOpen;
+        manualBtn.setAttribute("aria-expanded", nextOpen ? "true" : "false");
+      });
+      window.addEventListener("resize", () => { if (!manualPop.hidden) positionManualPop(); });
+      manualPop.querySelectorAll("a").forEach((a) => a.addEventListener("click", () => closeManualMenu()));
+      document.addEventListener("click", (e) => {
+        if (!manualPop.hidden && !manualPop.contains(e.target) && !manualBtn.contains(e.target)) closeManualMenu();
+      });
+      document.addEventListener("keydown", (e) => {
+        if (e.key === "Escape" && !manualPop.hidden) closeManualMenu();
+      });
+    }
     document.querySelector(".workbench-brand")?.addEventListener("click", (e) => { e.preventDefault(); navigate("/screen"); });
     window.addEventListener("popstate", () => renderCurrentRoute());
     window.addEventListener("forecast:themechange", () => { if (state.currentRoute) renderCurrentRoute(); });

@@ -2356,6 +2356,13 @@ class Handler(BaseHTTPRequestHandler):
             if parsed.path == "/favicon.ico":
                 self.send_response(204)
                 self.end_headers()
+            elif parsed.path in {"/manual", "/docs/manual"}:
+                self.serve_manual_file("html", download=False)
+            elif parsed.path == "/api/manual/download":
+                fmt = str(query.get("format", ["html"])[0] or "html").strip().lower()
+                if fmt not in {"html", "pdf"}:
+                    raise ValueError("unsupported manual format: expected html or pdf")
+                self.serve_manual_file(fmt, download=True)
             elif parsed.path == "/api/health":
                 self.json_response({**DB.health(), "time": now_iso(), "scheduler": "enabled"})
             elif parsed.path == "/api/rtdb/catalog":
@@ -3035,6 +3042,40 @@ class Handler(BaseHTTPRequestHandler):
                 self.json_response({"error": "not found"}, 404)
         except Exception as exc:
             self.json_response({"error": str(exc)}, 500)
+
+    def serve_manual_file(self, fmt: str, *, download: bool = False) -> None:
+        """提供软件说明书在线阅读（HTML）及附件下载（HTML / PDF）。"""
+        docs_dir = ROOT / "docs"
+        target = docs_dir / ("software-manual.pdf" if fmt == "pdf" else "software-manual.html")
+        if not target.is_file():
+            self.json_response({"error": f"软件说明书文件尚未生成: {target.name}"}, 404)
+            return
+        content = target.read_bytes()
+        if fmt == "pdf":
+            mime = "application/pdf"
+            ascii_name = "forecast-software-manual.pdf"
+            utf8_name = urllib.parse.quote("南极考察站高比例新能源预测平台-软件说明书.pdf")
+            use_gzip = False
+        else:
+            mime = "text/html; charset=utf-8"
+            ascii_name = "forecast-software-manual.html"
+            utf8_name = urllib.parse.quote("南极考察站高比例新能源预测平台-软件说明书.html")
+            use_gzip = (not download) and len(content) >= 1024 and "gzip" in (self.headers.get("Accept-Encoding") or "").lower()
+        body = gzip.compress(content, compresslevel=5) if use_gzip else content
+        self.send_response(200)
+        self.send_header("Content-Type", mime)
+        if download:
+            self.send_header(
+                "Content-Disposition",
+                f'attachment; filename="{ascii_name}"; filename*=UTF-8\'\'{utf8_name}',
+            )
+        if use_gzip:
+            self.send_header("Content-Encoding", "gzip")
+            self.send_header("Vary", "Accept-Encoding")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
 
     def serve_static(self, path: str) -> None:
         clean_path = path.rstrip("/") or "/"
