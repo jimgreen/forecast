@@ -92,102 +92,189 @@
     .doc-btn.ok:hover { background: #115e59; }
 
     .doc-layout {
-      max-width: 1360px;
+      max-width: 1180px;
       margin: 0 auto;
       display: grid;
-      grid-template-columns: 272px minmax(0, 1fr);
-      gap: 24px;
-      padding: 24px;
+      grid-template-columns: 246px 210mm;
+      justify-content: center;
+      gap: 22px;
+      padding: 22px 18px 40px;
       align-items: start;
     }
     .doc-toc {
       position: sticky;
-      top: 72px;
-      max-height: calc(100vh - 96px);
+      top: 70px;
+      max-height: calc(100vh - 92px);
       overflow-y: auto;
       background: var(--paper);
       border: 1px solid var(--border);
       border-radius: 10px;
-      padding: 16px 14px;
-      box-shadow: 0 2px 10px rgba(15, 23, 42, 0.04);
+      padding: 14px 12px;
+      box-shadow: 0 2px 10px rgba(15, 23, 42, 0.05);
     }
     .doc-toc h3 {
-      margin: 0 0 10px;
+      margin: 0 0 8px;
       font-size: 12px;
       letter-spacing: 0.06em;
       color: var(--ink-3);
-      padding-bottom: 8px;
+      padding-bottom: 7px;
       border-bottom: 1px solid var(--border);
     }
     .doc-toc ul { list-style: none; margin: 0; padding: 0; }
-    .doc-toc li { margin: 2px 0; }
+    .doc-toc li { margin: 1.5px 0; }
     .doc-toc a {
       display: block;
-      padding: 4px 8px;
+      padding: 3.5px 7px;
       border-radius: 5px;
       color: var(--ink-2);
       text-decoration: none;
-      font-size: 12.5px;
-      line-height: 1.45;
+      font-size: 12px;
+      line-height: 1.42;
       transition: background 120ms ease, color 120ms ease;
     }
     .doc-toc a:hover { background: var(--accent-soft); color: var(--accent-dark); }
-    .doc-toc .toc-sub { padding-left: 14px; }
-    .doc-toc .toc-sub a { font-size: 12px; color: var(--ink-3); padding: 2.5px 8px; }
+    .doc-toc .toc-sub { padding-left: 12px; }
+    .doc-toc .toc-sub a { font-size: 11.5px; color: var(--ink-3); padding: 2px 7px; }
 
+    /* 标准 A4 纸张版面（210mm 宽，屏幕端所见即所得，与实际打印保持 1:1 比例一致） */
     .doc-paper {
+      width: 210mm;
+      min-height: 297mm;
       background: var(--paper);
-      border: 1px solid var(--border);
-      border-radius: 12px;
-      padding: 40px 48px 56px;
-      box-shadow: 0 4px 20px rgba(15, 23, 42, 0.05);
+      border: 1px solid #cbd5e1;
+      border-radius: 4px;
+      padding: 16mm 15mm 18mm 18mm;
+      box-shadow: 0 6px 26px rgba(15, 23, 42, 0.10);
       min-width: 0;
+      font-size: 13px;
+      line-height: 1.62;
     }
 
+    /* A4 独立整页封面 */
     .doc-cover {
-      padding: 30px 32px;
-      border-radius: 12px;
-      background: linear-gradient(135deg, #0f172a 0%, #164e63 58%, #0369a1 100%);
+      min-height: 248mm;
+      padding: 26mm 18mm 20mm;
+      border-radius: 8px;
+      background: linear-gradient(150deg, #0f172a 0%, #164e63 58%, #0369a1 100%);
       color: #f8fafc;
-      margin-bottom: 32px;
+      margin-bottom: 14mm;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      break-after: page;
+      page-break-after: always;
     }
     .doc-cover-kicker {
       display: inline-block;
       font-family: var(--font-mono);
-      font-size: 11.5px;
+      font-size: 11px;
       letter-spacing: 0.08em;
-      padding: 3px 10px;
+      padding: 4px 11px;
       border-radius: 999px;
       background: rgba(56, 189, 248, 0.22);
       border: 1px solid rgba(56, 189, 248, 0.45);
       color: #bae6fd;
-      margin-bottom: 12px;
+      margin-bottom: 16px;
     }
     .doc-cover h1 {
-      margin: 0 0 10px;
-      font-size: 28px;
-      line-height: 1.25;
+      margin: 0 0 14px;
+      font-size: 27px;
+      line-height: 1.3;
       color: #ffffff;
     }
     .doc-cover-sub {
-      margin: 0 0 22px;
-      font-size: 14.5px;
+      margin: 0 0 24px;
+      font-size: 13.5px;
+      line-height: 1.75;
       color: #cbd5e1;
-      max-width: 800px;
+      max-width: 100%;
+    }
+    .doc-cover-divider {
+      height: 1px;
+      background: rgba(148, 163, 184, 0.35);
+      margin: 18px 0 20px;
     }
     .doc-meta-grid {
       display: grid;
-      grid-template-columns: repeat(4, minmax(0, 1fr));
+      grid-template-columns: repeat(2, minmax(0, 1fr));
       gap: 10px;
     }
     .doc-meta-card {
-      background: rgba(15, 23, 42, 0.42);
-      border: 1px solid rgba(148, 163, 184, 0.28);
-      border-radius: 8px;
-      padding: 9px 12px;
+      background: rgba(15, 23, 42, 0.46);
+      border: 1px solid rgba(148, 163, 184, 0.30);
+      border-radius: 7px;
+      padding: 10px 13px;
     }
     .doc-meta-card span { display: block; font-size: 11px; color: #94a3b8; }
-    .doc-meta-card strong { display: block; margin-top: 2px; font-size: 13px; color: #f8fafc; font-family: var(--font-mono); }
+    .doc-meta-card strong { display: block; margin-top: 3px; font-size: 13px; color: #f8fafc; font-family: var(--font-mono); }
+    .doc-cover-foot {
+      margin-top: 26px;
+      padding-top: 12px;
+      border-top: 1px solid rgba(148, 163, 184, 0.28);
+      font-size: 11.5px;
+      color: #bae6fd;
+      display: flex;
+      justify-content: space-between;
+      gap: 12px;
+    }
+
+    /* A4 纸质印刷目录页（屏幕与 PDF 均可清晰查阅，装订翻开即目录） */
+    .print-toc-page {
+      padding: 4mm 0 8mm;
+      margin-bottom: 10mm;
+      border-bottom: 1px dashed var(--border-strong);
+      break-after: page;
+      page-break-after: always;
+    }
+    .print-toc-title {
+      margin: 0 0 12px;
+      padding: 0 0 8px;
+      border-bottom: 2px solid var(--accent);
+      font-size: 18px;
+      color: var(--ink);
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+    }
+    .print-toc-title span {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--ink-3);
+      font-weight: 500;
+    }
+    .print-toc-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 8px 18px;
+    }
+    .ptoc-group {
+      padding: 6px 8px;
+      border-radius: 6px;
+      background: #f8fafc;
+      border: 1px solid var(--border);
+      break-inside: avoid;
+    }
+    .ptoc-ch {
+      display: block;
+      font-weight: 700;
+      font-size: 12.5px;
+      color: var(--ink);
+      text-decoration: none;
+      margin-bottom: 3px;
+    }
+    .ptoc-ch:hover { color: var(--accent-dark); }
+    .ptoc-subs {
+      list-style: none;
+      margin: 0;
+      padding: 0 0 0 10px;
+    }
+    .ptoc-subs li { margin: 1.5px 0; }
+    .ptoc-subs a {
+      font-size: 11.5px;
+      color: var(--ink-3);
+      text-decoration: none;
+    }
+    .ptoc-subs a:hover { color: var(--accent-dark); }
 
     h2 {
       margin: 38px 0 14px;
@@ -353,50 +440,58 @@
     table {
       width: 100%;
       border-collapse: collapse;
-      margin: 10px 0 16px;
-      font-size: 13px;
+      margin: 8px 0 13px;
+      font-size: 12px;
+      table-layout: auto;
     }
+    thead { display: table-header-group; }
+    tr { break-inside: avoid; page-break-inside: avoid; }
     th, td {
       border: 1px solid var(--border);
-      padding: 7px 10px;
+      padding: 5.5px 8px;
       text-align: left;
       vertical-align: middle;
+      word-break: break-word;
     }
-    th { background: #f1f5f9; color: var(--ink); font-weight: 700; white-space: nowrap; }
+    th { background: #f1f5f9; color: var(--ink); font-weight: 700; }
     tbody tr:nth-child(even) { background: #fafcff; }
-    td.mono, th.mono { font-family: var(--font-mono); font-size: 12px; }
+    td.mono, th.mono { font-family: var(--font-mono); font-size: 11.2px; }
 
     .arch-wrap {
-      margin: 14px 0 18px;
-      padding: 14px;
+      margin: 10px 0 14px;
+      padding: 10px;
       border: 1px solid var(--border);
-      border-radius: 10px;
+      border-radius: 8px;
       background: #fff;
       break-inside: avoid;
     }
     .arch-svg { width: 100%; height: auto; display: block; }
     .shot-fig {
-      margin: 14px 0 20px;
-      padding: 10px;
+      margin: 9px 0 13px;
+      padding: 7px;
       border: 1px solid var(--border-strong);
-      border-radius: 10px;
+      border-radius: 8px;
       background: #f8fafc;
       break-inside: avoid;
+      page-break-inside: avoid;
     }
     .shot-fig img {
-      width: 100%;
+      width: auto;
+      max-width: 100%;
+      max-height: 90mm;
       height: auto;
+      margin: 0 auto;
       display: block;
-      border-radius: 6px;
+      border-radius: 4px;
       border: 1px solid #cbd5e1;
-      box-shadow: 0 4px 12px rgba(15, 23, 42, 0.12);
+      box-shadow: 0 2px 8px rgba(15, 23, 42, 0.10);
     }
     .shot-fig figcaption {
-      margin-top: 7px;
-      font-size: 12.5px;
+      margin-top: 5px;
+      font-size: 11.5px;
       color: var(--ink-2);
-      line-height: 1.5;
-      padding: 0 4px;
+      line-height: 1.45;
+      padding: 0 2px;
     }
     .shot-fig figcaption strong { color: var(--accent-dark); margin-right: 4px; }
 
@@ -404,7 +499,7 @@
       display: inline-block;
       padding: 1px 7px;
       border-radius: 999px;
-      font-size: 11px;
+      font-size: 10.5px;
       font-weight: 600;
       background: var(--accent-soft);
       color: var(--accent-dark);
@@ -414,10 +509,10 @@
     .badge.warn { background: var(--warn-soft); color: var(--warn); }
 
     .doc-footer {
-      margin-top: 40px;
-      padding-top: 16px;
+      margin-top: 28px;
+      padding-top: 12px;
       border-top: 1px solid var(--border);
-      font-size: 12px;
+      font-size: 11.5px;
       color: var(--ink-3);
       display: flex;
       justify-content: space-between;
@@ -425,34 +520,107 @@
       gap: 8px;
     }
 
-    @media (max-width: 1024px) {
-      .doc-layout { grid-template-columns: 1fr; padding: 14px; }
+    @media (max-width: 1120px) {
+      .doc-layout { grid-template-columns: 1fr; padding: 12px; }
       .doc-toc { position: static; max-height: none; }
-      .doc-paper { padding: 24px 20px; }
-      .doc-meta-grid, .feature-grid { grid-template-columns: 1fr; }
+      .doc-paper { width: 100%; padding: 20px 16px; }
+      .doc-meta-grid, .feature-grid, .print-toc-grid { grid-template-columns: 1fr; }
     }
 
+    /* ISO 216 标准 A4 (210mm × 297mm) 印刷与 PDF 导出样式 */
     @media print {
-      @page { size: A4 portrait; margin: 13mm 11mm 14mm 11mm; }
-      body { background: #fff; font-size: 10.5pt; line-height: 1.55; }
+      @page {
+        size: 210mm 297mm;
+        margin: 18mm 15mm 18mm 18mm;
+        @top-left {
+          content: "南极考察站高比例新能源预测平台 · 软件说明书";
+          font-family: "PingFang SC", "Microsoft YaHei", sans-serif;
+          font-size: 8.5pt;
+          color: #64748b;
+          border-bottom: 0.5pt solid #cbd5e1;
+          padding-bottom: 3mm;
+          margin-bottom: 4mm;
+        }
+        @top-right {
+          content: "v3.2 · A4 标准印刷版";
+          font-family: "Consolas", "Microsoft YaHei", monospace;
+          font-size: 8.5pt;
+          color: #64748b;
+          border-bottom: 0.5pt solid #cbd5e1;
+          padding-bottom: 3mm;
+          margin-bottom: 4mm;
+        }
+        @bottom-left {
+          content: "FORECAST · 南极秦岭站微电网";
+          font-family: "Consolas", "Microsoft YaHei", monospace;
+          font-size: 8.5pt;
+          color: #64748b;
+          border-top: 0.5pt solid #cbd5e1;
+          padding-top: 2.5mm;
+        }
+        @bottom-right {
+          content: "第 " counter(page) " 页 / 共 " counter(pages) " 页";
+          font-family: "PingFang SC", "Microsoft YaHei", sans-serif;
+          font-size: 8.5pt;
+          color: #475569;
+          border-top: 0.5pt solid #cbd5e1;
+          padding-top: 2.5mm;
+        }
+      }
+      @page :first {
+        margin: 14mm 14mm 14mm 14mm;
+        @top-left { content: none; border: 0; }
+        @top-right { content: none; border: 0; }
+        @bottom-left { content: none; border: 0; }
+        @bottom-right { content: none; border: 0; }
+      }
+      body { background: #fff; font-size: 9.8pt; line-height: 1.52; }
       .doc-topbar, .doc-toc { display: none !important; }
       .doc-layout { display: block; max-width: none; padding: 0; margin: 0; }
-      .doc-paper { border: 0; box-shadow: none; padding: 0; border-radius: 0; }
+      .doc-paper {
+        width: auto;
+        min-height: 0;
+        border: 0;
+        box-shadow: none;
+        padding: 0;
+        border-radius: 0;
+        font-size: 9.8pt;
+        line-height: 1.52;
+      }
       .doc-cover {
+        min-height: 264mm;
+        margin: 0;
+        padding: 28mm 18mm 20mm;
         -webkit-print-color-adjust: exact;
         print-color-adjust: exact;
+        break-after: page;
         page-break-after: always;
       }
-      .tutorial-head, .step-num, pre {
+      .print-toc-page {
+        border-bottom: 0;
+        margin-bottom: 0;
+        padding: 0;
+        break-after: page;
+        page-break-after: always;
+      }
+      .tutorial-head, .step-num, pre, .callout, .tutorial-result, .badge {
         -webkit-print-color-adjust: exact;
         print-color-adjust: exact;
       }
-      h2 { page-break-after: avoid; margin-top: 20px; font-size: 14.5pt; }
-      h3 { page-break-after: avoid; margin-top: 14px; font-size: 12pt; }
-      .shot-fig, .arch-wrap, .step-card, .feature-card, .callout, .tutorial-result, pre { break-inside: avoid; }
-      .tutorial-section { break-inside: auto; }
-      table { font-size: 9.2pt; }
-      pre { white-space: pre-wrap; word-break: break-all; }
+      h2 { page-break-after: avoid; break-after: avoid; margin: 16px 0 9px; font-size: 13.5pt; }
+      h3 { page-break-after: avoid; break-after: avoid; margin: 12px 0 6px; font-size: 11pt; }
+      .step-card { padding: 8px 10px 7px; }
+      .tutorial-steps-wrap { gap: 10px; padding: 10px 12px; }
+      .shot-fig { margin: 6px 0 9px; padding: 5px; }
+      .shot-fig img { max-height: 82mm; box-shadow: none; }
+      .shot-fig, .arch-wrap, .step-card, .feature-card, .callout, .tutorial-result, pre {
+        break-inside: avoid;
+        page-break-inside: avoid;
+      }
+      .tutorial-section { break-inside: auto; margin: 14px 0 18px; }
+      table { font-size: 8.6pt; margin: 6px 0 10px; }
+      th, td { padding: 4px 6px; }
+      pre { white-space: pre-wrap; word-break: break-all; font-size: 8.2pt; padding: 8px 10px; }
       a { color: var(--ink); text-decoration: none; }
     }
   </style>
@@ -461,13 +629,13 @@
   <header class="doc-topbar">
     <div class="doc-topbar-brand">
       <span class="doc-topbar-badge">F</span>
-      <span>南极考察站高比例新能源预测平台 · 软件说明书</span>
+      <span>南极考察站高比例新能源预测平台 · 软件说明书（A4 打印版）</span>
     </div>
     <div class="doc-topbar-actions">
       <a class="doc-btn" href="/screen">← 返回预测平台</a>
-      <a class="doc-btn primary" href="/api/manual/download?format=html" download>↓ 下载 HTML</a>
-      <a class="doc-btn ok" href="/api/manual/download?format=pdf" download>↓ 下载 PDF</a>
-      <button type="button" class="doc-btn" onclick="window.print()">打印</button>
+      <a class="doc-btn primary" href="/api/manual/download?format=html" download>↓ 下载 HTML (A4)</a>
+      <a class="doc-btn ok" href="/api/manual/download?format=pdf" download>↓ 下载 PDF (A4)</a>
+      <button type="button" class="doc-btn" onclick="window.print()">打印 A4</button>
     </div>
   </header>
 
@@ -528,16 +696,109 @@
 
     <main class="doc-paper">
       <section class="doc-cover">
-        <span class="doc-cover-kicker">FORECAST · 南极秦岭站微电网预测软件手册</span>
-        <h1>南极考察站高比例新能源预测平台<br>软件使用与技术说明书</h1>
-        <p class="doc-cover-sub">
-          一份写给一线值班员、微网调度员和运维开发同事的实用手册：讲清楚这套软件为什么做、怎么算、每个页面怎么点、每步操作长什么样，照着看就能上手干活。
-        </p>
-        <div class="doc-meta-grid">
-          <div class="doc-meta-card"><span>软件版本</span><strong>v3.2 (Schema v9)</strong></div>
-          <div class="doc-meta-card"><span>时间颗粒度</span><strong>15 分钟 (96 点/天)</strong></div>
-          <div class="doc-meta-card"><span>实景配图</span><strong>33 幅高清图解</strong></div>
-          <div class="doc-meta-card"><span>更新日期</span><strong>2026-12-02</strong></div>
+        <div>
+          <span class="doc-cover-kicker">FORECAST · A4 标准印刷版 (210 × 297 mm)</span>
+          <h1>南极考察站高比例新能源预测平台<br>软件使用与技术说明书</h1>
+          <p class="doc-cover-sub">
+            面向南极秦岭站（罗斯海恩克斯堡岛 74°56'S, 163°42'E）孤网微电网的一线值班员、调度员与运维开发人员：讲清项目背景、算法规矩、每个页面怎么用，以及 6 套一步一图的实战教学，打开网页即可直读，也可直接按 A4 纸双面装订打印。
+          </p>
+          <div class="doc-cover-divider"></div>
+          <div class="doc-meta-grid">
+            <div class="doc-meta-card"><span>软件版本</span><strong>v3.2 (Schema v9)</strong></div>
+            <div class="doc-meta-card"><span>标准版式</span><strong>ISO A4 纵向 (210×297mm)</strong></div>
+            <div class="doc-meta-card"><span>时间分辨率</span><strong>15 分钟 (96 点/天)</strong></div>
+            <div class="doc-meta-card"><span>高清图解</span><strong>33 幅实景操作截图</strong></div>
+            <div class="doc-meta-card"><span>数据库架构</span><strong>SQLite3 三库 + RTDB</strong></div>
+            <div class="doc-meta-card"><span>编制日期</span><strong>2026-12-02</strong></div>
+          </div>
+        </div>
+        <div class="doc-cover-foot">
+          <span>适用对象：微网值班运行 · 调度分析 · 平台维护</span>
+          <span>在线入口：/docs/manual · 下载：HTML / PDF</span>
+        </div>
+      </section>
+
+      <!-- A4 独立纸质目录页（装订后第 2 页即目录） -->
+      <section class="print-toc-page" aria-label="印刷版目录">
+        <h2 class="print-toc-title" style="border-left:0;padding-left:0;margin-top:0">目 录<span>TABLE OF CONTENTS · A4 PRINT EDITION</span></h2>
+        <div class="print-toc-grid">
+          <div class="ptoc-group">
+            <a class="ptoc-ch" href="#ch1">第 1 章 项目背景、设计目的与产品特征</a>
+            <ul class="ptoc-subs">
+              <li><a href="#sec1-1">1.1 项目背景</a></li>
+              <li><a href="#sec1-2">1.2 设计目的</a></li>
+              <li><a href="#sec1-3">1.3 产品特征（6 大核心特点）</a></li>
+            </ul>
+          </div>
+          <div class="ptoc-group">
+            <a class="ptoc-ch" href="#ch2">第 2 章 系统怎么搭的、数据怎么流</a>
+            <ul class="ptoc-subs">
+              <li><a href="#ch2">系统总体架构图与四步数据流向</a></li>
+            </ul>
+          </div>
+          <div class="ptoc-group">
+            <a class="ptoc-ch" href="#ch3">第 3 章 预测是怎么算出来的</a>
+            <ul class="ptoc-subs">
+              <li><a href="#sec3-1">3.1 24 维极地特征详解</a></li>
+              <li><a href="#sec3-2">3.2 4 套算法与多模型加权集成</a></li>
+              <li><a href="#sec3-3">3.3 气象防偷看与微气象校准开关</a></li>
+              <li><a href="#sec3-4">3.4 五个天气源比武定权与脏数熔断</a></li>
+              <li><a href="#sec3-5">3.5 发电和负荷的 5 条物理硬规矩</a></li>
+            </ul>
+          </div>
+          <div class="ptoc-group">
+            <a class="ptoc-ch" href="#ch4">第 4 章 周前、日前、日内怎么排班</a>
+            <ul class="ptoc-subs">
+              <li><a href="#ch4">三尺度步长、默认定时计划与 48h 实时锚点</a></li>
+            </ul>
+          </div>
+          <div class="ptoc-group">
+            <a class="ptoc-ch" href="#ch5">第 5 章 网页每个页面怎么用（全模块图解）</a>
+            <ul class="ptoc-subs">
+              <li><a href="#sec5-0">5.0 顶栏与侧边栏通用操作</a></li>
+              <li><a href="#sec5-1">5.1 全景大屏 · 5.2 预测总览</a></li>
+              <li><a href="#sec5-3">5.3 点位定义（地图 / NWP 赛马 / 设备与 SAMP）</a></li>
+              <li><a href="#sec5-4">5.4 模型训练 · 5.5 算法启动</a></li>
+              <li><a href="#sec5-6">5.6 预测监视 · 5.7 周期统计 · 5.8 精度评价</a></li>
+              <li><a href="#sec5-9">5.9 数据仓与设置 · 5.10 运行日志</a></li>
+            </ul>
+          </div>
+          <div class="ptoc-group">
+            <a class="ptoc-ch" href="#ch6">第 6 章 手把手实战示例教学（一步一图）</a>
+            <ul class="ptoc-subs">
+              <li><a href="#tut1">示例 1：新建点位、同步装机与补录实测（4 步 4 图）</a></li>
+              <li><a href="#tut2">示例 2：多源 NWP 赛马与自动定权（4 步 4 图）</a></li>
+              <li><a href="#tut3">示例 3：微气象校准开关效果对比（3 步 3 图）</a></li>
+              <li><a href="#tut4">示例 4：混合站 P001 分域独立训练（3 步 3 图）</a></li>
+              <li><a href="#tut5">示例 5：三尺度启动与四线收敛监视（3 步 3 图）</a></li>
+              <li><a href="#tut6">示例 6：调权发布集成、日志追溯与 API 对接（4 步 4 图）</a></li>
+            </ul>
+          </div>
+          <div class="ptoc-group">
+            <a class="ptoc-ch" href="#ch7">第 7 章 怎么判断预测准不准（指标说明）</a>
+            <ul class="ptoc-subs">
+              <li><a href="#ch7">MAE / RMSE / BIAS / nMAE / R² / 合格率容差</a></li>
+            </ul>
+          </div>
+          <div class="ptoc-group">
+            <a class="ptoc-ch" href="#ch8">第 8 章 三个数据库与 RTDB 怎么对接</a>
+            <ul class="ptoc-subs">
+              <li><a href="#ch8">renewgen.db / load.db / weather.db 分仓与权重 JSON</a></li>
+            </ul>
+          </div>
+          <div class="ptoc-group">
+            <a class="ptoc-ch" href="#ch9">第 9 章 REST API 接口速查表</a>
+            <ul class="ptoc-subs">
+              <li><a href="#ch9">健康检查、NWP、训练、启动、监视、评价与下载接口</a></li>
+            </ul>
+          </div>
+          <div class="ptoc-group">
+            <a class="ptoc-ch" href="#ch10">第 10 章 启动部署、测试与故障排查 &amp; 第 11 章 总结</a>
+            <ul class="ptoc-subs">
+              <li><a href="#ch10">10.1 常用启停与构建命令 · 10.2 常见毛病速查</a></li>
+              <li><a href="#ch11">11. 项目总结（落地成果、数据前提与演进建议）</a></li>
+            </ul>
+          </div>
         </div>
       </section>
 

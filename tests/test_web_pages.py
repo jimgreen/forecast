@@ -145,6 +145,14 @@ def test_all_main_routes_served_by_backend(tmp_path, monkeypatch=None) -> None:
                 pdf_bytes = resp.read()
                 assert pdf_bytes.startswith(b"%PDF-")
                 assert len(pdf_bytes) > 100_000
+                # 校验 PDF 全部页面均为 ISO 216 A4 标准尺寸 (210mm x 297mm, 允许 ±1mm 浮点舍入)
+                import re
+                boxes = re.findall(rb"/MediaBox\s*\[\s*([\d.\-]+)\s+([\d.\-]+)\s+([\d.\-]+)\s+([\d.\-]+)\s*\]", pdf_bytes)
+                assert len(boxes) >= 10
+                for x0, y0, x1, y1 in boxes:
+                    w_mm = (float(x1) - float(x0)) * 25.4 / 72.0
+                    h_mm = (float(y1) - float(y0)) * 25.4 / 72.0
+                    assert abs(w_mm - 210.0) <= 1.0 and abs(h_mm - 297.0) <= 1.0, f"非 A4 尺寸: {w_mm:.1f}x{h_mm:.1f}mm"
         finally:
             server.shutdown()
             server.server_close()
