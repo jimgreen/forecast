@@ -19,6 +19,7 @@
     { id: "ridge_baseline", name: "物理基线岭回归" },
     { id: "seasonal_persistence", name: "周期相似日加权" },
     { id: "nonlinear_boost", name: "分段非线性增强" },
+    { id: "gbdt_tree", name: "梯度提升树 (GBDT)" },
   ];
 
   const TARGETS_LABEL_BY_DOMAIN = {
@@ -819,7 +820,7 @@
           e.stopPropagation();
           const id = btn.dataset.delPt;
           ctx.confirmDanger("确认删除预测点", `将永久删除预测点 ${id} 及其历史关联记录，是否继续？`, async () => {
-            await fetch(`/api/points/${encodeURIComponent(id)}`, { method: "DELETE" });
+            await api.del(`/api/points/${encodeURIComponent(id)}`);
             ctx.toast(`已删除点位 ${id}`, "ok");
             await ctx.reloadMeta();
             renderDomainPoints(ctx);
@@ -1436,6 +1437,14 @@
       }
       return "—";
     };
+    const primaryPicp = (m) => {
+      const met = m.metrics || {};
+      const keys = domain === "weather" ? ["wind_speed_mps", "temperature_c"] : domain === "load" ? ["load_kw"] : ["wind_power_kw", "pv_power_kw"];
+      for (const k of keys) {
+        if (met[k] && met[k].picp_80 != null && Number.isFinite(Number(met[k].picp_80))) return `${num(met[k].picp_80, 1)}%`;
+      }
+      return "—";
+    };
     const shortMid = (mid) => {
       const s = String(mid || "");
       return s.includes("-") ? s.split("-").pop() : s.slice(-6);
@@ -1486,6 +1495,7 @@
                   <option value="1">微气象校准: 启用</option>
                   <option value="0">微气象校准: 关闭</option>
                 </select>` : ""}
+                <button type="button" class="btn" id="trAutoRollBtn" ${activePt0 ? "" : "disabled"} title="按自动滚动窗口与防退化守卫执行跨季滚动重训">${esc(t("rolling.runOne"))}</button>
                 <button type="button" class="btn btn-primary" id="trRunBtn" ${activePt0 ? "" : "disabled"}>▶ 训练并落盘</button>
               </div>
             </div>
@@ -1493,10 +1503,16 @@
 
           <div class="split-2">
             <section class="panel">
-              <div class="panel-head"><h2 id="trModelsTitle">模型版本台账 (0)</h2></div>
+              <div class="panel-head">
+                <h2 id="trModelsTitle">模型版本台账 (0)</h2>
+                <div class="panel-head-actions">
+                  <button type="button" class="btn-link" id="trGoSettingsBtn">${esc(t("rolling.policy"))}</button>
+                  <button type="button" class="btn-link" id="trGoRollLogsBtn">${esc(t("rolling.audit"))}</button>
+                </div>
+              </div>
               <div class="table-wrap">
                 <table class="data-table">
-                  <thead><tr><th>模型 ID</th><th>算法策略</th><th>周期</th><th>特性</th><th class="num">MAE</th><th>状态</th><th>操作</th></tr></thead>
+                  <thead><tr><th>模型 ID</th><th>算法策略</th><th>周期</th><th>特性</th><th class="num">MAE</th><th class="num">80%覆盖</th><th>状态</th><th>操作</th></tr></thead>
                   <tbody id="trModelsTbody"></tbody>
                 </table>
               </div>
@@ -1528,10 +1544,13 @@
       if (titleEl) titleEl.textContent = activePt ? `${activePt.id} · ${activePt.name}` : domainMeta.label;
       const runBtn = document.getElementById("trRunBtn");
       if (runBtn) runBtn.disabled = !activePt;
+      const rollBtn = document.getElementById("trAutoRollBtn");
+      if (rollBtn) rollBtn.disabled = !activePt;
 
-      const [modelsRes, trRes] = await Promise.all([
+      const [modelsRes, trRes, rollStRes] = await Promise.all([
         api.get(`/api/models?point_id=${encodeURIComponent(pointId)}&domain=${encodeURIComponent(domain)}&limit=40`),
         api.get(`/api/training-runs?point_id=${encodeURIComponent(pointId)}&limit=30`),
+        api.get("/api/rolling-update/status").catch(() => ({ config: {} })),
       ]);
       if (ctx.isStale?.() || mySeq !== trSeq) return;
 
@@ -1545,11 +1564,16 @@
           (!r.domain || r.domain === domain)
       );
       const activeModel = models.find((m) => (m.is_active || m.status === "active") && m.horizon === horizon) || models.find((m) => m.is_active || m.status === "active");
+      const rCfg = rollStRes?.config || {};
+      const rollLabel = rCfg.enabled
+        ? `每 ${rCfg.interval_hours || 24}h · ${rCfg.guard_mode === "always_activate" ? "直接切版" : "防退化"}`
+        : "已关闭";
 
       U().renderKpiStrip([
         { label: "库", value: domainMeta.dbName, tone: "accent" },
         { label: "已存模型", value: String(models.length), tone: "ok" },
         { label: "生效模型", value: activeModel ? shortMid(activeModel.model_id) : "未训练", tone: activeModel ? "ok" : "warn" },
+        { label: "自动滚动", value: rollLabel, tone: rCfg.enabled ? "ok" : "warn" },
       ]);
 
       const mTitle = document.getElementById("trModelsTitle");
@@ -1564,24 +1588,36 @@
         if (d === "load") return `<span class="pill warn">负荷</span>`;
         return `<span class="pill">通用</span>`;
       };
+      const seasonBadgeOf = (phase) => {
+        if (phase === "polar_day") return ` <span class="pill warn" title="南极极昼高辐照季相样本">极昼</span>`;
+        if (phase === "polar_night") return ` <span class="pill accent" title="南极极夜低辐照季相样本">极夜</span>`;
+        if (phase === "transition") return ` <span class="pill" title="昼夜交替过渡季样本">过渡季</span>`;
+        return "";
+      };
       const featureBadgeOf = (m) => {
         const dq = m.metrics?.data_quality || m.hyperparams?.data_quality || {};
+        const phase = m.hyperparams?.polar_season_phase || dq.polar_season_phase || "";
+        const eng = m.hyperparams?.engine || "";
+        const engTip = eng === "lightgbm" ? "LightGBM 原生引擎" : eng === "numpy_gbdt" ? "纯 NumPy 零依赖 GBDT 引擎" : "GBDT 梯度提升树";
+        const gbdtTag = (m.strategy || m.model_type) === "gbdt_tree" ? ` <span class="pill accent" title="${esc(engTip)}">GBDT</span>` : "";
         if (domain === "weather") {
           const calUsed = dq.local_weather_calibration_used;
-          if (calUsed === false) return `<span class="pill warn">纯 NWP</span>`;
-          if (calUsed === true) return `<span class="pill ok">微气象校准</span>`;
-          return `<span class="pill">默认校准</span>`;
+          const calTag = calUsed === false ? `<span class="pill warn">纯 NWP</span>` : calUsed === true ? `<span class="pill ok">微气象校准</span>` : `<span class="pill">默认校准</span>`;
+          return `${calTag}${gbdtTag}${seasonBadgeOf(phase)}`;
         }
         const domHtml = domainBadge(m.domain, m.target_kind);
-        if (dq.fallback_demo_scaled) return `${domHtml} <span class="pill warn" title="点位尚无本地历史实测，按装机比例缩放冷启动">冷启动</span>`;
-        return domHtml;
+        const coldTag = dq.fallback_demo_scaled ? ` <span class="pill warn" title="点位尚无本地历史实测，按装机比例缩放冷启动">冷启动</span>` : "";
+        return `${domHtml}${gbdtTag}${seasonBadgeOf(phase)}${coldTag}`;
       };
       const metricsTooltipOf = (m) => {
         const met = m.metrics || {};
         const parts = [];
         for (const [k, v] of Object.entries(met)) {
           if (k === "data_quality" || !v || typeof v !== "object") continue;
-          if (v.mae != null) parts.push(`${k}: MAE ${num(v.mae, 3)} / R² ${num(v.r2, 3)}`);
+          if (v.mae != null) {
+            const covTxt = v.picp_80 != null ? ` / 覆盖 ${num(v.picp_80, 1)}%` : "";
+            parts.push(`${k}: MAE ${num(v.mae, 3)} / R² ${num(v.r2, 3)}${covTxt}`);
+          }
         }
         const lim = m.hyperparams?.capacity_limits;
         if (lim && Object.keys(lim).length) {
@@ -1604,6 +1640,7 @@
                 <td>${esc(t(`horizon.${m.horizon || horizon}`))}</td>
                 <td>${featureBadgeOf(m)}</td>
                 <td class="num">${primaryMae(m)}</td>
+                <td class="num">${primaryPicp(m)}</td>
                 <td><span class="pill ${isActive ? "ok" : ""}">${isActive ? "生效" : "归档"}</span></td>
                 <td>
                   ${isActive ? "" : `<button type="button" class="btn-link" data-act-model="${esc(m.model_id)}">设为生效</button>`}
@@ -1612,7 +1649,7 @@
                 </td>
               </tr>`;
             })
-            .join("") || `<tr><td colspan="7" class="empty-cell">暂无已训练模型</td></tr>`;
+            .join("") || `<tr><td colspan="8" class="empty-cell">暂无已训练模型</td></tr>`;
 
         mTbody.querySelectorAll("[data-act-model]").forEach((btn) => {
           btn.addEventListener("click", async () => {
@@ -1631,7 +1668,7 @@
           btn.addEventListener("click", async () => {
             btn.disabled = true;
             try {
-              await api.post("/api/model-update", {
+              const updRes = await api.post("/api/model-update", {
                 point_id: state.selectedPoint,
                 target_kind: backendKind,
                 domain,
@@ -1639,7 +1676,12 @@
                 window_size: 672,
                 strategy: btn.dataset.updStrat || document.getElementById("trStrategySel")?.value || "hybrid_ridge",
               });
-              ctx.toast("模型已滚动更新并设为生效", "ok");
+              const guardAct = updRes?.guard?.guard_action;
+              if (guardAct === "kept_previous") {
+                ctx.toast(`防退化守卫拦截：${updRes?.guard?.reason || "保留原生效模型"}`, "warn");
+              } else {
+                ctx.toast("模型已滚动更新并切换生效", "ok");
+              }
               refreshTrainingData();
             } catch (err) {
               ctx.toast(err.message, "error");
@@ -1652,7 +1694,7 @@
           btn.addEventListener("click", () => {
             const mid = btn.dataset.delModel;
             ctx.confirmDanger("确认删除模型文件", `将永久删除模型 ${mid} 的注册记录及磁盘权重文件，是否继续？`, async () => {
-              await fetch(`/api/models/${encodeURIComponent(mid)}`, { method: "DELETE" });
+              await api.del(`/api/models/${encodeURIComponent(mid)}`);
               ctx.toast(`已删除模型 ${mid.slice(-10)}`, "ok");
               refreshTrainingData();
             });
@@ -1705,32 +1747,66 @@
       bindTrainTreeEvents();
     });
 
-    document.getElementById("trRunBtn")?.addEventListener("click", async (e) => {
+    document.getElementById("trGoSettingsBtn")?.addEventListener("click", () => ctx.navigate?.("/settings"));
+    document.getElementById("trGoRollLogsBtn")?.addEventListener("click", () => {
+      state._pendingLogTab = "updates";
+      ctx.navigate?.("/logs");
+    });
+
+    document.getElementById("trAutoRollBtn")?.addEventListener("click", (e) => {
       const btn = e.currentTarget;
-      if (btn) btn.disabled = true;
-      try {
-        const days = Number(document.getElementById("trWinSel").value || 30);
-        const curPid = state.selectedPoint || activePt0?.id;
-        const calVal = document.getElementById("trLocalCalSel")?.value;
-        const calParam = calVal === "1" ? { use_local_weather: true } : calVal === "0" ? { use_local_weather: false } : {};
-        const res = await api.post("/api/train", {
-          point_id: curPid,
-          horizon: state.activeHorizon || "day_ahead",
-          target_kind: backendKind,
-          domain,
-          strategy: document.getElementById("trStrategySel").value,
-          // 15 分钟分辨率下每天 96 步（14天=1344、30天=2880、90天=8640）
-          window_size: Math.min(8640, Math.max(96, days * 96)),
-          ...calParam,
-        });
-        const mid = res?.results?.[0]?.model_id || "";
-        ctx.toast(`训练完成并已落盘生效：${mid ? shortMid(mid) : curPid}`, "ok");
-        refreshTrainingData();
-      } catch (err) {
-        ctx.toast(err.message, "error");
-      } finally {
-        if (btn) btn.disabled = false;
-      }
+      const run = async () => {
+        try {
+          const curPid = state.selectedPoint || activePt0?.id;
+          const res = await api.post("/api/rolling-update/run", {
+            point_id: curPid,
+            domain,
+            force: true,
+          });
+          if (res?.status === "busy") {
+            ctx.toast(res.message || "自动滚动更新正在执行中，请稍候", "warn");
+            return;
+          }
+          const act = res?.activated ?? 0;
+          const kept = res?.kept_previous ?? 0;
+          const failed = res?.failed ?? 0;
+          const msg = `滚动更新完成：切新版 ${act} / 防退化保旧 ${kept}${failed ? ` / 失败 ${failed}` : ""}`;
+          ctx.toast(msg, failed ? "warn" : "ok");
+          refreshTrainingData();
+        } catch (err) {
+          ctx.toast(err.message, "error");
+        }
+      };
+      if (ctx.withLoading) ctx.withLoading(btn, run);
+      else run();
+    });
+
+    document.getElementById("trRunBtn")?.addEventListener("click", (e) => {
+      const btn = e.currentTarget;
+      const run = async () => {
+        try {
+          const days = Number(document.getElementById("trWinSel").value || 30);
+          const curPid = state.selectedPoint || activePt0?.id;
+          const calVal = document.getElementById("trLocalCalSel")?.value;
+          const calParam = calVal === "1" ? { use_local_weather: true } : calVal === "0" ? { use_local_weather: false } : {};
+          const res = await api.post("/api/train", {
+            point_id: curPid,
+            horizon: state.activeHorizon || "day_ahead",
+            target_kind: backendKind,
+            domain,
+            strategy: document.getElementById("trStrategySel").value,
+            // 15 分钟分辨率下每天 96 步（14天=1344、30天=2880、90天=8640）
+            window_size: Math.min(8640, Math.max(96, days * 96)),
+            ...calParam,
+          });
+          const mid = res?.results?.[0]?.model_id || "";
+          ctx.toast(`训练完成并已落盘生效：${mid ? shortMid(mid) : curPid}`, "ok");
+          refreshTrainingData();
+        } catch (err) {
+          ctx.toast(err.message, "error");
+        }
+      };
+      if (ctx.withLoading) ctx.withLoading(btn, run); else run();
     });
 
     ctx.setContextChangeHandler?.(refreshTrainingData);
@@ -1772,7 +1848,8 @@
           if (pt.enabled === false) return `${pt.id} · 已停用`;
           const am = activeByPt.get(pt.id);
           const shortCode = am ? String(am.model_id || "").split("-").pop() : "";
-          return shortCode ? `${pt.id} · 生效模 ${shortCode}` : `${pt.id} · 在线兜底`;
+          const tag = am && (am.strategy === "gbdt_tree" || am.model_type === "gbdt_tree") ? "GBDT " : "";
+          return shortCode ? `${pt.id} · ${tag}生效模 ${shortCode}` : `${pt.id} · 在线兜底`;
         },
       });
 
@@ -1816,6 +1893,7 @@
                 <select id="launchModelSel" class="ctrl" style="min-width:210px;max-width:290px" aria-label="推理模型">
                   <option value="">自动读取各点生效模型 (active)</option>
                 </select>
+                ${domain !== "weather" ? `<button type="button" class="btn" id="launchExportDispatchBtn" title="导出含 P10/P50/P90 与储能建议备用裕度的标准调度 CSV">调度 CSV</button>` : ""}
                 <button type="button" class="btn btn-primary" id="launchExecBtn">▶ 启动预测 (${checkedSet.size})</button>
               </div>
             </div>
@@ -1969,7 +2047,8 @@
           else {
             const am = activeByPt.get(pt.id);
             const shortCode = am ? String(am.model_id || "").split("-").pop() : "";
-            metaEl.textContent = shortCode ? `${pt.id} · 生效模 ${shortCode}` : `${pt.id} · 在线兜底`;
+            const tag = am && (am.strategy === "gbdt_tree" || am.model_type === "gbdt_tree") ? "GBDT " : "";
+            metaEl.textContent = shortCode ? `${pt.id} · ${tag}生效模 ${shortCode}` : `${pt.id} · 在线兜底`;
           }
         });
       }
@@ -1977,10 +2056,14 @@
       const modelSel = document.getElementById("launchModelSel");
       if (modelSel) {
         const prevVal = modelSel.value;
+        const phaseTxt = (m) => {
+          const ph = m.hyperparams?.polar_season_phase || m.metrics?.data_quality?.polar_season_phase;
+          return ph === "polar_day" ? "·极昼" : ph === "polar_night" ? "·极夜" : ph === "transition" ? "·过渡季" : "";
+        };
         modelSel.innerHTML =
           `<option value="">自动读取各点生效模型 (active)</option>` +
           availModels
-            .map((m) => `<option value="${esc(m.model_id)}">${m.is_active ? "★ " : ""}${esc(m.point_id || "通用")} · ${esc((m.model_id || "").slice(-10))} (${esc(m.model_name || m.strategy)})</option>`)
+            .map((m) => `<option value="${esc(m.model_id)}">${m.is_active ? "★ " : ""}${esc(m.point_id || "通用")} · ${esc((m.model_id || "").slice(-10))} (${esc(m.model_name || m.strategy)}${phaseTxt(m)})</option>`)
             .join("");
         if (prevVal && availModels.some((m) => m.model_id === prevVal)) modelSel.value = prevVal;
       }
@@ -2047,7 +2130,7 @@
           btn.addEventListener("click", () => {
             const sid = btn.dataset.delSch;
             ctx.confirmDanger("确认删除定时任务", `确定要删除定时任务 ${sid} 吗？`, async () => {
-              await fetch(`/api/schedules/${encodeURIComponent(sid)}`, { method: "DELETE" });
+              await api.del(`/api/schedules/${encodeURIComponent(sid)}`);
               ctx.toast("定时任务已删除", "ok");
               refreshLaunchData();
             });
@@ -2118,32 +2201,39 @@
         refreshLaunchData();
       });
     });
-    document.getElementById("launchExecBtn")?.addEventListener("click", async (e) => {
+    document.getElementById("launchExportDispatchBtn")?.addEventListener("click", () => {
+      const picked = [...checkedSet].filter((id) => allowedIds.has(id));
+      const pid = picked[0] || state.selectedPoint || enabledPts[0]?.id || "P001";
+      const h = state.activeHorizon || "day_ahead";
+      window.open(`/api/dispatch-input?point_id=${encodeURIComponent(pid)}&horizon=${encodeURIComponent(h)}&format=csv`, "_blank");
+    });
+
+    document.getElementById("launchExecBtn")?.addEventListener("click", (e) => {
       const btn = e.currentTarget;
       const picked = [...checkedSet].filter((id) => allowedIds.has(id));
       if (!picked.length) { ctx.toast("请先在左侧点位树勾选至少 1 个预测点", "warn"); return; }
       const chosenModelId = document.getElementById("launchModelSel")?.value || "";
       const calVal = document.getElementById("launchLocalCalSel")?.value;
       const calParam = calVal === "1" ? { use_local_weather: true } : calVal === "0" ? { use_local_weather: false } : {};
-      if (btn) btn.disabled = true;
-      try {
-        const res = await api.post("/api/run", {
-          point_ids: picked,
-          horizon: state.activeHorizon || "day_ahead",
-          kind: backendKind,
-          domain,
-          trigger: "manual",
-          ...(chosenModelId ? { model_id: chosenModelId } : {}),
-          ...calParam,
-        });
-        const fileHits = (res.results || []).filter((r) => r.model_source === "artifact_file").length;
-        ctx.toast(`已完成 ${picked.length} 点计算（加载模型文件 ${fileHits}/${picked.length}）`, "ok");
-        refreshLaunchData();
-      } catch (err) {
-        ctx.toast(err.message, "error");
-      } finally {
-        if (btn) btn.disabled = false;
-      }
+      const run = async () => {
+        try {
+          const res = await api.post("/api/run", {
+            point_ids: picked,
+            horizon: state.activeHorizon || "day_ahead",
+            kind: backendKind,
+            domain,
+            trigger: "manual",
+            ...(chosenModelId ? { model_id: chosenModelId } : {}),
+            ...calParam,
+          });
+          const fileHits = (res.results || []).filter((r) => r.model_source === "artifact_file").length;
+          ctx.toast(`已完成 ${picked.length} 点计算（加载模型文件 ${fileHits}/${picked.length}）`, "ok");
+          refreshLaunchData();
+        } catch (err) {
+          ctx.toast(err.message, "error");
+        }
+      };
+      if (ctx.withLoading) ctx.withLoading(btn, run); else run();
     });
     document.getElementById("launchAddSchBtn")?.addEventListener("click", () => {
       ctx.openScheduleModal(state.activeHorizon || "day_ahead", backendKind, enabledPts, () => refreshLaunchData());

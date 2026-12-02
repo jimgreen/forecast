@@ -14,9 +14,10 @@
   const screenState = {
     dayMode: "today",
     targetDate: "",
-    mainTab: "balance",    // "balance" | "split" | "weather_overlay"
+    mainTab: "balance",    // "balance" | "split" | "reserve" | "weather_overlay"
     wxTab: "wind_speed_mps", // "wind_speed_mps" | "temperature_c" | "solar_radiation_wm2" | "points"
     opsTab: "runs",        // "runs" | "dbs"
+    showBand: true,
     autoRefresh: false,
     timer: null,
   };
@@ -59,17 +60,20 @@
         <!-- 左上：全站源荷全景主图 -->
         <section class="panel screen-main-panel">
           <div class="panel-head">
-            <div style="display:inline-flex;align-items:center;gap:6px;min-width:0">
-              <h2 id="scrMainTitle">全站源荷全景</h2>
-              <span class="pill accent" id="scrDatePill">—</span>
+            <div style="display:inline-flex;align-items:center;gap:5px;min-width:0;overflow:hidden">
+              <h2 id="scrMainTitle" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">全站源荷</h2>
+              <span class="pill" id="scrSeasonPill" style="flex-shrink:0"></span>
+              <span class="pill accent" id="scrDatePill" style="flex-shrink:0">—</span>
             </div>
-            <div class="panel-head-actions" style="flex-wrap:nowrap">
-              <div class="seg-group" id="scrMainTabSeg">
-                <button type="button" class="seg-btn ${screenState.mainTab === "balance" ? "active" : ""}" data-sm="balance">源荷全景</button>
-                <button type="button" class="seg-btn ${screenState.mainTab === "split" ? "active" : ""}" data-sm="split">风光分解</button>
-                <button type="button" class="seg-btn ${screenState.mainTab === "weather_overlay" ? "active" : ""}" data-sm="weather_overlay">气象叠加</button>
+            <div class="panel-head-actions" style="flex-wrap:nowrap;gap:4px;flex-shrink:0">
+              <button type="button" class="chip-btn ${screenState.showBand ? "active" : ""}" id="scrBandBtn" style="white-space:nowrap;flex-shrink:0" title="显隐新能源 P10–P90 概率置信带">P10-90</button>
+              <div class="seg-group" id="scrMainTabSeg" style="flex-shrink:0">
+                <button type="button" class="seg-btn ${screenState.mainTab === "balance" ? "active" : ""}" data-sm="balance">源荷</button>
+                <button type="button" class="seg-btn ${screenState.mainTab === "split" ? "active" : ""}" data-sm="split">风光</button>
+                <button type="button" class="seg-btn ${screenState.mainTab === "reserve" ? "active" : ""}" data-sm="reserve">备用</button>
+                <button type="button" class="seg-btn ${screenState.mainTab === "weather_overlay" ? "active" : ""}" data-sm="weather_overlay">气象</button>
               </div>
-              <button type="button" class="btn-link" id="scrGoMonitorBtn">监视 →</button>
+              <button type="button" class="btn-link" id="scrGoMonitorBtn" style="white-space:nowrap;flex-shrink:0">监视 →</button>
             </div>
           </div>
           <div class="chart-wrap">
@@ -221,6 +225,13 @@
       const dateStr = curDash?.date_str || screenState.targetDate || todayIsoLocal();
       const inp = document.getElementById("scrDateInput");
       if (inp && inp.value !== dateStr) inp.value = dateStr;
+      const seasonPill = document.getElementById("scrSeasonPill");
+      if (seasonPill) {
+        const ph = curDash?.polar_season_phase || "transition";
+        const lbl = ph === "polar_day" ? t("season.polar_day") : ph === "polar_night" ? t("season.polar_night") : t("season.transition");
+        seasonPill.className = `pill ${ph === "polar_day" ? "warn" : ph === "polar_night" ? "accent" : ""}`.trim();
+        seasonPill.textContent = lbl;
+      }
       const pill = document.getElementById("scrDatePill");
       if (pill) {
         pill.textContent = screenState.targetDate
@@ -259,8 +270,11 @@
       let specs = [];
       let opts = { width: 880, height: 270, smooth: true, xAxisMode: "day", readoutEl: rdo };
 
+      const hasRenBand = Boolean(screenState.showBand && rows.some((r) => r.renewable_power_kw_p10 != null && r.renewable_power_kw_p90 != null));
+      let activeBand = null;
+
       if (screenState.mainTab === "balance") {
-        if (titleEl) titleEl.textContent = "全站源荷全景 (kW)";
+        if (titleEl) titleEl.textContent = "全站源荷";
         specs = [
           { key: "renewable_power_kw", label: "新能预", unit: "kW", color: p.ok, width: 2.3, area: true },
           { key: "renewable_actual", label: "新能实", unit: "kW", color: p.c1, width: 2.0 },
@@ -268,16 +282,25 @@
           { key: "load_actual", label: "负荷实", unit: "kW", color: p.c4, width: 1.7, dashed: true },
           { key: "net_load_kw", label: "净负荷", unit: "kW", color: p.c5, width: 1.5, dashed: true },
         ];
+        if (hasRenBand) activeBand = { lowerKey: "renewable_power_kw_p10", upperKey: "renewable_power_kw_p90", color: p.ok, label: "新能 P10–P90", unit: "kW" };
       } else if (screenState.mainTab === "split") {
-        if (titleEl) titleEl.textContent = "风电 / 光伏出力分解 (kW)";
+        if (titleEl) titleEl.textContent = "风光分解";
         specs = [
           { key: "wind_power_kw", label: "风电预测", unit: "kW", color: p.c1, width: 2.2, area: true },
           { key: "wind_actual", label: "风电实测", unit: "kW", color: p.ok, width: 1.9 },
           { key: "pv_power_kw", label: "光伏预测", unit: "kW", color: p.c2, width: 2.2 },
           { key: "pv_actual", label: "光伏实测", unit: "kW", color: p.c5, width: 1.7, dashed: true },
         ];
+      } else if (screenState.mainTab === "reserve") {
+        if (titleEl) titleEl.textContent = "储能备用";
+        specs = [
+          { key: "storage_reserve_kw", label: "储能建议备用", unit: "kW", color: p.accent, width: 2.5, area: true },
+          { key: "net_load_kw", label: "净负荷", unit: "kW", color: p.warn, width: 1.9 },
+          { key: "renewable_power_kw", label: "新能源预测", unit: "kW", color: p.ok, width: 1.7, dashed: true },
+        ];
+        if (hasRenBand) activeBand = { lowerKey: "renewable_power_kw_p10", upperKey: "renewable_power_kw_p90", color: p.ok, label: "新能 P10–P90", unit: "kW" };
       } else {
-        if (titleEl) titleEl.textContent = "源荷出力 × 极地风速双轴耦合";
+        if (titleEl) titleEl.textContent = "源荷气象";
         specs = [
           { key: "renewable_power_kw", label: "新能源预测", unit: "kW", color: p.ok, width: 2.3, area: true, axis: "left" },
           { key: "load_kw", label: "系统负荷", unit: "kW", color: p.warn, width: 2.1, axis: "left" },
@@ -286,10 +309,14 @@
         opts = { ...opts, dualAxis: true, rightTightY: false };
       }
 
+      if (activeBand) opts = { ...opts, band: activeBand };
+
       if (leg) {
-        leg.innerHTML = specs
-          .map((s) => `<span class="chart-legend-item"><i class="legend-swatch ${s.dashed ? "dashed" : ""}" style="${s.dashed ? `color:${s.color}` : `background:${s.color}`}"></i>${esc(s.label)}</span>`)
-          .join("");
+        leg.innerHTML =
+          specs
+            .map((s) => `<span class="chart-legend-item"><i class="legend-swatch ${s.dashed ? "dashed" : ""}" style="${s.dashed ? `color:${s.color}` : `background:${s.color}`}"></i>${esc(s.label)}</span>`)
+            .join("") +
+          (activeBand ? `<span class="chart-legend-item"><i class="legend-swatch" style="background:${activeBand.color};opacity:0.28"></i>P10–P90</span>` : "");
       }
       C().renderLineChart(document.getElementById("scrMainSvg"), rows, specs, opts);
     }
@@ -439,11 +466,12 @@
       const enabledCnt = allPts.filter((x) => x.enabled !== false).length;
       const renNow = snap.renewable_power_kw ?? (snap.pv_power_kw != null || snap.wind_power_kw != null ? Number(snap.pv_power_kw || 0) + Number(snap.wind_power_kw || 0) : null);
 
+      const resSum = dash.reserve_summary || {};
       U().renderKpiStrip([
         { label: "三库", value: curHealth?.status === "ok" ? "3/3" : "—", tone: "ok" },
         { label: "点位", value: `${enabledCnt}/${allPts.length}`, tone: "accent" },
-        { label: "风/光装机", value: `${num(totalWind, 0)}/${num(totalPv, 0)}`, unit: "kW" },
         { label: "源/荷实时", value: `${num(renNow, 1)}/${num(snap.load_kw, 1)}`, unit: "kW", tone: "ok" },
+        { label: t("metric.storageReserve"), value: resSum.peak_storage_reserve_kw != null ? num(resSum.peak_storage_reserve_kw, 1) : "—", unit: "kW", tone: "accent" },
         { label: "风速/气温", value: `${num(snap.wind_speed_mps, 1)}m/s · ${num(snap.temperature_c, 1)}°C` },
         { label: "综合合格率", value: pr.overall != null ? `${num(pr.overall, 1)}%` : "—", tone: "ok" },
       ]);
@@ -554,7 +582,18 @@
         if (state.currentRoute?.id === "screen" && !document.hidden) refreshScreenData();
       }, 15000);
     }
+    ctx.onCleanup?.(() => {
+      if (screenState.timer) {
+        clearInterval(screenState.timer);
+        screenState.timer = null;
+      }
+    });
 
+    document.getElementById("scrBandBtn")?.addEventListener("click", (e) => {
+      screenState.showBand = !screenState.showBand;
+      e.currentTarget.classList.toggle("active", screenState.showBand);
+      drawMainChart();
+    });
     stage.querySelectorAll("#scrMainTabSeg [data-sm]").forEach((btn) => {
       btn.addEventListener("click", () => {
         if (screenState.mainTab === btn.dataset.sm) return;

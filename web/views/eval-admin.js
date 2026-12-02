@@ -16,6 +16,7 @@
     { id: "ridge_baseline", name: "物理基线岭回归" },
     { id: "seasonal_persistence", name: "周期相似日加权" },
     { id: "nonlinear_boost", name: "气象分段非线性增强" },
+    { id: "gbdt_tree", name: "梯度提升树 (GBDT)" },
   ];
 
   function domainOfPoint(pt) {
@@ -148,9 +149,9 @@
 
     const p = C().palette();
     const target = cmp.primary_target;
-    const mColors = [p.c1, p.c5, p.c2, p.c6];
+    const mColors = [p.c1, p.c5, p.c2, p.c6, p.c3];
     const merged = (ens.series || []).map((row, idx) => {
-      const it = { timestamp: row.timestamp, ensemble: row[target] };
+      const it = { timestamp: row.timestamp, ensemble: row[target], p10: row[`${target}_p10`], p90: row[`${target}_p90`] };
       models.forEach((m) => { it[m.strategy] = m.series?.[idx]?.[target]; });
       return it;
     });
@@ -158,8 +159,15 @@
       ...models.map((m, i) => ({ key: m.strategy, label: m.name, unit: "", color: mColors[i % mColors.length], dashed: true, width: 1.5 })),
       { key: "ensemble", label: "★ 加权平均集成", unit: "", color: p.ok, width: 2.8, area: true },
     ];
-    document.getElementById("evScrLegend").innerHTML = specs.map((s) => `<span class="chart-legend-item"><i class="legend-swatch ${s.dashed ? "dashed" : ""}" style="${s.dashed ? `color:${s.color}` : `background:${s.color}`}"></i>${esc(s.label)}</span>`).join("");
-    C().renderLineChart(document.getElementById("evScrMainChart"), merged, specs, { width: 900, height: 245, readoutEl: document.getElementById("evScrReadout") });
+    document.getElementById("evScrLegend").innerHTML =
+      specs.map((s) => `<span class="chart-legend-item"><i class="legend-swatch ${s.dashed ? "dashed" : ""}" style="${s.dashed ? `color:${s.color}` : `background:${s.color}`}"></i>${esc(s.label)}</span>`).join("") +
+      `<span class="chart-legend-item"><i class="legend-swatch" style="background:${p.ok};opacity:0.28"></i>P10–P90 置信带</span>`;
+    C().renderLineChart(document.getElementById("evScrMainChart"), merged, specs, {
+      width: 900,
+      height: 245,
+      band: { lowerKey: "p10", upperKey: "p90", color: p.ok, label: "P10–P90" },
+      readoutEl: document.getElementById("evScrReadout"),
+    });
     C().renderGauge(document.getElementById("evScrPassGauge"), em.pass_rate ?? null, { unit: "%", label: "合格率", color: p.ok });
     C().renderScatterChart(document.getElementById("evScrScatter"), cmp.validation_scatter || [], { width: 320, height: 145 });
     C().renderResidualBarChart(document.getElementById("evScrResidual"), cmp.validation_scatter || [], { width: 460, height: 115 });
@@ -218,16 +226,17 @@
         <div class="points-main-col">
           <div class="dash-grid-sub">
             <section class="panel">
-              <div class="panel-head">
-                <h2 id="evalMainTitle">${esc(state.selectedPoint)} · 多模型对比</h2>
-                <div class="panel-head-actions" style="flex-wrap:nowrap;gap:4px">
-                  ${domain === "weather" ? `<select id="evalLocalCalSel" class="ctrl" style="width:106px" aria-label="本地微气象校准">
+              <div class="panel-head" style="flex-wrap:nowrap;gap:4px">
+                <h2 id="evalMainTitle" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0">${esc(state.selectedPoint)} · 对比</h2>
+                <div class="panel-head-actions" style="flex-wrap:nowrap;gap:4px;flex-shrink:0">
+                  ${domain === "weather" ? `<select id="evalLocalCalSel" class="ctrl" style="width:98px" aria-label="本地微气象校准">
                     <option value="auto">校准: 默认</option>
                     <option value="1">校准: 启用</option>
                     <option value="0">校准: 关闭</option>
                   </select>` : ""}
-                  <div class="seg-group" id="evalTargetSeg" ${DOMAIN_TARGETS.length <= 1 ? 'style="display:none"' : ""}>${DOMAIN_TARGETS.map((tm) => `<button type="button" class="seg-btn ${tm.id === activeTarget ? "active" : ""}" data-eval-target="${tm.id}">${esc(tm.label)}</button>`).join("")}</div>
-                  <div class="seg-group" id="evalModeSeg">
+                  <div class="seg-group" id="evalTargetSeg" style="flex-shrink:0;${DOMAIN_TARGETS.length <= 1 ? "display:none" : ""}">${DOMAIN_TARGETS.map((tm) => `<button type="button" class="seg-btn ${tm.id === activeTarget ? "active" : ""}" data-eval-target="${tm.id}">${esc(tm.label)}</button>`).join("")}</div>
+                  <button type="button" class="chip-btn active" id="evalBandBtn" style="white-space:nowrap;flex-shrink:0" title="显隐 P10–P90 概率置信带">P10-90</button>
+                  <div class="seg-group" id="evalModeSeg" style="flex-shrink:0">
                     <button type="button" class="seg-btn active" data-em="curves">曲线</button>
                     <button type="button" class="seg-btn" data-em="rmse">RMSE</button>
                     <button type="button" class="seg-btn" data-em="mae">MAE</button>
@@ -245,7 +254,10 @@
 
             <section class="panel">
               <div class="panel-head">
-                <h2>误差与权重</h2>
+                <div style="display:inline-flex;align-items:center;gap:5px;min-width:0">
+                  <h2>误差与权重</h2>
+                  <span class="pill" id="evalSeasonPill" hidden></span>
+                </div>
                 <div class="panel-head-actions" style="flex-wrap:nowrap">
                   <button type="button" class="btn" id="evalAutoWBtn">自动定权</button>
                   <button type="button" class="btn" id="evalApplyWBtn">应用</button>
@@ -302,6 +314,7 @@
     let ensembleData = { models: [], ensemble: { metrics: {}, series: [] }, has_data: false };
     let chartMode = "curves";
     let diagMode = "scatter";
+    let showBand = true;
     let evalLoadSeq = 0;
 
     function draw() {
@@ -349,19 +362,34 @@
         return metObj;
       };
       const em = targetMetricsOf(ens.metrics || {});
-      const mColors = [p.c1, p.c5, p.c2, p.c6];
+      const mColors = [p.c1, p.c5, p.c2, p.c6, p.c3];
 
       U().renderKpiStrip([
         { label: "MAE", value: num(em.mae, 3), unit: targetUnit, tone: "ok" },
         { label: "RMSE", value: num(em.rmse, 3), unit: targetUnit },
-        { label: "BIAS", value: num(em.bias, 3), unit: targetUnit },
         { label: "R²", value: em.r2 != null ? num(em.r2, 3) : "—", tone: "ok" },
         { label: "合格率", value: em.pass_rate != null ? `${num(em.pass_rate, 1)}%` : "—", tone: "ok" },
+        { label: t("metric.coverage"), value: em.picp_80 != null ? `${num(em.picp_80, 1)}%` : "—", tone: "accent" },
       ]);
       const r2Lbl = document.getElementById("evalGaugeR2");
       if (r2Lbl) r2Lbl.textContent = `R² ${num(em.r2, 3)}`;
       const titleEl = document.getElementById("evalMainTitle");
-      if (titleEl) titleEl.textContent = targetMeta ? `${state.selectedPoint} · ${targetMeta.label} (${targetMeta.unit})` : `${state.selectedPoint} · 多模型对比`;
+      const ph = ensembleData.polar_season_phase;
+      const phLbl = ph === "polar_day" ? t("season.polar_day") : ph === "polar_night" ? t("season.polar_night") : ph === "transition" ? t("season.transition") : "";
+      if (titleEl) {
+        titleEl.textContent = targetMeta ? `${state.selectedPoint} · ${targetMeta.label}` : `${state.selectedPoint} · 对比`;
+        titleEl.title = `${state.selectedPoint}${targetMeta ? ` · ${targetMeta.label} (${targetMeta.unit})` : ""}${phLbl ? ` · ${phLbl}` : ""}`;
+      }
+      const evSeasonPill = document.getElementById("evalSeasonPill");
+      if (evSeasonPill) {
+        if (phLbl) {
+          evSeasonPill.className = `pill ${ph === "polar_day" ? "warn" : ph === "polar_night" ? "accent" : ""}`.trim();
+          evSeasonPill.textContent = phLbl;
+          evSeasonPill.hidden = false;
+        } else {
+          evSeasonPill.hidden = true;
+        }
+      }
 
       const autoBtn = document.getElementById("evalAutoWBtn");
       const applyBtn = document.getElementById("evalApplyWBtn");
@@ -398,8 +426,8 @@
                 </tr>`;
               })
               .join("") +
-            `<tr class="selected" title="BIAS ${num(em.bias, 3)} ${esc(targetUnit)}">
-              <td><b>★ ${esc(ens.name || "多模型加权集成")}</b></td>
+            `<tr class="selected" title="BIAS ${num(em.bias, 3)} ${esc(targetUnit)}${em.picp_80 != null ? ` · 80%覆盖 ${num(em.picp_80, 1)}%` : ""}${em.interval_width != null ? ` · 平均带宽 ${num(em.interval_width, 3)} ${esc(targetUnit)}` : ""}">
+              <td><b>★ ${esc(ens.name || "多模型加权集成")}</b>${em.interval_width != null ? ` <small class="mono" style="color:var(--text-tertiary)">±${num(Number(em.interval_width) / 2, 2)}</small>` : ""}</td>
               <td class="num"><b>${num(em.mae, 3)}</b></td>
               <td class="num"><b>${num(em.rmse, 3)}</b></td>
               <td class="num"><b>${num(em.r2, 3)}</b></td>
@@ -415,7 +443,12 @@
       if (chartMode === "curves") {
         const ensSeries = ens.series || [];
         const merged = ensSeries.map((row, i) => {
-          const item = { timestamp: row.timestamp, ensemble: row[primaryTarget] };
+          const item = {
+            timestamp: row.timestamp,
+            ensemble: row[primaryTarget],
+            p10: row[`${primaryTarget}_p10`],
+            p90: row[`${primaryTarget}_p90`],
+          };
           models.forEach((m) => { item[m.strategy] = m.series?.[i]?.[primaryTarget]; });
           return item;
         });
@@ -425,8 +458,19 @@
               { key: "ensemble", label: "★ 加权平均集成", unit: targetUnit, color: p.ok, width: 2.8, area: true },
             ]
           : [];
-        if (leg) leg.innerHTML = specs.map((s) => `<span class="chart-legend-item"><i class="legend-swatch ${s.dashed ? "dashed" : ""}" style="${s.dashed ? `color:${s.color}` : `background:${s.color}`}"></i>${esc(s.label)}</span>`).join("");
-        C().renderLineChart(svg, merged, specs, { width: 880, height: 220, tightY: primaryTarget === "temperature_c", xAxisMode: horizon === "day_ahead" ? "day" : "auto", readoutEl: rdo });
+        if (leg) {
+          leg.innerHTML =
+            specs.map((s) => `<span class="chart-legend-item"><i class="legend-swatch ${s.dashed ? "dashed" : ""}" style="${s.dashed ? `color:${s.color}` : `background:${s.color}`}"></i>${esc(s.label)}</span>`).join("") +
+            (hasData && showBand ? `<span class="chart-legend-item"><i class="legend-swatch" style="background:${p.ok};opacity:0.28"></i>P10–P90</span>` : "");
+        }
+        C().renderLineChart(svg, merged, specs, {
+          width: 880,
+          height: 220,
+          tightY: primaryTarget === "temperature_c",
+          xAxisMode: horizon === "day_ahead" ? "day" : "auto",
+          band: hasData && showBand ? { lowerKey: "p10", upperKey: "p90", color: p.ok, label: "P10–P90", unit: targetUnit } : null,
+          readoutEl: rdo,
+        });
       } else {
         const k = chartMode;
         if (leg) leg.innerHTML = `<span class="chart-legend-item">单模型 vs 加权平均 ${k.toUpperCase()} (${esc(targetUnit)}，越低越优)</span>`;
@@ -534,6 +578,11 @@
     };
 
     document.getElementById("evalLocalCalSel")?.addEventListener("change", () => refreshEvalData());
+    document.getElementById("evalBandBtn")?.addEventListener("click", (e) => {
+      showBand = !showBand;
+      e.currentTarget.classList.toggle("active", showBand);
+      draw();
+    });
     stage.querySelectorAll("#evalTargetSeg [data-eval-target]").forEach((b) => b.addEventListener("click", () => {
       activeTarget = b.dataset.evalTarget;
       draw();
@@ -548,26 +597,35 @@
       stage.querySelectorAll("#evalDiagSeg [data-dg]").forEach((x) => x.classList.toggle("active", x === b));
       draw();
     }));
-    document.getElementById("evalAutoWBtn")?.addEventListener("click", async () => {
-      ensembleData = await api.post("/api/ensemble/compare", { point_id: state.selectedPoint, horizon: state.activeHorizon || "day_ahead", domain, target_date: state.evalDate || fallbackDay, save_weights: true, ...evalCalPayload() });
-      draw();
-      ctx.toast("已按验证集 1/RMSE 自动定权", "ok");
-    });
-    document.getElementById("evalApplyWBtn")?.addEventListener("click", async () => {
-      ensembleData = await api.post("/api/ensemble/compare", { point_id: state.selectedPoint, horizon: state.activeHorizon || "day_ahead", domain, target_date: state.evalDate || fallbackDay, weights: readWeights(), save_weights: true, ...evalCalPayload() });
-      draw();
-      ctx.toast("自定义加权权重已生效", "ok");
-    });
-    document.getElementById("evalPublishBtn")?.addEventListener("click", async (e) => {
+    document.getElementById("evalAutoWBtn")?.addEventListener("click", (e) => {
       const btn = e.currentTarget;
-      if (btn) btn.disabled = true;
-      try {
-        const res = await api.post("/api/ensemble/compare", { point_id: state.selectedPoint, horizon: state.activeHorizon || "day_ahead", domain, target_date: state.evalDate || fallbackDay, weights: readWeights(), save_weights: true, publish_ensemble: true, ...evalCalPayload() });
-        ensembleData = res;
+      const run = async () => {
+        ensembleData = await api.post("/api/ensemble/compare", { point_id: state.selectedPoint, horizon: state.activeHorizon || "day_ahead", domain, target_date: state.evalDate || fallbackDay, save_weights: true, ...evalCalPayload() });
         draw();
-        ctx.toast(`已发布加权平均输出 (${res.published_run_id})`, "ok");
-      } catch (err) { ctx.toast(err.message, "error"); }
-      finally { if (btn) btn.disabled = !Boolean(ensembleData.has_data && (ensembleData.models || []).length); }
+        ctx.toast("已按验证集 1/RMSE 自动定权", "ok");
+      };
+      if (ctx.withLoading) ctx.withLoading(btn, run); else run();
+    });
+    document.getElementById("evalApplyWBtn")?.addEventListener("click", (e) => {
+      const btn = e.currentTarget;
+      const run = async () => {
+        ensembleData = await api.post("/api/ensemble/compare", { point_id: state.selectedPoint, horizon: state.activeHorizon || "day_ahead", domain, target_date: state.evalDate || fallbackDay, weights: readWeights(), save_weights: true, ...evalCalPayload() });
+        draw();
+        ctx.toast("自定义加权权重已生效", "ok");
+      };
+      if (ctx.withLoading) ctx.withLoading(btn, run); else run();
+    });
+    document.getElementById("evalPublishBtn")?.addEventListener("click", (e) => {
+      const btn = e.currentTarget;
+      const run = async () => {
+        try {
+          const res = await api.post("/api/ensemble/compare", { point_id: state.selectedPoint, horizon: state.activeHorizon || "day_ahead", domain, target_date: state.evalDate || fallbackDay, weights: readWeights(), save_weights: true, publish_ensemble: true, ...evalCalPayload() });
+          ensembleData = res;
+          draw();
+          ctx.toast(`已发布加权平均输出 (${res.published_run_id})`, "ok");
+        } catch (err) { ctx.toast(err.message, "error"); }
+      };
+      if (ctx.withLoading) ctx.withLoading(btn, run); else run();
     });
     document.getElementById("evalPendingBtn")?.addEventListener("click", async () => {
       const res = await api.post("/api/evaluate-pending", { limit: 200 });
@@ -582,24 +640,30 @@
   /* ==================== 3. 参数配置（全局预测策略 & SQLite 数据仓，零重复 NWP 配置） ==================== */
   async function renderSettingsPage(ctx) {
     const { api, navigate } = ctx;
-    const [stRes, nwpRes, healthRes, obsRes] = await Promise.all([
+    const [stRes, nwpRes, healthRes, obsRes, rollRes] = await Promise.all([
       api.get("/api/settings"),
       api.get("/api/nwp-sources"),
       api.get("/api/health"),
       api.get("/api/observation-summary"),
+      api.get("/api/rolling-update/status").catch(() => ({ config: {}, recent_updates: [] })),
     ]);
     const st = stRes.settings || {};
     const nwps = nwpRes.sources || [];
     const tables = healthRes.tables || {};
     const stations = obsRes.stations || [];
+    const rollCfg = rollRes?.config || {};
 
     const localWxCal = String(st.localWeatherCalibration || "enabled") === "disabled" ? "disabled" : "enabled";
+    const autoRollEn = st.autoRollingUpdateEnabled !== false;
+    const autoRollInt = Number(st.autoRollingIntervalHours || 24);
+    const autoRollWin = Number(st.autoRollingWindowDays || 30);
+    const autoRollGuard = String(st.autoRollingGuardMode || "anti_degrade") === "always_activate" ? "always_activate" : "anti_degrade";
 
     U().renderKpiStrip([
       { label: "公开气象信源", value: `${nwps.filter((n) => n.enabled).length}/${nwps.length}`, tone: "ok" },
       { label: "NWP 缓存总点数", value: String(tables.nwp_forecasts ?? 0), tone: "accent" },
       { label: "微气象校准", value: localWxCal === "disabled" ? "关闭" : "启用", tone: localWxCal === "disabled" ? "warn" : "ok" },
-      { label: "气象融合窗口", value: String(st.biasWindow || 96), unit: "点" },
+      { label: "自动滚动更新", value: autoRollEn ? `每 ${autoRollInt}h · ${autoRollWin}天` : "关闭", tone: autoRollEn ? "ok" : "warn" },
       { label: "未知限电去污", value: st.curtailmentCleaningPolicy === "none" ? "关闭" : `P${Math.round(Number(st.curtailmentEnvelopeQuantile || 0.85) * 100)} 上包络`, tone: "ok" },
       { label: "本地微气象站", value: String(stations.length), tone: "accent" },
     ]);
@@ -631,7 +695,11 @@
           <section class="panel">
             <div class="panel-head">
               <h2>全局默认融合与去污策略</h2>
-              <button type="button" class="btn btn-primary" id="saveAllSettingsBtn">${esc(t("action.save"))}</button>
+              <div class="panel-head-actions" style="flex-wrap:nowrap;gap:4px">
+                <button type="button" class="btn" id="runAllRollBtn" title="按当前滚动窗口与防退化守卫，立即对全站生效模型执行一次滚动更新${rollCfg.last_run_at ? ` · 上次 ${U().fmtTs(rollCfg.last_run_at)}` : ""}">${esc(t("rolling.runAll"))}</button>
+                <button type="button" class="btn-link" id="settingsGoRollLogsBtn">${esc(t("rolling.audit"))}</button>
+                <button type="button" class="btn btn-primary" id="saveAllSettingsBtn">${esc(t("action.save"))}</button>
+              </div>
             </div>
             <div class="compact-form-grid">
               <label class="field"><span>本地微气象历史校准</span>
@@ -670,6 +738,32 @@
                 <select id="sTempCoup" class="ctrl">
                   <option value="polar_heating" ${(st.tempCoupling || "polar_heating") === "polar_heating" ? "selected" : ""}>极地低温风寒采暖增强</option>
                   <option value="standard" ${st.tempCoupling === "standard" ? "selected" : ""}>标准气象耦合</option>
+                </select>
+              </label>
+              <label class="field"><span>自动滚动更新</span>
+                <select id="sAutoRollEn" class="ctrl">
+                  <option value="1" ${autoRollEn ? "selected" : ""}>启用</option>
+                  <option value="0" ${!autoRollEn ? "selected" : ""}>关闭</option>
+                </select>
+              </label>
+              <label class="field"><span>滚动更新周期</span>
+                <select id="sAutoRollInt" class="ctrl">
+                  ${[
+                    [24, "每 24 小时"],
+                    [72, "每 3 天 (72h)"],
+                    [168, "每 7 天 (168h)"],
+                  ].map(([v, lbl]) => `<option value="${v}" ${autoRollInt === v ? "selected" : ""}>${lbl}</option>`).join("")}
+                </select>
+              </label>
+              <label class="field"><span>滚动训练窗口</span>
+                <select id="sAutoRollWin" class="ctrl">
+                  ${[14, 30, 90].map((v) => `<option value="${v}" ${autoRollWin === v ? "selected" : ""}>${v} 天 (${v * 96} 点)</option>`).join("")}
+                </select>
+              </label>
+              <label class="field"><span>防退化守卫</span>
+                <select id="sAutoRollGuard" class="ctrl">
+                  <option value="anti_degrade" ${autoRollGuard === "anti_degrade" ? "selected" : ""}>开启（劣化自动保旧）</option>
+                  <option value="always_activate" ${autoRollGuard === "always_activate" ? "selected" : ""}>关闭（始终切新版）</option>
                 </select>
               </label>
             </div>
@@ -748,6 +842,31 @@
       }
       navigate("/points");
     }));
+    document.getElementById("settingsGoRollLogsBtn")?.addEventListener("click", () => {
+      if (ctx.state) ctx.state._pendingLogTab = "updates";
+      navigate("/logs");
+    });
+    document.getElementById("runAllRollBtn")?.addEventListener("click", (e) => {
+      const btn = e.currentTarget;
+      const run = async () => {
+        try {
+          const res = await api.post("/api/rolling-update/run", { force: true });
+          if (res?.status === "busy") {
+            ctx.toast(res.message || "自动滚动更新正在执行中，请稍候", "warn");
+            return;
+          }
+          const act = res?.activated ?? 0;
+          const kept = res?.kept_previous ?? 0;
+          const failed = res?.failed ?? 0;
+          ctx.toast(`全站滚动更新完成：切新版 ${act} / 防退化保旧 ${kept}${failed ? ` / 失败 ${failed}` : ""}`, failed ? "warn" : "ok");
+          await renderSettingsPage(ctx);
+        } catch (err) {
+          ctx.toast(err.message, "error");
+        }
+      };
+      if (ctx.withLoading) ctx.withLoading(btn, run);
+      else run();
+    });
     document.getElementById("saveAllSettingsBtn").addEventListener("click", async () => {
       await api.post("/api/settings", {
         localWeatherCalibration: document.getElementById("sLocalWxCal").value,
@@ -757,6 +876,10 @@
         curtailmentDropRatio: Number(document.getElementById("sCurtailR").value),
         energyModel: document.getElementById("sDefStrat").value,
         tempCoupling: document.getElementById("sTempCoup").value,
+        autoRollingUpdateEnabled: document.getElementById("sAutoRollEn").value === "1",
+        autoRollingIntervalHours: Number(document.getElementById("sAutoRollInt").value || 24),
+        autoRollingWindowDays: Number(document.getElementById("sAutoRollWin").value || 30),
+        autoRollingGuardMode: document.getElementById("sAutoRollGuard").value || "anti_degrade",
       });
       ctx.toast("全局预测融合与去污策略已保存", "ok");
       await renderSettingsPage(ctx);
@@ -888,6 +1011,11 @@
     );
 
     let activeTab = "runs";
+    if (state._pendingLogTab && ["runs", "train", "updates", "curt"].includes(state._pendingLogTab)) {
+      activeTab = state._pendingLogTab;
+      state._pendingLogTab = null;
+      stage.querySelectorAll("#logTabSeg [data-ltab]").forEach((x) => x.classList.toggle("active", x.dataset.ltab === activeTab));
+    }
     const pager = Q().installPager(document.getElementById("logTableWrap"), document.getElementById("logTbody"), document.getElementById("logPagerHost"));
 
     const ptDomainMap = new Map((state.points || []).map((pt) => [pt.id, pt.domain || "mixed"]));
@@ -967,17 +1095,30 @@
           <td>${U().statusPill(r.status)}</td>
         </tr>`).join("") || `<tr><td colspan="9" class="empty-cell">${esc(t("empty.noData"))}</td></tr>`;
       } else if (activeTab === "updates") {
-        thead.innerHTML = `<tr><th>更新编号</th><th>模型编号</th><th>点位</th><th>周期</th><th class="num">窗口</th><th class="num">样本</th><th>时间</th><th>状态</th></tr>`;
-        tbody.innerHTML = list.map((u) => `<tr>
-          <td class="num">${esc(u.update_id)}</td>
-          <td class="num">${esc(u.model_id)}</td>
-          <td>${esc(state.pointName(u.point_id))}</td>
-          <td>${esc(t(`horizon.${u.horizon}`))}</td>
-          <td class="num">${u.window_size ?? "—"}</td>
-          <td class="num">${u.sample_count ?? 0}</td>
-          <td class="num">${U().fmtTs(u.created_at)}</td>
-          <td>${U().statusPill(u.status)}</td>
-        </tr>`).join("") || `<tr><td colspan="8" class="empty-cell">${esc(t("empty.noData"))}</td></tr>`;
+        const stratName = (sid) => STRATEGIES.find((s) => s.id === sid)?.name || sid || "—";
+        const seasonLabel = (ph) => (ph === "polar_day" ? "极昼" : ph === "polar_night" ? "极夜" : ph === "transition" ? "过渡季" : "—");
+        thead.innerHTML = `<tr><th>更新编号</th><th>点位</th><th>周期</th><th>算法策略</th><th>季相</th><th class="num">窗口/样本</th><th>守卫结果</th><th>时间</th></tr>`;
+        tbody.innerHTML = list.map((u) => {
+          const det = u.details && typeof u.details === "object" ? u.details : {};
+          const kept = det.guard_action === "kept_previous" || u.status === "guarded_keep";
+          const maePair = det.previous_mae != null && det.new_mae != null
+            ? ` <small class="mono" style="color:var(--text-tertiary)">${num(det.previous_mae, 3)}→${num(det.new_mae, 3)}</small>`
+            : "";
+          const guardCell = kept
+            ? `<span class="pill warn" title="${esc(det.reason || "新版本误差退化，自动保留旧版")}">${esc(t("rolling.guardKept"))}</span>${maePair}`
+            : `<span class="pill ok" title="新模型已切换生效">${esc(t("rolling.guardActivated"))}</span>${maePair}`;
+          const maeTip = det.previous_mae != null && det.new_mae != null ? `旧MAE ${num(det.previous_mae, 4)} → 新MAE ${num(det.new_mae, 4)}` : "";
+          return `<tr title="${esc([u.model_id, maeTip, det.reason].filter(Boolean).join(" · "))}">
+            <td class="num">${esc(u.update_id)}</td>
+            <td>${esc(state.pointName(u.point_id))}</td>
+            <td>${esc(t(`horizon.${u.horizon}`))}</td>
+            <td>${esc(stratName(det.strategy))}</td>
+            <td>${esc(seasonLabel(det.polar_season_phase))}</td>
+            <td class="num">${u.window_size ?? "—"} / ${u.sample_count ?? 0}</td>
+            <td>${guardCell}</td>
+            <td class="num">${U().fmtTs(u.created_at)}</td>
+          </tr>`;
+        }).join("") || `<tr><td colspan="8" class="empty-cell">${esc(t("empty.noData"))}</td></tr>`;
       } else {
         thead.innerHTML = `<tr><th>事件编号</th><th>点位</th><th>起止时间</th><th class="num">弃电功率(kW)</th><th>原因</th><th>来源</th></tr>`;
         tbody.innerHTML = list.map((c) => `<tr>

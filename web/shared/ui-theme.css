@@ -18,6 +18,7 @@
   --fs-xs: 11px;
   --ctrl-h: 30px;
   --ctrl-h-sm: 24px;
+  --chart-band-opacity: 0.14;
 
   /* 南极极夜冰川深蓝 + 柔雾极光通透面板（柔和科幻、去机械冷硬感） */
   --bg-canvas: #061325;
@@ -1121,3 +1122,7 @@ body.layout-resizing-row {
 .curve-delta-pos { color: var(--warn); font-weight: 600; }
 .curve-delta-neg { color: var(--accent); font-weight: 600; }
 .curve-delta-zero { color: var(--text-tertiary); }
+
+[data-color-scheme="light"] {
+  --chart-band-opacity: 0.22;
+}

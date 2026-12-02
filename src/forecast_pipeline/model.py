@@ -294,3 +294,424 @@ class Ridge15MinForecaster:
                 state[position, offsets[target]] = value
                 predictions[step, target_index] = value
         return pd.DataFrame(predictions, index=future.index, columns=self.targets)
+
+
+def polar_season_phase(index: pd.DatetimeIndex) -> str:
+    """根据南极秦岭站（约 74.9°S）时间序列年积日判定极地季相：polar_day / transition / polar_night。"""
+    if len(index) == 0:
+        return "transition"
+    doy = np.asarray(index.dayofyear, dtype=float)
+    median_doy = float(np.median(doy))
+    # 南半球夏至约 12 月 21 日（doy≈355）对应 +1，冬至约 6 月 21 日（doy≈172）对应 -1
+    south_solar_index = float(np.cos(2.0 * np.pi * (median_doy + 10.0) / 365.25))
+    if south_solar_index >= 0.65:
+        return "polar_day"
+    if south_solar_index <= -0.65:
+        return "polar_night"
+    return "transition"
+
+
+def _seasonal_features(index: pd.DatetimeIndex) -> np.ndarray:
+    """生成 3 维跨季节与极昼/极夜太阳赤纬特征：(doy_sin, doy_cos, south_solar_declination_norm)。"""
+    doy = np.asarray(index.dayofyear, dtype=float)
+    rad = 2.0 * np.pi * doy / 365.25
+    south_decl = np.cos(2.0 * np.pi * (doy + 10.0) / 365.25)
+    return np.column_stack((np.sin(rad), np.cos(rad), south_decl))
+
+
+def _gbdt_feature_matrix(data: pd.DataFrame, target: str, base: np.ndarray, seasonal: np.ndarray) -> np.ndarray:
+    """构造 27 维跨季非线性特征矩阵（供 GBDT 训练使用，无目标泄露）。"""
+    values = data[target].replace([np.inf, -np.inf], np.nan)
+    solar = np.maximum(base[:, 2], 0.0)
+    south_decl = seasonal[:, 2]
+    clear_sky_ref = np.maximum(25.0, 450.0 * np.maximum(0.05, 0.5 + 0.5 * south_decl))
+    clear_sky_ratio = np.clip(solar / clear_sky_ref, 0.0, 2.5)[:, None]
+    parts = [base, seasonal, clear_sky_ratio]
+    parts.extend(values.shift(lag).fillna(0.0).to_numpy(dtype=float)[:, None] for lag in (1, 2, 4, 96, 672))
+    prior = values.shift(1)
+    for window in (4, 16, 96):
+        rolling = prior.rolling(window, min_periods=1)
+        parts.extend((
+            rolling.mean().fillna(0.0).to_numpy(dtype=float)[:, None],
+            rolling.std(ddof=1).fillna(0.0).to_numpy(dtype=float)[:, None],
+        ))
+    return np.column_stack(parts)
+
+
+class _PureNumpyGBDTRegressor:
+    """零重依赖、纯 numpy 实现的轻量 CART 梯度提升回归树，支持明文 JSON 完整落盘与免重训还原。"""
+
+    def __init__(
+        self,
+        *,
+        n_estimators: int = 24,
+        learning_rate: float = 0.12,
+        max_depth: int = 3,
+        min_samples_leaf: int = 8,
+        l2_reg: float = 2.0,
+        max_bins: int = 16,
+    ) -> None:
+        self.n_estimators = int(n_estimators)
+        self.learning_rate = float(learning_rate)
+        self.max_depth = int(max_depth)
+        self.min_samples_leaf = max(2, int(min_samples_leaf))
+        self.l2_reg = float(l2_reg)
+        self.max_bins = max(4, int(max_bins))
+        self.base_score: float = 0.0
+        self.trees: list[dict[str, object]] = []
+        self.engine: str = "numpy_gbdt"
+
+    def _build_tree(
+        self,
+        x: np.ndarray,
+        residual: np.ndarray,
+        indices: np.ndarray,
+        depth: int,
+        thresholds: list[np.ndarray],
+    ) -> dict[str, object]:
+        n = int(len(indices))
+        grad_sum = float(np.sum(residual[indices]))
+        leaf_val = grad_sum / (n + self.l2_reg)
+        if depth >= self.max_depth or n < 2 * self.min_samples_leaf:
+            return {"v": round(leaf_val, 6)}
+
+        parent_score = (grad_sum * grad_sum) / (n + self.l2_reg)
+        best_gain = 1e-7
+        best_feat = -1
+        best_thr = 0.0
+        sub_x = x[indices]
+        sub_g = residual[indices]
+
+        for feat_idx, cand in enumerate(thresholds):
+            if cand.size == 0:
+                continue
+            col = sub_x[:, feat_idx]
+            # 向量化比较所有候选分箱阈值
+            left_mask = col[:, None] <= cand[None, :]
+            left_cnt = left_mask.sum(axis=0)
+            right_cnt = n - left_cnt
+            valid_bins = (left_cnt >= self.min_samples_leaf) & (right_cnt >= self.min_samples_leaf)
+            if not np.any(valid_bins):
+                continue
+            left_sum = left_mask.T @ sub_g
+            right_sum = grad_sum - left_sum
+            gains = (
+                (left_sum * left_sum) / (left_cnt + self.l2_reg)
+                + (right_sum * right_sum) / (right_cnt + self.l2_reg)
+                - parent_score
+            )
+            gains = np.where(valid_bins, gains, -1.0)
+            local_best = int(np.argmax(gains))
+            if float(gains[local_best]) > best_gain:
+                best_gain = float(gains[local_best])
+                best_feat = feat_idx
+                best_thr = float(cand[local_best])
+
+        if best_feat < 0:
+            return {"v": round(leaf_val, 6)}
+
+        left_idx = indices[sub_x[:, best_feat] <= best_thr]
+        right_idx = indices[sub_x[:, best_feat] > best_thr]
+        if len(left_idx) < self.min_samples_leaf or len(right_idx) < self.min_samples_leaf:
+            return {"v": round(leaf_val, 6)}
+        return {
+            "f": int(best_feat),
+            "t": round(best_thr, 6),
+            "l": self._build_tree(x, residual, left_idx, depth + 1, thresholds),
+            "r": self._build_tree(x, residual, right_idx, depth + 1, thresholds),
+        }
+
+    @staticmethod
+    def _predict_tree_batch(node: Mapping[str, object], x: np.ndarray) -> np.ndarray:
+        if "v" in node:
+            return np.full(len(x), float(node["v"]), dtype=float)
+        feat = int(node["f"])
+        thr = float(node["t"])
+        mask = x[:, feat] <= thr
+        out = np.empty(len(x), dtype=float)
+        if np.any(mask):
+            out[mask] = _PureNumpyGBDTRegressor._predict_tree_batch(node["l"], x[mask])  # type: ignore[arg-type]
+        if np.any(~mask):
+            out[~mask] = _PureNumpyGBDTRegressor._predict_tree_batch(node["r"], x[~mask])  # type: ignore[arg-type]
+        return out
+
+    @staticmethod
+    def _predict_tree_one(node: Mapping[str, object], row: np.ndarray) -> float:
+        cur = node
+        while "v" not in cur:
+            if row[int(cur["f"])] <= float(cur["t"]):
+                cur = cur["l"]  # type: ignore[assignment]
+            else:
+                cur = cur["r"]  # type: ignore[assignment]
+        return float(cur["v"])
+
+    @staticmethod
+    def _convert_lgbm_node(node: Mapping[str, object]) -> dict[str, object]:
+        """将 LightGBM dump_model 的树节点统一转换为本引擎 JSON 节点结构，实现跨环境免依赖加载。"""
+        if "leaf_value" in node:
+            return {"v": round(float(node["leaf_value"]), 6)}
+        return {
+            "f": int(node["split_feature"]),
+            "t": round(float(node["threshold"]), 6),
+            "l": _PureNumpyGBDTRegressor._convert_lgbm_node(node["left_child"]),  # type: ignore[arg-type]
+            "r": _PureNumpyGBDTRegressor._convert_lgbm_node(node["right_child"]),  # type: ignore[arg-type]
+        }
+
+    def fit(self, x: np.ndarray, y: np.ndarray) -> "_PureNumpyGBDTRegressor":
+        x_arr = np.asarray(x, dtype=float)
+        y_arr = np.asarray(y, dtype=float)
+        # 优先检测环境是否安装了原生 lightgbm；若已安装则调用原生引擎并将树结构转成统一明文 JSON
+        try:
+            import lightgbm as lgb  # type: ignore[import-not-found]
+
+            reg = lgb.LGBMRegressor(
+                n_estimators=self.n_estimators,
+                learning_rate=self.learning_rate,
+                max_depth=self.max_depth,
+                num_leaves=max(4, min(2 ** self.max_depth, 15)),
+                min_child_samples=self.min_samples_leaf,
+                reg_lambda=self.l2_reg,
+                random_state=42,
+                verbose=-1,
+                n_jobs=1,
+            )
+            reg.fit(x_arr, y_arr)
+            dump = reg.booster_.dump_model()
+            self.base_score = 0.0
+            self.learning_rate = 1.0  # LightGBM dump 的 leaf_value 已乘学习率并吸收 init_score
+            self.trees = [self._convert_lgbm_node(t["tree_structure"]) for t in dump.get("tree_info", [])]
+            self.engine = "lightgbm"
+            return self
+        except Exception:
+            pass
+
+        # 纯 numpy 零依赖梯度提升回归树
+        self.engine = "numpy_gbdt"
+        self.base_score = float(np.mean(y_arr))
+        pred = np.full(len(y_arr), self.base_score, dtype=float)
+        q_grid = np.linspace(1.0 / self.max_bins, 1.0 - 1.0 / self.max_bins, self.max_bins - 1)
+        thresholds: list[np.ndarray] = []
+        for j in range(x_arr.shape[1]):
+            col = x_arr[:, j]
+            if float(np.ptp(col)) <= 1e-12:
+                thresholds.append(np.empty(0, dtype=float))
+            else:
+                thresholds.append(np.unique(np.quantile(col, q_grid)))
+
+        all_idx = np.arange(len(y_arr), dtype=int)
+        self.trees = []
+        for _ in range(self.n_estimators):
+            residual = y_arr - pred
+            if float(np.std(residual)) <= 1e-9:
+                break
+            tree = self._build_tree(x_arr, residual, all_idx, 0, thresholds)
+            if "v" in tree and abs(float(tree["v"])) <= 1e-9:
+                break
+            self.trees.append(tree)
+            pred += self.learning_rate * self._predict_tree_batch(tree, x_arr)
+        return self
+
+    def predict_one(self, row: np.ndarray) -> float:
+        total = self.base_score
+        lr = self.learning_rate
+        for tree in self.trees:
+            total += lr * self._predict_tree_one(tree, row)
+        return float(total)
+
+    def predict(self, x: np.ndarray) -> np.ndarray:
+        x_arr = np.asarray(x, dtype=float)
+        out = np.full(len(x_arr), self.base_score, dtype=float)
+        for tree in self.trees:
+            out += self.learning_rate * self._predict_tree_batch(tree, x_arr)
+        return out
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "engine": self.engine,
+            "base_score": float(self.base_score),
+            "learning_rate": float(self.learning_rate),
+            "max_depth": int(self.max_depth),
+            "n_estimators": len(self.trees),
+            "trees": self.trees,
+        }
+
+    @classmethod
+    def from_dict(cls, payload: Mapping[str, object]) -> "_PureNumpyGBDTRegressor":
+        trees = payload.get("trees")
+        if not isinstance(trees, list):
+            raise ValueError("GBDT 模型文件缺少有效 trees 列表")
+        inst = cls(
+            n_estimators=len(trees),
+            learning_rate=float(payload.get("learning_rate", 0.12)),
+            max_depth=int(payload.get("max_depth", 3)),
+        )
+        inst.base_score = float(payload.get("base_score", 0.0))
+        inst.trees = [dict(t) for t in trees]
+        inst.engine = str(payload.get("engine") or "numpy_gbdt")
+        return inst
+
+
+@dataclass
+class GBDT15MinForecaster:
+    """梯度提升树（GBDT）15 分钟多目标预测器，内置 27 维极昼/极夜跨季特征，契约与 Ridge15MinForecaster 完全一致。"""
+
+    targets: tuple[str, ...] = TARGET_COLUMNS
+    n_estimators: int = 24
+    learning_rate: float = 0.12
+    max_depth: int = 3
+    min_samples_leaf: int = 8
+    l2_reg: float = 2.0
+    capacity_limits: Mapping[str, float] = field(default_factory=dict)
+    models: dict[str, _PureNumpyGBDTRegressor] = field(default_factory=dict)
+    feature_count: int = 27
+    season_phase: str = "transition"
+    engine: str = "numpy_gbdt"
+
+    def fit(self, frame: pd.DataFrame, exog_weather: pd.DataFrame | None = None) -> "GBDT15MinForecaster":
+        required = [*WEATHER_COLUMNS, *self.targets]
+        require_columns(frame, required, "training data")
+        data = frame.copy().sort_index()
+        if exog_weather is not None and not exog_weather.empty:
+            exog = exog_weather.copy().sort_index().reindex(data.index)
+            for col in WEATHER_COLUMNS:
+                if col not in exog.columns:
+                    exog[col] = np.nan
+                exog[col] = pd.to_numeric(exog[col], errors="coerce")
+                if exog[col].isna().any():
+                    exog[col] = exog[col].fillna(data[col].shift(1)).bfill().ffill()
+            weather_arr = exog[list(WEATHER_COLUMNS)].to_numpy(dtype=float)
+        else:
+            weather_arr = data[list(WEATHER_COLUMNS)].to_numpy(dtype=float)
+
+        base = _base_features(data.index, weather_arr)
+        seasonal = _seasonal_features(data.index)
+        self.season_phase = polar_season_phase(data.index)
+
+        for target in self.targets:
+            y = data[target].to_numpy(dtype=float)
+            valid = np.isfinite(y)
+            if valid.sum() < 32:
+                raise ValueError(f"not enough valid rows to train {target}: {valid.sum()}")
+            x = _gbdt_feature_matrix(data, target, base, seasonal)[valid]
+            y_valid = y[valid]
+            reg = _PureNumpyGBDTRegressor(
+                n_estimators=self.n_estimators,
+                learning_rate=self.learning_rate,
+                max_depth=self.max_depth,
+                min_samples_leaf=min(self.min_samples_leaf, max(3, int(len(y_valid) // 16))),
+                l2_reg=self.l2_reg,
+            ).fit(x, y_valid)
+            self.models[target] = reg
+            self.feature_count = int(x.shape[1])
+            self.engine = reg.engine
+        return self
+
+    def to_artifact(self) -> dict[str, object]:
+        """将全部目标的 GBDT 树模型与极地季相元数据导出为明文 JSON 字典。"""
+        return {
+            "forecaster_class": "gbdt_tree",
+            "engine": self.engine,
+            "polar_season_phase": self.season_phase,
+            "targets": list(self.targets),
+            "feature_count": int(self.feature_count),
+            "hyperparams": {
+                "n_estimators": int(self.n_estimators),
+                "learning_rate": float(self.learning_rate),
+                "max_depth": int(self.max_depth),
+                "min_samples_leaf": int(self.min_samples_leaf),
+                "l2_reg": float(self.l2_reg),
+            },
+            "capacity_limits": {k: float(v) for k, v in self.capacity_limits.items()},
+            "gbdt_models": {k: m.to_dict() for k, m in self.models.items()},
+        }
+
+    @classmethod
+    def from_artifact(
+        cls,
+        artifact: Mapping[str, object],
+        *,
+        targets: tuple[str, ...] | None = None,
+        capacity_limits: Mapping[str, float] | None = None,
+    ) -> "GBDT15MinForecaster":
+        raw_models = artifact.get("gbdt_models")
+        if not isinstance(raw_models, Mapping) or not raw_models:
+            raise ValueError("GBDT 模型文件缺少有效 gbdt_models")
+        resolved_targets = tuple(targets) if targets is not None else tuple(artifact.get("targets") or raw_models.keys())
+        parsed_models: dict[str, _PureNumpyGBDTRegressor] = {}
+        for target in resolved_targets:
+            if target not in raw_models or not isinstance(raw_models[target], Mapping):
+                raise ValueError(f"GBDT 模型文件缺少目标 {target} 的树集合")
+            parsed_models[target] = _PureNumpyGBDTRegressor.from_dict(raw_models[target])
+        artifact_limits = artifact.get("capacity_limits") if isinstance(artifact.get("capacity_limits"), Mapping) else {}
+        merged_limits = {str(k): float(v) for k, v in artifact_limits.items() if v is not None}
+        if capacity_limits:
+            merged_limits.update({str(k): float(v) for k, v in capacity_limits.items() if v is not None})
+        hp = artifact.get("hyperparams") if isinstance(artifact.get("hyperparams"), Mapping) else {}
+        return cls(
+            targets=resolved_targets,
+            n_estimators=int(hp.get("n_estimators", 24)),
+            learning_rate=float(hp.get("learning_rate", 0.12)),
+            max_depth=int(hp.get("max_depth", 3)),
+            min_samples_leaf=int(hp.get("min_samples_leaf", 8)),
+            l2_reg=float(hp.get("l2_reg", 2.0)),
+            capacity_limits=merged_limits,
+            models=parsed_models,
+            feature_count=int(artifact.get("feature_count") or 27),
+            season_phase=str(artifact.get("polar_season_phase") or "transition"),
+            engine=str(artifact.get("engine") or "numpy_gbdt"),
+        )
+
+    def predict(self, history: pd.DataFrame, future_weather: pd.DataFrame) -> pd.DataFrame:
+        require_columns(history, [*WEATHER_COLUMNS, *self.targets], "history")
+        require_columns(future_weather, WEATHER_COLUMNS, "future weather")
+        future = future_weather.copy().sort_index()
+        index = history.index.union(future.index).sort_values()
+        columns = list(dict.fromkeys((*WEATHER_COLUMNS, *self.targets)))
+        state = history.reindex(index)[columns].to_numpy(dtype=float, copy=True)
+        offsets = {name: i for i, name in enumerate(columns)}
+        weather_future = future[list(WEATHER_COLUMNS)].to_numpy(dtype=float)
+        base = _base_features(future.index, weather_future)
+        seasonal = _seasonal_features(future.index)
+        has_valid_solar_sensor = bool(len(base) > 0 and float(np.nanmax(base[:, 2])) > 15.0)
+
+        predictions = np.empty((len(future), len(self.targets)), dtype=float)
+        positions = index.get_indexer(future.index)
+        first_position = int(positions[0]) if len(positions) else 0
+        windows = {
+            target: [_RollingWindow(size, state[max(0, first_position - size):first_position, offsets[target]])
+                     for size in (4, 16, 96)]
+            for target in self.targets
+        }
+        previous_position = first_position
+        for step, position in enumerate(positions):
+            for prior_row in state[previous_position:position]:
+                for target in self.targets:
+                    for window in windows[target]:
+                        window.append(prior_row[offsets[target]])
+            previous_position = position
+            state[position, :3] = base[step, :3]
+            w_now = np.where(np.isfinite(state[position, :3]), state[position, :3], 0.0)
+            w_now[2] = max(0.0, w_now[2])
+            polar = _polar_weather_features(w_now[0], w_now[1])
+            south_decl = float(seasonal[step, 2])
+            clear_sky_ref = max(25.0, 450.0 * max(0.05, 0.5 + 0.5 * south_decl))
+            clear_sky_ratio = min(2.5, max(0.0, w_now[2] / clear_sky_ref))
+
+            for target_index, target in enumerate(self.targets):
+                values = state[:, offsets[target]]
+                row = [*w_now, *polar, *base[step, 6:], *seasonal[step], clear_sky_ratio]
+                row.extend(_scalar(values[position - lag]) if position >= lag else 0.0 for lag in (1, 2, 4, 96, 672))
+                for window in windows[target]:
+                    row.extend(window.moments())
+                vec = np.asarray(row, dtype=float)
+                value = self.models[target].predict_one(vec)
+                if target.endswith("_power_kw") or target in {"load_kw", "wind_speed_mps", "solar_radiation_wm2"}:
+                    value = max(0.0, value)
+                if target == "pv_power_kw" and has_valid_solar_sensor and w_now[2] <= 2.0:
+                    value = 0.0
+                limit = _scalar(self.capacity_limits.get(target), 0.0)
+                if limit > 0 and (target.endswith("_power_kw") or target == "load_kw"):
+                    value = min(limit, value)
+                state[position, offsets[target]] = value
+                predictions[step, target_index] = value
+        return pd.DataFrame(predictions, index=future.index, columns=self.targets)

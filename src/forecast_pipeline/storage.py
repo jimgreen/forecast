@@ -14,6 +14,8 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import threading
+import weakref
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -299,7 +301,9 @@ CREATE TABLE IF NOT EXISTS ensemble_comparisons (
     PRIMARY KEY(point_id, horizon, domain, target_date, strategy)
 );
 CREATE INDEX IF NOT EXISTS idx_renewgen_meas_point_time ON renewgen_measurements(point_id, timestamp_utc);
+CREATE INDEX IF NOT EXISTS idx_renewgen_meas_norm_ts ON renewgen_measurements(point_id, substr(replace(timestamp_utc, ' ', 'T'), 1, 19));
 CREATE INDEX IF NOT EXISTS idx_renewgen_fc_point_target ON renewgen_forecasts(point_id, target_time_utc);
+CREATE INDEX IF NOT EXISTS idx_renewgen_fc_norm_ts ON renewgen_forecasts(point_id, horizon, substr(replace(target_time_utc, ' ', 'T'), 1, 19));
 CREATE INDEX IF NOT EXISTS idx_runs_point_started ON forecast_runs(point_id, started_at DESC);
 CREATE INDEX IF NOT EXISTS idx_runs_object_started ON forecast_runs(object_id, started_at DESC);
 CREATE INDEX IF NOT EXISTS idx_models_point_horizon ON model_registry(point_id, horizon, updated_at DESC);
@@ -337,7 +341,9 @@ CREATE TABLE IF NOT EXISTS load_forecasts (
     PRIMARY KEY(run_id, target_time_utc)
 );
 CREATE INDEX IF NOT EXISTS idx_load_meas_point_time ON load_measurements(point_id, timestamp_utc);
+CREATE INDEX IF NOT EXISTS idx_load_meas_norm_ts ON load_measurements(point_id, substr(replace(timestamp_utc, ' ', 'T'), 1, 19));
 CREATE INDEX IF NOT EXISTS idx_load_fc_point_target ON load_forecasts(point_id, target_time_utc);
+CREATE INDEX IF NOT EXISTS idx_load_fc_norm_ts ON load_forecasts(point_id, horizon, substr(replace(target_time_utc, ' ', 'T'), 1, 19));
 """
 
 # ==================== 3. 气象预测数据库（weather.db） ====================
@@ -397,7 +403,9 @@ CREATE TABLE IF NOT EXISTS nwp_forecasts (
     FOREIGN KEY(source_id) REFERENCES nwp_sources(source_id)
 );
 CREATE INDEX IF NOT EXISTS idx_weather_obs_point_time ON weather_observations(point_id, timestamp_utc);
+CREATE INDEX IF NOT EXISTS idx_weather_obs_norm_ts ON weather_observations(point_id, substr(replace(timestamp_utc, ' ', 'T'), 1, 19));
 CREATE INDEX IF NOT EXISTS idx_weather_fc_point_target ON weather_forecasts(point_id, target_time_utc);
+CREATE INDEX IF NOT EXISTS idx_weather_fc_norm_ts ON weather_forecasts(point_id, horizon, substr(replace(target_time_utc, ' ', 'T'), 1, 19));
 CREATE INDEX IF NOT EXISTS idx_nwp_fc_point_target ON nwp_forecasts(point_id, target_time_utc);
 """
 
@@ -443,6 +451,17 @@ WHERE r.point_id IS NULL;
 """
 
 
+def _close_conn_set(conns: set[sqlite3.Connection], lock: threading.Lock) -> None:
+    with lock:
+        snapshot = list(conns)
+        conns.clear()
+    for c in snapshot:
+        try:
+            c.close()
+        except Exception:
+            pass
+
+
 class ForecastDB:
     """南极新能源预测三库分仓仓储（renewgen.db / load.db / weather.db + RTDB Native）。"""
 
@@ -480,6 +499,11 @@ class ForecastDB:
             "load": self.load_path,
             "weather": self.weather_path,
         }
+        # 线程局部长连接复用池：避免同一线程高频重复 sqlite3.connect / ATTACH / 重建 TEMP VIEW
+        self._local = threading.local()
+        self._conns_lock = threading.Lock()
+        self._all_conns: set[sqlite3.Connection] = set()
+        self._finalizer = weakref.finalize(self, _close_conn_set, self._all_conns, self._conns_lock)
 
     def resolve_db_path(self, db_key: str) -> Path:
         key = str(db_key or "").strip().lower()
@@ -518,22 +542,58 @@ class ForecastDB:
             if clean:
                 conn.execute(clean)
 
-    @contextmanager
-    def connection(self) -> Iterator[sqlite3.Connection]:
+    def _open_attached_connection(self) -> sqlite3.Connection:
         self.renewgen_path.parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(self.renewgen_path, timeout=30)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON")
         conn.execute("PRAGMA busy_timeout = 30000")
         self._ensure_attached(conn)
+        with self._conns_lock:
+            self._all_conns.add(conn)
+        return conn
+
+    def close(self) -> None:
+        """主动关闭全部线程局部缓存连接，释放文件句柄。"""
+        _close_conn_set(self._all_conns, self._conns_lock)
+        if hasattr(self._local, "conn"):
+            self._local.conn = None
+            self._local.depth = 0
+
+    @contextmanager
+    def connection(self) -> Iterator[sqlite3.Connection]:
+        conn: sqlite3.Connection | None = getattr(self._local, "conn", None)
+        depth: int = getattr(self._local, "depth", 0)
+        if conn is not None:
+            try:
+                conn.execute("SELECT 1")
+            except sqlite3.Error:
+                with self._conns_lock:
+                    self._all_conns.discard(conn)
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                conn = None
+                depth = 0
+        if conn is None:
+            conn = self._open_attached_connection()
+            self._local.conn = conn
+            depth = 0
+        self._local.depth = depth + 1
         try:
             yield conn
-            conn.commit()
+            if self._local.depth == 1:
+                conn.commit()
         except Exception:
-            conn.rollback()
+            if self._local.depth == 1:
+                try:
+                    conn.rollback()
+                except sqlite3.Error:
+                    pass
             raise
         finally:
-            conn.close()
+            self._local.depth = max(0, getattr(self._local, "depth", 1) - 1)
 
     def initialize(self) -> None:
         """初始化三大专业 SQLite3 数据库，执行兼容列迁移，并同步各自 RTDB Native 目录。"""
@@ -1847,6 +1907,144 @@ class ForecastDB:
             key = str(r["target_time_utc"]).replace(" ", "T")[:19]
             dedup[key] = {"timestamp_utc": r["target_time_utc"], "value": float(r["val"]), "run_id": r["run_id"]}
         return list(dedup.values())
+
+    def query_daily_bundle(
+        self,
+        point_id: str,
+        weather_point_id: str,
+        start_utc: str,
+        end_utc: str,
+    ) -> dict[str, dict[str, list[dict[str, object]]]]:
+        """单连接 6 条批查 SQL 一次性取齐当日气象/新能源/负荷全部 7 要素实测与多尺度预测，消除 35 次循环查库。"""
+        start_norm = str(start_utc).replace(" ", "T")[:19]
+        end_norm = str(end_utc).replace(" ", "T")[:19]
+        horizon_rank = {"day_ahead": 0, "week_ahead": 1, "ultrashort": 2, "hour_ahead": 3}
+
+        actual: dict[str, list[dict[str, object]]] = {
+            k: [] for k in ("wind_speed_mps", "temperature_c", "solar_radiation_wm2", "pv_power_kw", "wind_power_kw", "renewable_power_kw", "load_kw")
+        }
+        pred_maps: dict[str, dict[str, tuple[int, dict[str, object]]]] = {
+            k: {} for k in actual
+        }
+
+        def _put_pred(col: str, ts_raw: str, val: object, rank: int, run_id: str) -> None:
+            if val is None:
+                return
+            key = str(ts_raw).replace(" ", "T")[:19]
+            prev = pred_maps[col].get(key)
+            # 优先级高（rank 小）直接覆盖；同优先级按查询升序后写覆盖先写（即取最新成功发布值）
+            if prev is None or rank <= prev[0]:
+                pred_maps[col][key] = (rank, {"timestamp_utc": ts_raw, "value": float(val), "run_id": run_id})
+
+        with self.connection() as conn:
+            # 1. 气象实测
+            for r in conn.execute(
+                """SELECT timestamp_utc, wind_speed_mps, temperature_c, solar_radiation_wm2
+                   FROM weather_db.weather_observations
+                   WHERE point_id=?
+                     AND substr(replace(timestamp_utc, ' ', 'T'), 1, 19) >= ?
+                     AND substr(replace(timestamp_utc, ' ', 'T'), 1, 19) <= ?
+                   ORDER BY substr(replace(timestamp_utc, ' ', 'T'), 1, 19) ASC, received_at ASC""",
+                (weather_point_id, start_norm, end_norm),
+            ).fetchall():
+                ts = r["timestamp_utc"]
+                for col in ("wind_speed_mps", "temperature_c", "solar_radiation_wm2"):
+                    if r[col] is not None:
+                        actual[col].append({"timestamp_utc": ts, "value": float(r[col])})
+
+            # 2. 新能源实测
+            for r in conn.execute(
+                """SELECT timestamp_utc, pv_power_kw, wind_power_kw,
+                          COALESCE(renewable_power_kw, COALESCE(pv_power_kw, 0.0) + COALESCE(wind_power_kw, 0.0)) AS ren_val,
+                          (renewable_power_kw IS NOT NULL OR pv_power_kw IS NOT NULL OR wind_power_kw IS NOT NULL) AS has_ren
+                   FROM main.renewgen_measurements
+                   WHERE point_id=?
+                     AND substr(replace(timestamp_utc, ' ', 'T'), 1, 19) >= ?
+                     AND substr(replace(timestamp_utc, ' ', 'T'), 1, 19) <= ?
+                   ORDER BY substr(replace(timestamp_utc, ' ', 'T'), 1, 19) ASC, received_at ASC""",
+                (point_id, start_norm, end_norm),
+            ).fetchall():
+                ts = r["timestamp_utc"]
+                if r["pv_power_kw"] is not None:
+                    actual["pv_power_kw"].append({"timestamp_utc": ts, "value": float(r["pv_power_kw"])})
+                if r["wind_power_kw"] is not None:
+                    actual["wind_power_kw"].append({"timestamp_utc": ts, "value": float(r["wind_power_kw"])})
+                if r["has_ren"] and r["ren_val"] is not None:
+                    actual["renewable_power_kw"].append({"timestamp_utc": ts, "value": float(r["ren_val"])})
+
+            # 3. 负荷实测
+            for r in conn.execute(
+                """SELECT timestamp_utc, load_kw
+                   FROM load_db.load_measurements
+                   WHERE point_id=?
+                     AND load_kw IS NOT NULL
+                     AND substr(replace(timestamp_utc, ' ', 'T'), 1, 19) >= ?
+                     AND substr(replace(timestamp_utc, ' ', 'T'), 1, 19) <= ?
+                   ORDER BY substr(replace(timestamp_utc, ' ', 'T'), 1, 19) ASC, received_at ASC""",
+                (point_id, start_norm, end_norm),
+            ).fetchall():
+                actual["load_kw"].append({"timestamp_utc": r["timestamp_utc"], "value": float(r["load_kw"])})
+
+            # 4. 气象多尺度预测
+            for r in conn.execute(
+                """SELECT f.target_time_utc, f.horizon, f.run_id, f.wind_speed_mps, f.temperature_c, f.solar_radiation_wm2
+                   FROM weather_db.weather_forecasts f
+                   JOIN main.forecast_runs r ON r.run_id = f.run_id AND r.status = 'success'
+                   WHERE f.point_id=?
+                     AND f.horizon IN ('day_ahead','week_ahead','ultrashort','hour_ahead')
+                     AND substr(replace(f.target_time_utc, ' ', 'T'), 1, 19) >= ?
+                     AND substr(replace(f.target_time_utc, ' ', 'T'), 1, 19) <= ?
+                   ORDER BY substr(replace(f.target_time_utc, ' ', 'T'), 1, 19) ASC,
+                            COALESCE(r.finished_at, r.started_at) ASC,
+                            f.issued_at_utc ASC""",
+                (weather_point_id, start_norm, end_norm),
+            ).fetchall():
+                rk = horizon_rank.get(str(r["horizon"]), 9)
+                for col in ("wind_speed_mps", "temperature_c", "solar_radiation_wm2"):
+                    _put_pred(col, r["target_time_utc"], r[col], rk, r["run_id"])
+
+            # 5. 新能源多尺度预测
+            for r in conn.execute(
+                """SELECT f.target_time_utc, f.horizon, f.run_id, f.pv_power_kw, f.wind_power_kw,
+                          COALESCE(f.renewable_power_kw, COALESCE(f.pv_power_kw, 0.0) + COALESCE(f.wind_power_kw, 0.0)) AS ren_val,
+                          (f.renewable_power_kw IS NOT NULL OR f.pv_power_kw IS NOT NULL OR f.wind_power_kw IS NOT NULL) AS has_ren
+                   FROM main.renewgen_forecasts f
+                   JOIN main.forecast_runs r ON r.run_id = f.run_id AND r.status = 'success'
+                   WHERE f.point_id=?
+                     AND f.horizon IN ('day_ahead','week_ahead','ultrashort','hour_ahead')
+                     AND substr(replace(f.target_time_utc, ' ', 'T'), 1, 19) >= ?
+                     AND substr(replace(f.target_time_utc, ' ', 'T'), 1, 19) <= ?
+                   ORDER BY substr(replace(f.target_time_utc, ' ', 'T'), 1, 19) ASC,
+                            COALESCE(r.finished_at, r.started_at) ASC,
+                            f.issued_at_utc ASC""",
+                (point_id, start_norm, end_norm),
+            ).fetchall():
+                rk = horizon_rank.get(str(r["horizon"]), 9)
+                _put_pred("pv_power_kw", r["target_time_utc"], r["pv_power_kw"], rk, r["run_id"])
+                _put_pred("wind_power_kw", r["target_time_utc"], r["wind_power_kw"], rk, r["run_id"])
+                if r["has_ren"]:
+                    _put_pred("renewable_power_kw", r["target_time_utc"], r["ren_val"], rk, r["run_id"])
+
+            # 6. 负荷多尺度预测
+            for r in conn.execute(
+                """SELECT f.target_time_utc, f.horizon, f.run_id, f.load_kw
+                   FROM load_db.load_forecasts f
+                   JOIN main.forecast_runs r ON r.run_id = f.run_id AND r.status = 'success'
+                   WHERE f.point_id=?
+                     AND f.horizon IN ('day_ahead','week_ahead','ultrashort','hour_ahead')
+                     AND f.load_kw IS NOT NULL
+                     AND substr(replace(f.target_time_utc, ' ', 'T'), 1, 19) >= ?
+                     AND substr(replace(f.target_time_utc, ' ', 'T'), 1, 19) <= ?
+                   ORDER BY substr(replace(f.target_time_utc, ' ', 'T'), 1, 19) ASC,
+                            COALESCE(r.finished_at, r.started_at) ASC,
+                            f.issued_at_utc ASC""",
+                (point_id, start_norm, end_norm),
+            ).fetchall():
+                rk = horizon_rank.get(str(r["horizon"]), 9)
+                _put_pred("load_kw", r["target_time_utc"], r["load_kw"], rk, r["run_id"])
+
+        predicted = {col: [v[1] for v in m.values()] for col, m in pred_maps.items()}
+        return {"actual": actual, "predicted": predicted}
 
     def get_data_date_bounds(self, point_id: str, metric: str = "renewable_power_kw") -> dict[str, str | None]:
         """如实查询指定点位在数据库中存在的最早/最晚观测与预测日期（YYYY-MM-DD）。"""

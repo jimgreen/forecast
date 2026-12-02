@@ -34,6 +34,7 @@ MODEL_DIR = Path(os.environ.get("FORECAST_MODEL_DIR", str(ROOT / "data" / "model
 sys.path.insert(0, str(ROOT / "src"))
 
 from forecast_pipeline.cache import PipelineCache  # noqa: E402
+from forecast_pipeline.model import polar_season_phase  # noqa: E402
 from forecast_pipeline.pipeline import IntegratedForecastPipeline  # noqa: E402
 from forecast_pipeline.fusion import fuse_weather  # noqa: E402
 from forecast_pipeline.providers import MultiSourceNWPProvider, OpenMeteoProvider  # noqa: E402
@@ -49,12 +50,15 @@ from forecast_pipeline.analytics import (  # noqa: E402
     KINDS,
     TARGET_NORM_SCALE,
     WEATHER_TARGETS,
+    apply_quantile_bands,
+    calibrate_residual_quantiles,
     default_history_center_config,
     default_micro_weather_config,
     enrich_dispatch_rows,
     history_center_config_key,
     metric_values,
     micro_weather_config_key,
+    quantile_coverage_metrics,
     resolve_domain_kind,
     resolve_horizons,
     summarize_dispatch_series,
@@ -1334,8 +1338,8 @@ class _HotResponseCache:
 _HOT_CACHE = _HotResponseCache(ttl_seconds=15.0, maxsize=64)
 
 
-def cached_pipeline(history, targets, capacity_limits, cache_scope):
-    return _PIPELINE_CACHE.get(history, targets, capacity_limits, cache_scope)
+def cached_pipeline(history, targets, capacity_limits, cache_scope, forecaster_type: str = "ridge"):
+    return _PIPELINE_CACHE.get(history, targets, capacity_limits, cache_scope, forecaster_type=forecaster_type)
 
 
 def load_template_rows(horizon: str) -> list[dict[str, object]]:
@@ -1438,6 +1442,7 @@ MODEL_STRATEGIES = {
     "ridge_baseline": "物理基线岭回归",
     "seasonal_persistence": "周期相似日加权",
     "nonlinear_boost": "气象分段非线性增强",
+    "gbdt_tree": "梯度提升树 (GBDT)",
     "weighted_ensemble": "多模型加权平均集成",
 }
 
@@ -1573,7 +1578,22 @@ def predict_with_strategy(
     cache_key: str,
     exog_weather: pd.DataFrame | None = None,
 ) -> pd.DataFrame:
-    """按指定模型策略生成预测曲线，支撑同点位多模型横向对比与加权集成。"""
+    """按指定模型策略生成预测曲线，支撑同点位多模型横向对比与加权集成（含 GBDT 梯度提升树）。"""
+    if strategy == "gbdt_tree":
+        if exog_weather is not None and not exog_weather.empty:
+            pipe = IntegratedForecastPipeline().fit(
+                history_indexed,
+                targets=targets,
+                capacity_limits=limits,
+                exog_weather=exog_weather,
+                forecaster_type="gbdt_tree",
+            )
+            base_pred = pipe.predict(horizon_steps, future_weather=future_weather)
+        else:
+            base_pred = cached_pipeline(
+                history_indexed, targets, limits, f"{cache_key}:gbdt_tree", forecaster_type="gbdt_tree"
+            ).predict(horizon_steps, future_weather=future_weather)
+        return _apply_energy_physical_bounds(base_pred, targets, future_weather, limits)
     if exog_weather is not None and not exog_weather.empty:
         pipe = IntegratedForecastPipeline().fit(
             history_indexed, targets=targets, capacity_limits=limits, exog_weather=exog_weather
@@ -1604,7 +1624,7 @@ def compare_and_ensemble_models(
     if horizon not in HORIZONS:
         raise ValueError("unsupported horizon")
     kind = resolve_domain_kind(domain, None) or "combined"
-    selected_strategies = [s for s in (strategies or ["hybrid_ridge", "ridge_baseline", "seasonal_persistence", "nonlinear_boost"]) if s in MODEL_STRATEGIES and s != "weighted_ensemble"]
+    selected_strategies = [s for s in (strategies or ["hybrid_ridge", "ridge_baseline", "seasonal_persistence", "nonlinear_boost", "gbdt_tree"]) if s in MODEL_STRATEGIES and s != "weighted_ensemble"]
     if not selected_strategies:
         selected_strategies = ["hybrid_ridge", "ridge_baseline"]
 
@@ -1763,14 +1783,45 @@ def compare_and_ensemble_models(
         total_score = sum(inv_rmse_scores.values()) or 1.0
         weights = {s: round(inv_rmse_scores[s] / total_score, 4) for s in selected_strategies}
 
-    # 计算加权平均验证指标与最终融合输出曲线
+    # 计算加权平均验证指标、P10/P50/P90 概率置信带与最终融合输出曲线
     ens_val = sum(val_preds[s][list(targets)] * weights[s] for s in selected_strategies)
     ens_fut = sum(fut_preds[s][list(targets)] * weights[s] for s in selected_strategies)
-    ens_by_target = {col: metric_values(val_df[col], ens_val[col], target=col) for col in targets if col in val_df.columns}
-    ens_metrics = {
+    ens_by_target: dict[str, dict[str, object]] = {}
+    ens_residual_quantiles: dict[str, dict[str, object]] = {}
+    ens_fut_bands: dict[str, tuple[pd.Series, pd.Series, pd.Series]] = {}
+    val_solar = val_weather["solar_radiation_wm2"] if "solar_radiation_wm2" in val_weather.columns else None
+    fut_solar = future_weather["solar_radiation_wm2"] if "solar_radiation_wm2" in future_weather.columns else None
+    for col in targets:
+        if col not in val_df.columns:
+            continue
+        m_col = metric_values(val_df[col], ens_val[col], target=col)
+        q_info = calibrate_residual_quantiles(val_df[col], ens_val[col])
+        val_p10, _, val_p90 = apply_quantile_bands(
+            ens_val[col],
+            q_info,
+            target=col,
+            upper_limit=limits.get(col),
+            solar_radiation=val_solar,
+            grow_with_lead=True,
+        )
+        cov = quantile_coverage_metrics(val_df[col], val_p10, val_p90)
+        m_col["picp_80"] = cov["picp_80"]
+        m_col["interval_width"] = cov["interval_width"]
+        ens_by_target[col] = m_col
+        ens_residual_quantiles[col] = q_info
+        ens_fut_bands[col] = apply_quantile_bands(
+            ens_fut[col],
+            q_info,
+            target=col,
+            upper_limit=limits.get(col),
+            solar_radiation=fut_solar,
+            grow_with_lead=True,
+        )
+
+    ens_metrics: dict[str, object] = {
         key: (round(float(np.mean([m[key] for m in ens_by_target.values() if m.get(key) is not None])), 4)
               if any(m.get(key) is not None for m in ens_by_target.values()) else None)
-        for key in ("mae", "rmse", "bias", "nmae", "r2", "pass_rate")
+        for key in ("mae", "rmse", "bias", "nmae", "r2", "pass_rate", "picp_80", "interval_width")
     }
     ens_metrics["by_target"] = ens_by_target
 
@@ -1809,6 +1860,20 @@ def compare_and_ensemble_models(
     except Exception:
         pass
 
+    ens_series_rows: list[dict[str, object]] = []
+    for idx, r in ens_fut.iterrows():
+        row_dict: dict[str, object] = {"timestamp": idx.isoformat()}
+        for c in targets:
+            if c in r:
+                row_dict[c] = round(float(r[c]), 3)
+            if c in ens_fut_bands:
+                p10_s, p50_s, p90_s = ens_fut_bands[c]
+                row_dict[f"{c}_p10"] = round(float(p10_s.loc[idx]), 3)
+                row_dict[f"{c}_p50"] = round(float(p50_s.loc[idx]), 3)
+                row_dict[f"{c}_p90"] = round(float(p90_s.loc[idx]), 3)
+        ens_series_rows.append(row_dict)
+
+    season_phase = polar_season_phase(train_df.index)
     return {
         "point_id": point_id,
         "object_id": object_id,
@@ -1817,6 +1882,7 @@ def compare_and_ensemble_models(
         "has_data": True,
         "available_date_range": bounds,
         "domain": domain,
+        "polar_season_phase": season_phase,
         "targets": list(targets),
         "primary_target": primary_target,
         "weights": weights,
@@ -1825,12 +1891,24 @@ def compare_and_ensemble_models(
             "strategy": "weighted_ensemble",
             "name": MODEL_STRATEGIES["weighted_ensemble"],
             "metrics": ens_metrics,
-            "series": [{"timestamp": idx.isoformat(), **{c: round(float(r[c]), 3) for c in targets if c in r}} for idx, r in ens_fut.iterrows()],
+            "residual_quantiles": ens_residual_quantiles,
+            "series": ens_series_rows,
         },
         "validation_scatter": scatter_points,
         "validation_scatter_by_target": scatter_by_target,
         "generated_at": now_iso(),
     }
+
+
+def _avg_normalized_mae(metrics_map: dict[str, object], targets: tuple[str, ...]) -> float | None:
+    """将多目标验证 MAE 按标准量纲归一化求均值，用于防退化守卫对比新旧模型。"""
+    vals: list[float] = []
+    for col in targets:
+        item = metrics_map.get(col)
+        if isinstance(item, dict) and item.get("mae") is not None:
+            scale = max(float(TARGET_NORM_SCALE.get(col, 1.0)), 1e-6)
+            vals.append(float(item["mae"]) / scale)
+    return float(np.mean(vals)) if vals else None
 
 
 def train_model(
@@ -1843,6 +1921,7 @@ def train_model(
     strategy: str = "hybrid_ridge",
     use_local_weather: bool | None = None,
     domain: str | None = None,
+    guard_mode: str | None = None,
 ) -> dict[str, object]:
     if target_kind not in KINDS or horizon not in HORIZONS or mode not in {"offline", "rolling"}:
         raise ValueError("invalid training parameters")
@@ -1911,6 +1990,11 @@ def train_model(
             raise ValueError("not enough historical rows for training")
         train_frame = train_frame.set_index("timestamp")
         test_frame = test_frame.set_index("timestamp")
+        season_phase = polar_season_phase(train_frame.index)
+        quality["polar_season_phase"] = season_phase
+
+        forecaster_type = "gbdt_tree" if strategy == "gbdt_tree" else "ridge"
+        val_weather_for_band = test_frame[list(WEATHER_TARGETS)] if all(c in test_frame.columns for c in WEATHER_TARGETS) else pd.DataFrame(index=test_frame.index)
 
         if target_kind == "weather":
             # 气象模型严格使用无泄露外生气象特征（有独立实测时对齐 NWP，否则滞后 1 步）+ 无泄露验证期输入
@@ -1918,19 +2002,103 @@ def train_model(
             use_nwp = not local_weather_df.empty and not nwp_ref.empty
             train_exog = build_weather_exog_frame(train_frame, nwp_ref if use_nwp else None)
             val_exog = build_weather_val_exog(train_frame, test_frame, nwp_ref if use_nwp else None)
+            val_weather_for_band = val_exog
             pipeline = IntegratedForecastPipeline().fit(
-                train_frame, targets=training_targets, capacity_limits=limits, exog_weather=train_exog
+                train_frame,
+                targets=training_targets,
+                capacity_limits=limits,
+                exog_weather=train_exog,
+                forecaster_type=forecaster_type,
             )
             base_pred = pipeline.predict(len(test_frame), future_weather=val_exog)
-            prediction = apply_strategy_postprocess(base_pred, train_frame, training_targets, val_exog, limits, strategy)
+            prediction = (
+                _apply_energy_physical_bounds(base_pred, training_targets, val_exog, limits)
+                if strategy == "gbdt_tree"
+                else apply_strategy_postprocess(base_pred, train_frame, training_targets, val_exog, limits, strategy)
+            )
             quality["leakage_guarded"] = True
         else:
-            pipeline = IntegratedForecastPipeline().fit(train_frame, targets=training_targets, capacity_limits=limits)
-            prediction = predict_with_strategy(
-                train_frame, training_targets, len(test_frame), test_frame[list(WEATHER_TARGETS)], limits, strategy, f"train:{point_id}:{object_id}:{eff_domain}"
+            pipeline = IntegratedForecastPipeline().fit(
+                train_frame,
+                targets=training_targets,
+                capacity_limits=limits,
+                forecaster_type=forecaster_type,
             )
+            if strategy == "gbdt_tree":
+                base_pred = pipeline.predict(len(test_frame), future_weather=test_frame[list(WEATHER_TARGETS)])
+                prediction = _apply_energy_physical_bounds(base_pred, training_targets, test_frame[list(WEATHER_TARGETS)], limits)
+            else:
+                prediction = predict_with_strategy(
+                    train_frame, training_targets, len(test_frame), test_frame[list(WEATHER_TARGETS)], limits, strategy, f"train:{point_id}:{object_id}:{eff_domain}"
+                )
         prediction.index = test_frame.index
-        metrics: dict[str, object] = {target: metric_values(test_frame[target], prediction[target], target=target) for target in training_targets}
+
+        metrics: dict[str, object] = {}
+        residual_quantiles: dict[str, dict[str, object]] = {}
+        val_solar = val_weather_for_band["solar_radiation_wm2"] if "solar_radiation_wm2" in val_weather_for_band.columns else None
+        for target in training_targets:
+            m_t = metric_values(test_frame[target], prediction[target], target=target)
+            q_t = calibrate_residual_quantiles(test_frame[target], prediction[target])
+            p10_t, _, p90_t = apply_quantile_bands(
+                prediction[target],
+                q_t,
+                target=target,
+                upper_limit=limits.get(target),
+                solar_radiation=val_solar,
+                grow_with_lead=True,
+            )
+            cov_t = quantile_coverage_metrics(test_frame[target], p10_t, p90_t)
+            m_t["picp_80"] = cov_t["picp_80"]
+            m_t["interval_width"] = cov_t["interval_width"]
+            metrics[target] = m_t
+            residual_quantiles[target] = q_t
+
+        # 若同时含光伏与风电，额外校准新能源合计（renewable_power_kw）的分位残差供调度接口与储能备用使用
+        if "pv_power_kw" in test_frame.columns and "wind_power_kw" in test_frame.columns and "pv_power_kw" in prediction.columns and "wind_power_kw" in prediction.columns:
+            ren_actual = pd.to_numeric(test_frame["pv_power_kw"], errors="coerce").fillna(0.0) + pd.to_numeric(test_frame["wind_power_kw"], errors="coerce").fillna(0.0)
+            ren_pred = pd.to_numeric(prediction["pv_power_kw"], errors="coerce").fillna(0.0) + pd.to_numeric(prediction["wind_power_kw"], errors="coerce").fillna(0.0)
+            residual_quantiles["renewable_power_kw"] = calibrate_residual_quantiles(ren_actual, ren_pred)
+        elif "pv_power_kw" in residual_quantiles:
+            residual_quantiles["renewable_power_kw"] = dict(residual_quantiles["pv_power_kw"])
+        elif "wind_power_kw" in residual_quantiles:
+            residual_quantiles["renewable_power_kw"] = dict(residual_quantiles["wind_power_kw"])
+
+        # 防退化守卫：滚动更新时若开启 anti_degrade，新模型验证误差劣于旧 active 模型超过 5% 且样本增长不足 96 条，保留旧模型激活状态
+        guard_info: dict[str, object] = {
+            "guard_mode": guard_mode or "always_activate",
+            "guard_action": "activated",
+            "previous_model_id": None,
+            "previous_mae": None,
+            "new_mae": None,
+            "polar_season_phase": season_phase,
+        }
+        register_status = "active"
+        if mode == "rolling" and guard_mode == "anti_degrade":
+            existing_active = DB.list_models(
+                point_id=point_id,
+                horizon=horizon,
+                object_id=object_id,
+                limit=10,
+                target_kind=target_kind,
+                domain=eff_domain,
+            )
+            prev_active = next((m for m in existing_active if m.get("status") == "active"), None)
+            if prev_active:
+                prev_metrics = prev_active.get("metrics") if isinstance(prev_active.get("metrics"), dict) else {}
+                prev_norm = _avg_normalized_mae(prev_metrics, training_targets)
+                new_norm = _avg_normalized_mae(metrics, training_targets)
+                prev_samples = int((prev_active.get("hyperparams") or {}).get("train_sample_count") or 0)
+                new_samples = int(len(train_frame))
+                sample_delta = (new_samples - prev_samples) if prev_samples > 0 else 0
+                guard_info["previous_model_id"] = prev_active.get("model_id")
+                guard_info["previous_mae"] = round(prev_norm, 5) if prev_norm is not None else None
+                guard_info["new_mae"] = round(new_norm, 5) if new_norm is not None else None
+                guard_info["sample_delta"] = sample_delta
+                if prev_norm is not None and new_norm is not None and new_norm > prev_norm * 1.05 and sample_delta < 96:
+                    register_status = "retired"
+                    guard_info["guard_action"] = "kept_previous"
+                    guard_info["reason"] = f"新模型归一化 MAE ({new_norm:.4f}) 劣于旧生效模型 ({prev_norm:.4f}) 超 5%，自动保留旧版"
+
         MODEL_DIR.mkdir(parents=True, exist_ok=True)
         model_weights = pipeline.model.to_artifact() if pipeline.model else {"targets": list(training_targets), "alpha": 1.0, "feature_count": 0, "capacity_limits": limits, "coefficients": {}}
         artifact = {
@@ -1944,18 +2112,78 @@ def train_model(
             "model_label": MODEL_STRATEGIES[strategy],
             "target_kind": target_kind,
             "horizon": horizon,
+            "polar_season_phase": season_phase,
+            "residual_quantiles": residual_quantiles,
             "curtailment_policy": curtail_policy,
             "data_quality": quality,
             "trained_at": now_iso(),
         }
         artifact_path = MODEL_DIR / f"{model_id}.json"
         artifact_path.write_text(json.dumps(artifact, ensure_ascii=False, indent=2), encoding="utf-8")
-        model = {"model_id": model_id, "model_name": f"{MODEL_STRATEGIES[strategy]} 15分钟", "model_type": strategy, "target_kind": target_kind, "domain": eff_domain, "horizon": horizon, "point_id": point_id, "object_id": object_id, "version": now_dt().strftime("v%Y%m%d%H%M%S"), "status": "active", "artifact_path": str(artifact_path), "hyperparams": {"alpha": 1.0, "mode": mode, "window_size": window_size, "strategy": strategy, "domain": eff_domain, "capacity_limits": limits, "curtailment_policy": curtail_policy, "data_quality": quality}, "metrics": {**metrics, "data_quality": quality}}
+        model = {
+            "model_id": model_id,
+            "model_name": f"{MODEL_STRATEGIES[strategy]} 15分钟",
+            "model_type": strategy,
+            "target_kind": target_kind,
+            "domain": eff_domain,
+            "horizon": horizon,
+            "point_id": point_id,
+            "object_id": object_id,
+            "version": now_dt().strftime("v%Y%m%d%H%M%S"),
+            "status": register_status,
+            "artifact_path": str(artifact_path),
+            "hyperparams": {
+                "alpha": 1.0,
+                "mode": mode,
+                "window_size": window_size,
+                "train_sample_count": int(len(train_frame)),
+                "strategy": strategy,
+                "domain": eff_domain,
+                "polar_season_phase": season_phase,
+                "engine": model_weights.get("engine", "ridge_linear"),
+                "capacity_limits": limits,
+                "curtailment_policy": curtail_policy,
+                "data_quality": quality,
+            },
+            "metrics": {**metrics, "data_quality": quality},
+        }
         DB.register_model(model)
         DB.finish_training_run(training_id, "success", model_id, len(train_frame), metrics)
         if mode == "rolling":
-            DB.save_model_update({"update_id": new_id("UPD"), "model_id": model_id, "point_id": point_id, "object_id": object_id, "horizon": horizon, "update_strategy": "rolling_window", "window_size": len(frame), "sample_count": len(train_frame), "status": "success", "details": {"training_id": training_id, "metrics": metrics, "strategy": strategy, "domain": eff_domain}})
-        return {"training_id": training_id, "model_id": model_id, "object_id": object_id, "domain": eff_domain, "status": "success", "sample_count": len(train_frame), "metrics": {**metrics, "data_quality": quality}, "artifact_path": str(artifact_path), "capacity_limits": limits, "curtailment_policy": "use_available_power_when_flagged"}
+            DB.save_model_update({
+                "update_id": new_id("UPD"),
+                "model_id": model_id,
+                "point_id": point_id,
+                "object_id": object_id,
+                "horizon": horizon,
+                "update_strategy": "rolling_window",
+                "window_size": len(frame),
+                "sample_count": len(train_frame),
+                "status": "success",
+                "details": {
+                    "training_id": training_id,
+                    "metrics": metrics,
+                    "strategy": strategy,
+                    "domain": eff_domain,
+                    **guard_info,
+                },
+            })
+        return {
+            "training_id": training_id,
+            "model_id": model_id,
+            "object_id": object_id,
+            "domain": eff_domain,
+            "status": "success",
+            "model_status": register_status,
+            "polar_season_phase": season_phase,
+            "guard": guard_info,
+            "sample_count": len(train_frame),
+            "metrics": {**metrics, "data_quality": quality},
+            "residual_quantiles": residual_quantiles,
+            "artifact_path": str(artifact_path),
+            "capacity_limits": limits,
+            "curtailment_policy": "use_available_power_when_flagged",
+        }
     except Exception as exc:
         DB.finish_training_run(training_id, "failed", model_id, 0, {}, str(exc))
         raise
@@ -2297,12 +2525,245 @@ def observation_summary(point_id: str | None = None) -> list[dict[str, object]]:
     return [{"station_id": row["point_id"], "name": f"{points.get(row['point_id'], row['point_id'])} · {row['source']}", "point_id": row["point_id"], "source": row["source"], "variables": "风速 / 温度 / 辐射", "sample_count": row["sample_count"], "last_timestamp": row["last_timestamp"], "quality": round(float(row["quality"] or 0) * 100, 1), "status": "在线" if row["last_timestamp"] else "无数据"} for row in rows]
 
 
+AUTO_ROLLING_DEFAULTS: dict[str, object] = {
+    "autoRollingUpdateEnabled": True,
+    "autoRollingIntervalHours": 24,
+    "autoRollingWindowDays": 30,
+    "autoRollingGuardMode": "anti_degrade",
+    "autoRollingLastRunAt": None,
+}
+
+
+def get_auto_rolling_config() -> dict[str, object]:
+    """读取自动滚动更新配置并填充合理默认值。"""
+    settings = DB.get_settings()
+    enabled = bool(settings.get("autoRollingUpdateEnabled", AUTO_ROLLING_DEFAULTS["autoRollingUpdateEnabled"]))
+    try:
+        interval_hours = max(1, min(720, int(settings.get("autoRollingIntervalHours") or AUTO_ROLLING_DEFAULTS["autoRollingIntervalHours"])))
+    except (TypeError, ValueError):
+        interval_hours = 24
+    try:
+        window_days = max(7, min(365, int(settings.get("autoRollingWindowDays") or AUTO_ROLLING_DEFAULTS["autoRollingWindowDays"])))
+    except (TypeError, ValueError):
+        window_days = 30
+    guard_mode = str(settings.get("autoRollingGuardMode") or AUTO_ROLLING_DEFAULTS["autoRollingGuardMode"]).strip()
+    if guard_mode not in {"anti_degrade", "always_activate"}:
+        guard_mode = "anti_degrade"
+    last_run_at = settings.get("autoRollingLastRunAt")
+    next_run_at = None
+    if enabled:
+        if last_run_at:
+            try:
+                next_run_at = (parse_dt(str(last_run_at)) + timedelta(hours=interval_hours)).isoformat()
+            except Exception:
+                next_run_at = (now_dt() + timedelta(hours=interval_hours)).isoformat()
+        else:
+            next_run_at = (now_dt() + timedelta(hours=interval_hours)).isoformat()
+    return {
+        "enabled": enabled,
+        "interval_hours": interval_hours,
+        "window_days": window_days,
+        "window_steps": window_days * 96,
+        "guard_mode": guard_mode,
+        "last_run_at": last_run_at,
+        "next_run_at": next_run_at,
+    }
+
+
+def _load_point_quantile_map(point_id: str, horizon: str) -> dict[str, dict[str, object]]:
+    """读取指定点位与周期生效模型落盘 JSON 中保存的验证期残差分位表，供调度输入与储能备用计算复用。"""
+    qmap: dict[str, dict[str, object]] = {}
+    try:
+        models = DB.list_models(point_id=point_id, horizon=horizon, limit=20)
+        for m in models:
+            if m.get("status") != "active":
+                continue
+            art = load_model_artifact(m)
+            if not isinstance(art, dict):
+                continue
+            rq = art.get("residual_quantiles")
+            if isinstance(rq, dict):
+                for k, v in rq.items():
+                    if k not in qmap and isinstance(v, dict):
+                        qmap[str(k)] = dict(v)
+    except Exception:
+        pass
+    return qmap
+
+
+_ROLLING_LOCK = threading.Lock()
+
+
+def run_auto_rolling_updates(
+    *,
+    force: bool = False,
+    point_ids: list[str] | None = None,
+    domain: str | None = None,
+    horizon: str | None = None,
+    guard_mode_override: str | None = None,
+) -> dict[str, object]:
+    """对当前已激活的模型执行跨季滚动重训，并在启用防退化守卫时自动保留更优旧版本（带非阻塞并发锁）。"""
+    if not _ROLLING_LOCK.acquire(blocking=False):
+        return {
+            "status": "busy",
+            "reason": "rolling_update_in_progress",
+            "message": "自动滚动更新正在执行中，请稍候再试",
+            "total": 0,
+            "activated": 0,
+            "kept_previous": 0,
+            "failed": 0,
+            "items": [],
+        }
+    try:
+        return _run_auto_rolling_updates_locked(
+            force=force,
+            point_ids=point_ids,
+            domain=domain,
+            horizon=horizon,
+            guard_mode_override=guard_mode_override,
+        )
+    finally:
+        _ROLLING_LOCK.release()
+
+
+def _run_auto_rolling_updates_locked(
+    *,
+    force: bool = False,
+    point_ids: list[str] | None = None,
+    domain: str | None = None,
+    horizon: str | None = None,
+    guard_mode_override: str | None = None,
+) -> dict[str, object]:
+    cfg = get_auto_rolling_config()
+    if not force:
+        if not cfg["enabled"]:
+            return {"status": "skipped", "reason": "auto_rolling_disabled", "config": cfg, "items": []}
+        last_run = cfg.get("last_run_at")
+        if last_run:
+            try:
+                due_at = parse_dt(str(last_run)) + timedelta(hours=int(cfg["interval_hours"]))
+                if now_dt() < due_at:
+                    return {"status": "skipped", "reason": "not_due_yet", "config": cfg, "items": []}
+            except Exception:
+                pass
+
+    eff_guard = guard_mode_override or str(cfg["guard_mode"])
+    window_steps = int(cfg["window_steps"])
+    point_filter = set(point_ids) if point_ids else None
+    active_models = [m for m in DB.list_models(limit=200) if m.get("status") == "active"]
+
+    seen_groups: set[tuple[str | None, str, str, str]] = set()
+    targets_to_update: list[dict[str, object]] = []
+    for m in active_models:
+        pid = str(m.get("point_id") or "") or None
+        m_domain = str(m.get("domain") or normalize_effective_domain(pid, str(m.get("target_kind") or "combined"), None))
+        m_horizon = str(m.get("horizon") or "day_ahead")
+        m_kind = str(m.get("target_kind") or "combined")
+        if point_filter and pid not in point_filter:
+            continue
+        if domain and domain != "all" and m_domain != domain:
+            continue
+        if horizon and m_horizon != horizon:
+            continue
+        group_key = (pid, m_domain, m_horizon, m_kind)
+        if group_key in seen_groups:
+            continue
+        seen_groups.add(group_key)
+        targets_to_update.append(m)
+
+    # 若当前尚无已激活模型且用户手工触发，兜底对核心默认点位执行一次日前滚动训练
+    if not targets_to_update and force:
+        fallback_pid = (list(point_filter)[0] if point_filter else "P001")
+        fallback_domain = domain if (domain and domain != "all") else "renewable"
+        fallback_kind = "weather" if fallback_domain == "weather" else "energy"
+        targets_to_update.append({
+            "point_id": fallback_pid,
+            "target_kind": fallback_kind,
+            "domain": fallback_domain,
+            "horizon": horizon or "day_ahead",
+            "model_type": "hybrid_ridge",
+            "object_id": None,
+        })
+
+    items: list[dict[str, object]] = []
+    activated_cnt = 0
+    kept_cnt = 0
+    failed_cnt = 0
+    for m in targets_to_update:
+        pid = str(m.get("point_id") or "") or None
+        m_kind = str(m.get("target_kind") or "combined")
+        m_domain = str(m.get("domain") or normalize_effective_domain(pid, m_kind, None))
+        m_horizon = str(m.get("horizon") or "day_ahead")
+        m_obj = str(m.get("object_id") or "") or None
+        strat = str((m.get("hyperparams") or {}).get("strategy") or m.get("model_type") or "hybrid_ridge")
+        if strat not in MODEL_STRATEGIES or strat == "weighted_ensemble":
+            strat = "hybrid_ridge"
+        try:
+            res = train_model(
+                pid,
+                m_kind,
+                m_horizon,
+                "rolling",
+                window_size=window_steps,
+                object_id=m_obj,
+                strategy=strat,
+                domain=m_domain,
+                guard_mode=eff_guard,
+            )
+            guard = res.get("guard") if isinstance(res.get("guard"), dict) else {}
+            action = str(guard.get("guard_action") or "activated")
+            if action == "kept_previous":
+                kept_cnt += 1
+            else:
+                activated_cnt += 1
+            items.append({
+                "point_id": pid,
+                "domain": m_domain,
+                "horizon": m_horizon,
+                "strategy": strat,
+                "model_id": res.get("model_id"),
+                "model_status": res.get("model_status"),
+                "polar_season_phase": res.get("polar_season_phase"),
+                "guard_action": action,
+                "previous_model_id": guard.get("previous_model_id"),
+                "previous_mae": guard.get("previous_mae"),
+                "new_mae": guard.get("new_mae"),
+                "reason": guard.get("reason"),
+            })
+        except Exception as exc:
+            failed_cnt += 1
+            items.append({
+                "point_id": pid,
+                "domain": m_domain,
+                "horizon": m_horizon,
+                "strategy": strat,
+                "guard_action": "failed",
+                "error": str(exc),
+            })
+
+    ran_at = now_iso()
+    DB.save_settings({"autoRollingLastRunAt": ran_at})
+    _HOT_CACHE.invalidate()
+    return {
+        "status": "completed",
+        "ran_at": ran_at,
+        "guard_mode": eff_guard,
+        "window_days": cfg["window_days"],
+        "total": len(items),
+        "activated": activated_cnt,
+        "kept_previous": kept_cnt,
+        "failed": failed_cnt,
+        "items": items,
+    }
+
+
 class SchedulerThread(threading.Thread):
     daemon = True
 
     def __init__(self) -> None:
         super().__init__(name="forecast-scheduler")
         self.stop_event = threading.Event()
+        self._started_at = time.monotonic()
 
     def run(self) -> None:
         while not self.stop_event.wait(15):
@@ -2315,6 +2776,19 @@ class SchedulerThread(threading.Thread):
                 for schedule in DB.list_schedules():
                     if schedule["enabled"] and schedule.get("next_run_at") and parse_dt(schedule["next_run_at"]) <= current:
                         run_schedule(schedule)
+                # 服务稳定运行超过 120 秒后按配置周期检查自动滚动更新（避免刚启动或短时单测时意外触发）
+                if time.monotonic() - self._started_at >= 120:
+                    cfg = get_auto_rolling_config()
+                    if cfg["enabled"]:
+                        last_run = cfg.get("last_run_at")
+                        is_due = False
+                        if last_run:
+                            try:
+                                is_due = parse_dt(str(last_run)) + timedelta(hours=int(cfg["interval_hours"])) <= current
+                            except Exception:
+                                is_due = True
+                        if is_due:
+                            run_auto_rolling_updates(force=False)
             except Exception as exc:
                 print(f"[scheduler] {exc}")
 
@@ -2484,13 +2958,17 @@ class Handler(BaseHTTPRequestHandler):
                     horizon = query.get("sub_horizon", ["ultrashort"])[0]
                 if horizon not in HORIZONS:
                     raise ValueError("unsupported horizon")
-                run_id, rows = latest_dispatch_rows(point_id, horizon, object_id, None)
+                run_id, raw_rows = latest_dispatch_rows(point_id, horizon, object_id, None)
+                qmap = _load_point_quantile_map(point_id, horizon)
+                rows = enrich_dispatch_rows(raw_rows, quantile_map=qmap) if qmap else raw_rows
                 fmt = query.get("format", ["json"])[0].lower()
                 if fmt == "csv":
                     cols = [
                         "timestamp", "wind_speed_mps", "temperature_c", "solar_radiation_wm2",
-                        "pv_power_kw", "wind_power_kw", "renewable_power_kw", "load_kw",
-                        "net_load_kw", "renewable_penetration_pct", "source",
+                        "pv_power_kw", "wind_power_kw", "renewable_power_kw",
+                        "renewable_p10_kw", "renewable_p90_kw",
+                        "load_kw", "load_p10_kw", "load_p90_kw",
+                        "net_load_kw", "renewable_penetration_pct", "storage_reserve_kw", "source",
                     ]
                     lines = [",".join(cols)]
                     for row in rows:
@@ -2511,6 +2989,7 @@ class Handler(BaseHTTPRequestHandler):
                         "horizon": horizon,
                         "step_minutes": 15,
                         "run_id": run_id,
+                        "quantile_calibrated": bool(qmap),
                         "summary": summarize_dispatch_series(rows),
                         "rows": rows,
                         "generated_at": now_iso(),
@@ -2651,8 +3130,12 @@ class Handler(BaseHTTPRequestHandler):
                 schedules = [s for s in DB.list_schedules() if s["enabled"]]
                 evaluations = DB.list_evaluations(limit=500)
                 self.json_response({"health": health, "latest_run": runs[0] if runs else None, "active_models": len([m for m in DB.list_models() if m["status"] == "active"]), "schedules": len(schedules), "pending_evaluations": sum(1 for item in evaluations if item["status"] == "pending"), "curtailment": curtailment_summary(), "next_schedule_at": min((s["next_run_at"] for s in schedules if s.get("next_run_at")), default=None)})
+            elif parsed.path == "/api/rolling-update/status":
+                cfg = get_auto_rolling_config()
+                recent = DB.list_model_updates(10)
+                self.json_response({"config": cfg, "recent_updates": recent, "generated_at": now_iso()})
             elif parsed.path == "/api/settings":
-                safe_settings = dict(DB.get_settings())
+                safe_settings = {**AUTO_ROLLING_DEFAULTS, **dict(DB.get_settings())}
                 if isinstance(safe_settings.get("nwpApiKeys"), dict):
                     safe_settings["nwpApiKeyStatus"] = {k: bool(str(v).strip()) for k, v in safe_settings["nwpApiKeys"].items()}
                     safe_settings.pop("nwpApiKeys", None)
@@ -2699,7 +3182,19 @@ class Handler(BaseHTTPRequestHandler):
         parsed = urllib.parse.urlparse(self.path); payload = self.read_json()
         if payload is None: return
         try:
-            if parsed.path == "/api/ensemble/compare":
+            if parsed.path == "/api/rolling-update/run":
+                point_ids = payload.get("point_ids") if isinstance(payload.get("point_ids"), list) else None
+                if not point_ids and payload.get("point_id"):
+                    point_ids = [str(payload["point_id"])]
+                res = run_auto_rolling_updates(
+                    force=bool(payload.get("force", True)),
+                    point_ids=[str(x) for x in point_ids] if point_ids else None,
+                    domain=str(payload["domain"]) if payload.get("domain") else None,
+                    horizon=str(payload["horizon"]) if payload.get("horizon") else None,
+                    guard_mode_override=str(payload["guard_mode"]) if payload.get("guard_mode") else None,
+                )
+                self.json_response(res)
+            elif parsed.path == "/api/ensemble/compare":
                 point_id = str(payload.get("point_id") or "P001")
                 horizon = str(payload.get("horizon") or "day_ahead")
                 domain = str(payload.get("domain") or "all")
@@ -2838,6 +3333,7 @@ class Handler(BaseHTTPRequestHandler):
                     point_id = obj["point_id"]
                 use_local_weather = _parse_optional_bool(payload.get("use_local_weather"))
                 req_domain = str(payload.get("domain") or "").strip().lower() or None
+                eff_guard = str(payload.get("guard_mode") or get_auto_rolling_config().get("guard_mode") or "anti_degrade")
                 result = train_model(
                     point_id,
                     str(payload.get("target_kind", "combined")),
@@ -2848,6 +3344,7 @@ class Handler(BaseHTTPRequestHandler):
                     str(payload.get("strategy", "hybrid_ridge")),
                     use_local_weather=use_local_weather,
                     domain=req_domain,
+                    guard_mode=eff_guard,
                 )
                 self.json_response(result)
             elif parsed.path == "/api/models/activate":
@@ -3084,14 +3581,27 @@ class Handler(BaseHTTPRequestHandler):
             or any(clean_path == prefix or clean_path.startswith(prefix + "/") for prefix in SPA_PREFIXES)
             or (clean_path.startswith("/web/") and clean_path.endswith(".html"))
         )
+        web_root = WEB.resolve()
         if is_spa_route:
             candidate = (WEB / "portal" / "index.html").resolve()
         elif path.startswith("/web/"):
-            candidate = (WEB / path.removeprefix("/web/")).resolve()
+            rel_part = urllib.parse.unquote(path.removeprefix("/web/")).lstrip("/")
+            candidate = (WEB / rel_part).resolve()
         else:
-            candidate = (ROOT / path.lstrip("/")).resolve()
-        if not str(candidate).startswith(str(ROOT.resolve())) or not candidate.is_file():
-            self.send_error(404); return
+            # 严禁暴露仓库根目录源码/配置/数据库文件，仅白名单允许 /web/ 下静态资源
+            self.send_error(404)
+            return
+        if not candidate.is_relative_to(web_root) or not candidate.is_file():
+            self.send_error(404)
+            return
+        st = candidate.stat()
+        etag = f'W/"{st.st_mtime_ns:x}-{st.st_size:x}"'
+        if not is_spa_route and self.headers.get("If-None-Match") == etag:
+            self.send_response(304)
+            self.send_header("ETag", etag)
+            self.send_header("Cache-Control", "no-cache")
+            self.end_headers()
+            return
         content = candidate.read_bytes()
         mime = mimetypes.guess_type(str(candidate))[0] or "application/octet-stream"
         is_text = mime.startswith("text/") or mime in ("application/javascript", "application/json", "image/svg+xml")
@@ -3101,11 +3611,12 @@ class Handler(BaseHTTPRequestHandler):
         body = gzip.compress(content, compresslevel=5) if use_gzip else content
         self.send_response(200)
         self.send_header("Content-Type", mime)
+        self.send_header("ETag", etag)
         if use_gzip:
             self.send_header("Content-Encoding", "gzip")
             self.send_header("Vary", "Accept-Encoding")
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
+        self.send_header("Cache-Control", "no-store" if is_spa_route else "no-cache")
         self.end_headers()
         self.wfile.write(body)
 

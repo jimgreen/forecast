@@ -45,6 +45,10 @@
 
   function parseIsoClockParts(ts) {
     const s = String(ts || "");
+    if (window.ForecastTime && typeof window.ForecastTime.clockParts === "function") {
+      const parts = window.ForecastTime.clockParts(s);
+      if (parts) return parts;
+    }
     const m = s.match(/^(\d{4})-(\d{2})-(\d{2})(?:[T\s](\d{2}):(\d{2}))?/);
     if (m) {
       return { y: Number(m[1]), mo: Number(m[2]), d: Number(m[3]), hh: m[4] || "00", mm: m[5] || "00" };
@@ -52,11 +56,11 @@
     const dt = new Date(s);
     if (Number.isFinite(dt.getTime())) {
       return {
-        y: dt.getFullYear(),
-        mo: dt.getMonth() + 1,
-        d: dt.getDate(),
-        hh: String(dt.getHours()).padStart(2, "0"),
-        mm: String(dt.getMinutes()).padStart(2, "0"),
+        y: dt.getUTCFullYear(),
+        mo: dt.getUTCMonth() + 1,
+        d: dt.getUTCDate(),
+        hh: String(dt.getUTCHours()).padStart(2, "0"),
+        mm: String(dt.getUTCMinutes()).padStart(2, "0"),
       };
     }
     return null;
@@ -86,9 +90,13 @@
   }
 
   function fmtShortTime(ts) {
+    if (window.ForecastTime && typeof window.ForecastTime.format === "function") {
+      return window.ForecastTime.format(ts);
+    }
     const d = new Date(ts);
     if (!Number.isFinite(d.getTime())) return String(ts || "");
-    return d.toLocaleString("zh-CN", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false });
+    const pad = (n) => String(n).padStart(2, "0");
+    return `${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())} ${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}`;
   }
 
   /**
@@ -223,8 +231,13 @@
       const tSpan = (times[times.length - 1] - t0) || 1;
       const xAt = (i) => pad.l + ((width - pad.l - pad.r) * (times[i] - t0)) / tSpan;
 
-      const computeRange = (targetSpecs, tightFlag) => {
-        const vals = rows.flatMap((r) => targetSpecs.map((s) => (r[s.key] == null || r[s.key] === "" ? NaN : Number(r[s.key])))).filter(Number.isFinite);
+      const bandOpt = options.band && options.band.lowerKey && options.band.upperKey ? options.band : null;
+      const computeRange = (targetSpecs, tightFlag, includeBand = false) => {
+        const keys = targetSpecs.map((s) => s.key);
+        if (includeBand && bandOpt) {
+          keys.push(bandOpt.lowerKey, bandOpt.upperKey);
+        }
+        const vals = rows.flatMap((r) => keys.map((k) => (r[k] == null || r[k] === "" ? NaN : Number(r[k])))).filter(Number.isFinite);
         let lo = vals.length ? Math.min(...vals) : 0;
         let hi = vals.length ? Math.max(...vals) : 1;
         if (lo > 0 && !tightFlag) lo = 0;
@@ -249,9 +262,9 @@
       let unitLabel = normalized ? "0–100% (归一化)" : (leftSpecs[0]?.unit || specs[0]?.unit || "");
       const rightUnitLabel = dualAxis ? (rightSpecs[0]?.unit || "") : "";
       if (!normalized) {
-        [minY, maxY] = computeRange(leftSpecs, Boolean(options.tightY));
+        [minY, maxY] = computeRange(leftSpecs, Boolean(options.tightY), true);
         if (dualAxis) {
-          [minR, maxR] = computeRange(rightSpecs, options.rightTightY !== false);
+          [minR, maxR] = computeRange(rightSpecs, options.rightTightY !== false, false);
         }
       }
 
@@ -321,6 +334,48 @@
       const colors = [p.c1, p.c2, p.c3, p.c4, p.c5, p.c6];
       const seriesY = [];
 
+      // 若启用 P10–P90 概率置信带，在折线底层绘制半透明分段多边形带与上下包络细虚线
+      if (bandOpt && !normalized) {
+        const bandColor = bandOpt.color || p.ok;
+        const bandSpan = (maxY - minY) || 1;
+        const yBand = (v) => pad.t + plotH * (1 - (v - minY) / bandSpan);
+        const loVals = rows.map((r) => (r[bandOpt.lowerKey] == null || r[bandOpt.lowerKey] === "" ? null : Number(r[bandOpt.lowerKey])));
+        const hiVals = rows.map((r) => (r[bandOpt.upperKey] == null || r[bandOpt.upperKey] === "" ? null : Number(r[bandOpt.upperKey])));
+        let segStart = -1;
+        for (let i = 0; i <= rows.length; i++) {
+          const validPt = i < rows.length && loVals[i] !== null && hiVals[i] !== null && Number.isFinite(loVals[i]) && Number.isFinite(hiVals[i]);
+          if (validPt) {
+            if (segStart < 0) segStart = i;
+          } else if (segStart >= 0) {
+            const len = i - segStart;
+            if (len >= 2) {
+              const upperPts = [];
+              const lowerPts = [];
+              for (let k = segStart; k < i; k++) {
+                const x = xAt(k);
+                upperPts.push([x, yBand(hiVals[k])]);
+                lowerPts.push([x, yBand(loVals[k])]);
+              }
+              const polyParts = [
+                ...upperPts.map(([x, y], idx2) => `${idx2 === 0 ? "M" : "L"} ${x.toFixed(2)} ${y.toFixed(2)}`),
+                ...lowerPts.reverse().map(([x, y]) => `L ${x.toFixed(2)} ${y.toFixed(2)}`),
+                "Z",
+              ];
+              el(svg, "path", {
+                d: polyParts.join(" "),
+                fill: bandColor,
+                "fill-opacity": bandOpt.opacity ?? 0.14,
+                style: bandOpt.opacity != null ? "" : "fill-opacity: var(--chart-band-opacity, 0.14)",
+                stroke: "none",
+              });
+              el(svg, "path", { d: buildSeriesPath(upperPts, false), fill: "none", stroke: bandColor, "stroke-width": 1, "stroke-opacity": 0.42, "stroke-dasharray": "3 3" });
+              el(svg, "path", { d: buildSeriesPath(lowerPts.reverse(), false), fill: "none", stroke: bandColor, "stroke-width": 1, "stroke-opacity": 0.42, "stroke-dasharray": "3 3" });
+            }
+            segStart = -1;
+          }
+        }
+      }
+
       specs.forEach((spec, idx) => {
         const color = spec.color || colors[idx % colors.length];
         const vals = rows.map((r) => (r[spec.key] == null || r[spec.key] === "" ? null : Number(r[spec.key])));
@@ -371,14 +426,15 @@
         };
         if (spec.dashed) pathAttrs["stroke-dasharray"] = "5 4";
         const lineNode = el(svg, "path", pathAttrs);
-        if (!spec.dashed && typeof lineNode.getTotalLength === "function") {
+        const allowAnim = options.animate !== false && !svg.dataset.chartDrawn;
+        if (allowAnim && !spec.dashed && typeof lineNode.getTotalLength === "function") {
           try {
             const totalLen = lineNode.getTotalLength();
             if (Number.isFinite(totalLen) && totalLen > 1 && totalLen < 12000) {
               lineNode.style.strokeDasharray = `${totalLen.toFixed(1)}`;
               lineNode.style.strokeDashoffset = `${totalLen.toFixed(1)}`;
               requestAnimationFrame(() => {
-                lineNode.style.transition = "stroke-dashoffset 480ms cubic-bezier(0.22, 1, 0.36, 1)";
+                lineNode.style.transition = "stroke-dashoffset 320ms cubic-bezier(0.22, 1, 0.36, 1)";
                 lineNode.style.strokeDashoffset = "0";
               });
             }
@@ -417,6 +473,15 @@
         const txt = el(tipGroup, "text", { x: 19, y, fill: p.text, "font-size": 11, "font-family": "var(--font-mono)" }, "");
         return { dot, txt };
       });
+      const tipBandRow = bandOpt
+        ? (() => {
+            const y = 30 + seriesY.length * 15;
+            const sw = el(tipGroup, "rect", { x: 8, y: y - 7.5, width: 6.5, height: 6.5, rx: 1.5, fill: bandOpt.color || p.ok, "fill-opacity": 0.45 });
+            const txt = el(tipGroup, "text", { x: 19, y, fill: p.axis, "font-size": 10.5, "font-family": "var(--font-mono)" }, "");
+            return { sw, txt };
+          })()
+        : null;
+      svg.dataset.chartDrawn = "1";
 
       let active = 0;
       const updateActive = (i, showTip = false) => {
@@ -440,12 +505,33 @@
           const raw = rows[active][s.spec.key];
           tipRows[idx].txt.textContent = `${s.spec.label}: ${fmtNum(raw, s.spec.digits ?? 2)}${s.spec.unit ? " " + s.spec.unit : ""}`;
         });
+        let hasTipBand = false;
+        if (tipBandRow && bandOpt) {
+          const lo = rows[active][bandOpt.lowerKey];
+          const hi = rows[active][bandOpt.upperKey];
+          if (lo != null && hi != null && Number.isFinite(Number(lo)) && Number.isFinite(Number(hi))) {
+            const u = bandOpt.unit ? ` ${bandOpt.unit}` : "";
+            tipBandRow.txt.textContent = `${bandOpt.label || "P10–P90"}: ${fmtNum(lo, 2)} ~ ${fmtNum(hi, 2)}${u}`;
+            tipBandRow.sw.setAttribute("opacity", "1");
+            tipBandRow.txt.setAttribute("opacity", "1");
+            hasTipBand = true;
+          } else {
+            tipBandRow.txt.textContent = "";
+            tipBandRow.sw.setAttribute("opacity", "0");
+            tipBandRow.txt.setAttribute("opacity", "0");
+          }
+        }
         const tsStr = formatReadoutTime(rows[active], xAxisMode);
         if (showTip && seriesY.length) {
           tipTitle.textContent = tsStr;
-          const maxW = Math.max(approxTextWidth(tsStr, 10.5), ...tipRows.map((r) => approxTextWidth(r.txt.textContent, 11)));
-          const boxW = Math.min(270, Math.max(146, maxW + 30));
-          const boxH = 22 + seriesY.length * 15;
+          const allWidths = [
+            approxTextWidth(tsStr, 10.5),
+            ...tipRows.map((r) => approxTextWidth(r.txt.textContent, 11)),
+          ];
+          if (hasTipBand && tipBandRow) allWidths.push(approxTextWidth(tipBandRow.txt.textContent, 10.5));
+          const maxW = Math.max(...allWidths);
+          const boxW = Math.min(320, Math.max(152, maxW + 30));
+          const boxH = 22 + (seriesY.length + (hasTipBand ? 1 : 0)) * 15;
           tipRect.setAttribute("width", boxW.toFixed(0));
           tipRect.setAttribute("height", boxH.toFixed(0));
           const tx = cx + boxW + 14 > width - pad.r ? Math.max(pad.l + 4, cx - boxW - 10) : cx + 10;
@@ -457,6 +543,14 @@
         }
         if (readoutEl) {
           const parts = specs.map((s) => `${s.label} ${fmtNum(rows[active][s.key], s.digits ?? 2)}${s.unit ? " " + s.unit : ""}`);
+          if (bandOpt) {
+            const lo = rows[active][bandOpt.lowerKey];
+            const hi = rows[active][bandOpt.upperKey];
+            if (lo != null && hi != null && Number.isFinite(Number(lo)) && Number.isFinite(Number(hi))) {
+              const u = bandOpt.unit ? ` ${bandOpt.unit}` : "";
+              parts.push(`${bandOpt.label || "P10–P90"} [${fmtNum(lo, 2)}~${fmtNum(hi, 2)}${u}]`);
+            }
+          }
           readoutEl.textContent = `${tsStr} · ${parts.join(" ｜ ")}`;
         }
       };

@@ -9,7 +9,7 @@ from typing import Mapping
 import pandas as pd
 
 from .fusion import fuse_weather
-from .model import Ridge15MinForecaster
+from .model import GBDT15MinForecaster, Ridge15MinForecaster
 from .providers import OpenMeteoProvider
 from .schema import HORIZON_STEPS, TARGET_COLUMNS, WEATHER_COLUMNS, canonicalize_columns, ensure_utc_index, make_future_index, require_columns, to_15min
 
@@ -18,7 +18,7 @@ from .schema import HORIZON_STEPS, TARGET_COLUMNS, WEATHER_COLUMNS, canonicalize
 class IntegratedForecastPipeline:
     provider: OpenMeteoProvider | None = None
     timezone: str = "Pacific/Auckland"
-    model: Ridge15MinForecaster | None = None
+    model: Ridge15MinForecaster | GBDT15MinForecaster | None = None
     history: pd.DataFrame | None = None
     capacity_limits: Mapping[str, float] = field(default_factory=dict)
 
@@ -28,6 +28,7 @@ class IntegratedForecastPipeline:
         targets: tuple[str, ...] = TARGET_COLUMNS,
         capacity_limits: Mapping[str, float] | None = None,
         exog_weather: pd.DataFrame | None = None,
+        forecaster_type: str = "ridge",
     ) -> "IntegratedForecastPipeline":
         data = to_15min(canonicalize_columns(observations), timestamp_col="timestamp", timezone=self.timezone)
         require_columns(data, [*WEATHER_COLUMNS, *targets], "observations")
@@ -42,9 +43,14 @@ class IntegratedForecastPipeline:
                 timezone=self.timezone,
                 columns=WEATHER_COLUMNS,
             )
-        self.model = Ridge15MinForecaster(targets=targets, capacity_limits=self.capacity_limits).fit(
-            data, exog_weather=exog_15
-        )
+        if forecaster_type == "gbdt_tree":
+            self.model = GBDT15MinForecaster(targets=targets, capacity_limits=self.capacity_limits).fit(
+                data, exog_weather=exog_15
+            )
+        else:
+            self.model = Ridge15MinForecaster(targets=targets, capacity_limits=self.capacity_limits).fit(
+                data, exog_weather=exog_15
+            )
         return self
 
     @classmethod
@@ -57,12 +63,19 @@ class IntegratedForecastPipeline:
         capacity_limits: Mapping[str, float] | None = None,
         timezone: str = "Pacific/Auckland",
     ) -> "IntegratedForecastPipeline":
-        """仅标准化历史上下文并直接挂载已落盘模型权重，跳过重训即可执行推理。"""
-        model = Ridge15MinForecaster.from_artifact(
-            artifact,
-            targets=targets,
-            capacity_limits=capacity_limits,
-        )
+        """仅标准化历史上下文并直接挂载已落盘模型权重（自动兼容岭回归与 GBDT），跳过重训即可执行推理。"""
+        if str(artifact.get("forecaster_class") or "") == "gbdt_tree" or "gbdt_models" in artifact:
+            model: Ridge15MinForecaster | GBDT15MinForecaster = GBDT15MinForecaster.from_artifact(
+                artifact,
+                targets=targets,
+                capacity_limits=capacity_limits,
+            )
+        else:
+            model = Ridge15MinForecaster.from_artifact(
+                artifact,
+                targets=targets,
+                capacity_limits=capacity_limits,
+            )
         data = to_15min(canonicalize_columns(observations), timestamp_col="timestamp", timezone=timezone)
         require_columns(data, [*WEATHER_COLUMNS, *model.targets], "observations")
         return cls(

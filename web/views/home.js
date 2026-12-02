@@ -15,9 +15,13 @@
 
   function fmtTs(ts) {
     if (!ts) return "—";
+    if (window.ForecastTime && typeof window.ForecastTime.format === "function") {
+      return window.ForecastTime.format(ts);
+    }
     const d = new Date(ts);
     if (!Number.isFinite(d.getTime())) return String(ts);
-    return d.toLocaleString("zh-CN", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false });
+    const pad = (n) => String(n).padStart(2, "0");
+    return `${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())} ${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}`;
   }
 
   function statusPill(st) {
@@ -60,7 +64,14 @@
     targetDate: "",
     weatherTab: "wind_speed_mps",
     renewableTab: "renewable_power_kw",
+    showBand: true,
   };
+
+  function seasonMeta(phase) {
+    if (phase === "polar_day") return { text: t("season.polar_day"), cls: "warn", title: "南极极昼高辐照季相" };
+    if (phase === "polar_night") return { text: t("season.polar_night"), cls: "accent", title: "南极极夜低辐照季相" };
+    return { text: t("season.transition"), cls: "", title: "南极昼夜交替过渡季相" };
+  }
 
   function renderStatsTableRows(list) {
     return list
@@ -128,15 +139,17 @@
         ctxControls.dataset.homeDomain = domain;
         ctxControls.innerHTML = `
           <button type="button" class="btn" id="homeJumpDbBtn" hidden title="当前日期在数据库中暂无记录，点击查看库内最新真实日期"></button>
+          <span class="pill" id="homeSeasonPill"></span>
           <span class="pill accent" id="homeDayPill"></span>
           ${domain !== "weather" ? `<span class="pill" id="homeWxChip" style="margin-right:2px"></span>` : ""}
-          <select id="homePtSel" class="ctrl" style="width:196px" aria-label="预测点位">
+          <select id="homePtSel" class="ctrl" style="width:190px" aria-label="预测点位">
             ${pts.map((pt) => `<option value="${esc(pt.id)}" ${pt.id === pointId ? "selected" : ""}>${esc(pt.id)} · ${esc(pt.name)}</option>`).join("")}
           </select>
           <div class="seg-group" id="homeDaySeg">
             <button type="button" class="seg-btn" data-hday="today">当日</button>
             <button type="button" class="seg-btn" data-hday="tomorrow">次日</button>
           </div>
+          ${domain !== "weather" ? `<button type="button" class="btn" id="homeDispatchCsvBtn" title="导出含 P10/P50/P90 与储能建议备用裕度的标准调度 CSV">${esc(t("action.dispatchCsv"))}</button>` : ""}
         `;
         document.getElementById("homeJumpDbBtn")?.addEventListener("click", (e) => {
           homeState.targetDate = e.currentTarget.dataset.dbDate || "";
@@ -154,6 +167,10 @@
             renderDomainHome(ctx);
           });
         });
+        document.getElementById("homeDispatchCsvBtn")?.addEventListener("click", () => {
+          const curPid = document.getElementById("homePtSel")?.value || state.selectedPoint || "P001";
+          window.open(`/api/dispatch-input?point_id=${encodeURIComponent(curPid)}&horizon=day_ahead&format=csv`, "_blank");
+        });
       }
       const jumpBtn = document.getElementById("homeJumpDbBtn");
       if (jumpBtn) {
@@ -164,6 +181,13 @@
         } else {
           jumpBtn.hidden = true;
         }
+      }
+      const seasonPill = document.getElementById("homeSeasonPill");
+      if (seasonPill) {
+        const sm = seasonMeta(data.polar_season_phase);
+        seasonPill.className = `pill ${sm.cls}`.trim();
+        seasonPill.textContent = sm.text;
+        seasonPill.title = sm.title;
       }
       const dayPill = document.getElementById("homeDayPill");
       if (dayPill) dayPill.textContent = dayLabel;
@@ -212,10 +236,13 @@
             <section class="panel hero-glass-panel">
               <div class="panel-head">
                 <h2 id="homeMainTitle">气象预测与实测曲线</h2>
-                <div class="seg-group" id="homeWxSeg">
-                  <button type="button" class="seg-btn ${homeState.weatherTab === "wind_speed_mps" ? "active" : ""}" data-wx="wind_speed_mps">风速</button>
-                  <button type="button" class="seg-btn ${homeState.weatherTab === "temperature_c" ? "active" : ""}" data-wx="temperature_c">气温</button>
-                  <button type="button" class="seg-btn ${homeState.weatherTab === "solar_radiation_wm2" ? "active" : ""}" data-wx="solar_radiation_wm2">太阳辐射</button>
+                <div class="panel-head-actions" style="flex-wrap:nowrap;gap:4px">
+                  <button type="button" class="chip-btn ${homeState.showBand ? "active" : ""}" id="homeBandBtn" title="显隐 P10–P90 概率置信带">P10-P90</button>
+                  <div class="seg-group" id="homeWxSeg">
+                    <button type="button" class="seg-btn ${homeState.weatherTab === "wind_speed_mps" ? "active" : ""}" data-wx="wind_speed_mps">风速</button>
+                    <button type="button" class="seg-btn ${homeState.weatherTab === "temperature_c" ? "active" : ""}" data-wx="temperature_c">气温</button>
+                    <button type="button" class="seg-btn ${homeState.weatherTab === "solar_radiation_wm2" ? "active" : ""}" data-wx="solar_radiation_wm2">太阳辐射</button>
+                  </div>
                 </div>
               </div>
               <div class="chart-wrap">
@@ -277,15 +304,30 @@
           },
         };
         const cfg = cfgMap[homeState.weatherTab] || cfgMap.wind_speed_mps;
+        const tabKey = homeState.weatherTab || "wind_speed_mps";
+        const bandColor = cfg.specs[0]?.color || p.c1;
+        const bandUnit = cfg.specs[0]?.unit || "";
+        const hasBand = Boolean(homeState.showBand && rows.some((r) => r[`${tabKey}_p10`] != null && r[`${tabKey}_p90`] != null));
         document.getElementById("homeMainTitle").textContent = cfg.title;
-        document.getElementById("homeMainLegend").innerHTML = cfg.specs
-          .map((s) => `<span class="chart-legend-item"><i class="legend-swatch" style="background:${s.color}"></i>${s.label}</span>`)
-          .join("");
+        document.getElementById("homeMainLegend").innerHTML =
+          cfg.specs.map((s) => `<span class="chart-legend-item"><i class="legend-swatch" style="background:${s.color}"></i>${s.label}</span>`).join("") +
+          (hasBand ? `<span class="chart-legend-item"><i class="legend-swatch" style="background:${bandColor};opacity:0.28"></i>P10–P90</span>` : "");
         C().renderLineChart(document.getElementById("homeMainChart"), rows, cfg.specs, {
-          width: 860, height: 320, smooth: true, tightY: cfg.tightY, xAxisMode: "day", readoutEl: document.getElementById("homeMainReadout"),
+          width: 860,
+          height: 320,
+          smooth: true,
+          tightY: cfg.tightY,
+          xAxisMode: "day",
+          band: hasBand ? { lowerKey: `${tabKey}_p10`, upperKey: `${tabKey}_p90`, color: bandColor, label: "P10–P90", unit: bandUnit } : null,
+          readoutEl: document.getElementById("homeMainReadout"),
         });
       };
       drawWx();
+      document.getElementById("homeBandBtn")?.addEventListener("click", (e) => {
+        homeState.showBand = !homeState.showBand;
+        e.currentTarget.classList.toggle("active", homeState.showBand);
+        drawWx();
+      });
       C().renderGauge(document.getElementById("homeG1"), stWind.metrics?.pass_rate ?? null, { unit: "%", label: "风速", color: p.c1 });
       C().renderGauge(document.getElementById("homeG2"), stTemp.metrics?.pass_rate ?? null, { unit: "%", label: "气温", color: p.accent });
       C().renderGauge(document.getElementById("homeG3"), stSolar.metrics?.pass_rate ?? null, { unit: "%", label: "辐射", color: p.c2 });
@@ -302,6 +344,8 @@
       const stWindP = byKey.wind_power_kw || {};
       const stPvP = byKey.pv_power_kw || {};
       const renPass = pr.renewable ?? null;
+      const resSum = data.reserve_summary || {};
+      const renCov = data.interval_coverage?.renewable_power_kw?.picp_80;
       const renStats = [stRen, stWindP, stPvP].filter((x) => x.key);
       syncSidebarHealth("renewable", snap.renewable_power_kw == null ? "—" : `${num(snap.renewable_power_kw, 1)} kW`, renPass);
 
@@ -321,19 +365,22 @@
               <div class="dmc-top"><span class="dmc-label">光伏出力</span><strong class="dmc-val" style="color:var(--chart-c2)">${num(stPvP.realtime, 1)}<small>kW</small></strong></div>
               <div class="dmc-sub"><span>峰 ${num(stPvP.max, 1)} kW · ${num(stPvP.energy_kwh, 0)} kWh</span><span>装机 ${num(activePt?.pv, 0)} kW</span></div>
             </div>
-            <div class="domain-metric-card">
-              <div class="dmc-top"><span class="dmc-label">新能源预测合格率</span><strong class="dmc-val" style="color:var(--accent)">${num(renPass, 1)}<small>%</small></strong></div>
-              <div class="dmc-sub"><span>MAE ${num(stRen.metrics?.mae, 2)} kW</span><span>RMSE ${num(stRen.metrics?.rmse, 2)} kW</span></div>
+            <div class="domain-metric-card" title="建议储能旋转备用 = (负荷 P90 - P50) + (新能源 P50 - P10)">
+              <div class="dmc-top"><span class="dmc-label">合格率 / 储能备用</span><strong class="dmc-val" style="color:var(--accent)">${num(renPass, 1)}<small>%</small></strong></div>
+              <div class="dmc-sub"><span>备用峰 ${num(resSum.peak_storage_reserve_kw, 1)} · 均 ${num(resSum.avg_storage_reserve_kw, 1)} kW</span><span>覆盖 ${renCov != null ? `${num(renCov, 1)}%` : "—"}</span></div>
             </div>
           </div>
           <div class="domain-home-body">
             <section class="panel hero-glass-panel">
               <div class="panel-head">
                 <h2 id="homeMainTitle">新能源出力预测与实测</h2>
-                <div class="seg-group" id="homeRenSeg">
-                  <button type="button" class="seg-btn ${homeState.renewableTab === "renewable_power_kw" ? "active" : ""}" data-ren="renewable_power_kw">总出力</button>
-                  <button type="button" class="seg-btn ${homeState.renewableTab === "wind_power_kw" ? "active" : ""}" data-ren="wind_power_kw">风电</button>
-                  <button type="button" class="seg-btn ${homeState.renewableTab === "pv_power_kw" ? "active" : ""}" data-ren="pv_power_kw">光伏</button>
+                <div class="panel-head-actions" style="flex-wrap:nowrap;gap:4px">
+                  <button type="button" class="chip-btn ${homeState.showBand ? "active" : ""}" id="homeBandBtn" title="显隐 P10–P90 概率置信带">P10-P90</button>
+                  <div class="seg-group" id="homeRenSeg">
+                    <button type="button" class="seg-btn ${homeState.renewableTab === "renewable_power_kw" ? "active" : ""}" data-ren="renewable_power_kw">总出力</button>
+                    <button type="button" class="seg-btn ${homeState.renewableTab === "wind_power_kw" ? "active" : ""}" data-ren="wind_power_kw">风电</button>
+                    <button type="button" class="seg-btn ${homeState.renewableTab === "pv_power_kw" ? "active" : ""}" data-ren="pv_power_kw">光伏</button>
+                  </div>
                 </div>
               </div>
               <div class="chart-wrap">
@@ -393,15 +440,28 @@
           },
         };
         const cfg = cfgMap[homeState.renewableTab] || cfgMap.renewable_power_kw;
+        const tabKey = homeState.renewableTab || "renewable_power_kw";
+        const bandColor = cfg.specs[0]?.color || p.ok;
+        const hasBand = Boolean(homeState.showBand && rows.some((r) => r[`${tabKey}_p10`] != null && r[`${tabKey}_p90`] != null));
         document.getElementById("homeMainTitle").textContent = cfg.title;
-        document.getElementById("homeMainLegend").innerHTML = cfg.specs
-          .map((s) => `<span class="chart-legend-item"><i class="legend-swatch ${s.dashed ? "dashed" : ""}" style="${s.dashed ? `color:${s.color}` : `background:${s.color}`}"></i>${s.label}</span>`)
-          .join("");
+        document.getElementById("homeMainLegend").innerHTML =
+          cfg.specs.map((s) => `<span class="chart-legend-item"><i class="legend-swatch ${s.dashed ? "dashed" : ""}" style="${s.dashed ? `color:${s.color}` : `background:${s.color}`}"></i>${s.label}</span>`).join("") +
+          (hasBand ? `<span class="chart-legend-item"><i class="legend-swatch" style="background:${bandColor};opacity:0.28"></i>P10–P90</span>` : "");
         C().renderLineChart(document.getElementById("homeMainChart"), rows, cfg.specs, {
-          width: 860, height: 320, smooth: true, xAxisMode: "day", readoutEl: document.getElementById("homeMainReadout"),
+          width: 860,
+          height: 320,
+          smooth: true,
+          xAxisMode: "day",
+          band: hasBand ? { lowerKey: `${tabKey}_p10`, upperKey: `${tabKey}_p90`, color: bandColor, label: "P10–P90", unit: "kW" } : null,
+          readoutEl: document.getElementById("homeMainReadout"),
         });
       };
       drawRen();
+      document.getElementById("homeBandBtn")?.addEventListener("click", (e) => {
+        homeState.showBand = !homeState.showBand;
+        e.currentTarget.classList.toggle("active", homeState.showBand);
+        drawRen();
+      });
       C().renderGauge(document.getElementById("homeG1"), renPass, { unit: "%", label: "新能源", color: p.ok });
       C().renderCompareBars(
         document.getElementById("homeDonut"),
@@ -423,6 +483,8 @@
       const stLoad = byKey.load_kw || {};
       const loadPass = pr.load ?? null;
       const lm = stLoad.metrics || {};
+      const resSum = data.reserve_summary || {};
+      const loadCov = data.interval_coverage?.load_kw?.picp_80;
       syncSidebarHealth("load", snap.load_kw == null ? "—" : `${num(snap.load_kw, 1)} kW`, loadPass);
 
       stage.innerHTML = `
@@ -437,27 +499,27 @@
               <div class="dmc-top"><span class="dmc-label">预测峰值 / 谷值</span><strong class="dmc-val">${num(stLoad.max, 1)} / ${num(stLoad.min, 1)}<small>kW</small></strong></div>
               <div class="dmc-sub"><span>均值 ${num(stLoad.avg, 1)} kW</span><span>峰谷差 ${num((stLoad.max || 0) - (stLoad.min || 0), 1)} kW</span></div>
             </div>
-            <div class="domain-metric-card">
-              <div class="dmc-top"><span class="dmc-label">预测日用电量</span><strong class="dmc-val" style="color:var(--chart-c1)">${num(stLoad.energy_kwh, 0)}<small>kWh</small></strong></div>
-              <div class="dmc-sub"><span>MAE ${num(lm.mae, 2)} kW</span><span>RMSE ${num(lm.rmse, 2)} kW</span></div>
+            <div class="domain-metric-card" title="建议储能旋转备用 = (负荷 P90 - P50) + (新能源 P50 - P10)">
+              <div class="dmc-top"><span class="dmc-label">建议储能备用 (峰)</span><strong class="dmc-val" style="color:var(--chart-c1)">${num(resSum.peak_storage_reserve_kw, 1)}<small>kW</small></strong></div>
+              <div class="dmc-sub"><span>均备用 ${num(resSum.avg_storage_reserve_kw, 1)} kW</span><span>用电 ${num(stLoad.energy_kwh, 0)} kWh</span></div>
             </div>
             <div class="domain-metric-card">
               <div class="dmc-top"><span class="dmc-label">负荷预测合格率</span><strong class="dmc-val" style="color:var(--ok)">${num(loadPass, 1)}<small>%</small></strong></div>
-              <div class="dmc-sub"><span>R² ${num(lm.r2, 3)}</span><span>nMAE ${num(lm.nmae, 1)}%</span></div>
+              <div class="dmc-sub"><span>MAE ${num(lm.mae, 2)} kW · R² ${num(lm.r2, 3)}</span><span>覆盖 ${loadCov != null ? `${num(loadCov, 1)}%` : "—"}</span></div>
             </div>
           </div>
           <div class="domain-home-body">
             <section class="panel hero-glass-panel">
               <div class="panel-head">
                 <h2>负荷预测 vs 实时负荷 (kW)</h2>
-                <span class="pill warn">load.db</span>
+                <div class="panel-head-actions" style="flex-wrap:nowrap;gap:4px">
+                  <button type="button" class="chip-btn ${homeState.showBand ? "active" : ""}" id="homeBandBtn" title="显隐 P10–P90 概率置信带">P10-P90</button>
+                  <span class="pill warn">load.db</span>
+                </div>
               </div>
               <div class="chart-wrap">
                 <div class="chart-legend">
-                  <div class="chart-legend-items" id="homeMainLegend">
-                    <span class="chart-legend-item"><i class="legend-swatch" style="background:var(--warn)"></i>负荷预测</span>
-                    <span class="chart-legend-item"><i class="legend-swatch" style="background:var(--ok)"></i>负荷实测</span>
-                  </div>
+                  <div class="chart-legend-items" id="homeMainLegend"></div>
                   <span class="chart-readout" id="homeMainReadout">—</span>
                 </div>
                 <svg class="chart-svg" id="homeMainChart"></svg>
@@ -485,15 +547,35 @@
         </div>
       `;
 
-      C().renderLineChart(
-        document.getElementById("homeMainChart"),
-        rows,
-        [
-          { key: "load_kw", label: "负荷预测", unit: "kW", color: p.warn, width: 2.3, area: true },
-          { key: "load_actual", label: "负荷实测", unit: "kW", color: p.ok, width: 2.2 },
-        ],
-        { width: 860, height: 320, smooth: true, xAxisMode: "day", readoutEl: document.getElementById("homeMainReadout") }
-      );
+      const drawLoad = () => {
+        const hasBand = Boolean(homeState.showBand && rows.some((r) => r.load_kw_p10 != null && r.load_kw_p90 != null));
+        document.getElementById("homeMainLegend").innerHTML =
+          `<span class="chart-legend-item"><i class="legend-swatch" style="background:var(--warn)"></i>负荷预测</span>` +
+          `<span class="chart-legend-item"><i class="legend-swatch" style="background:var(--ok)"></i>负荷实测</span>` +
+          (hasBand ? `<span class="chart-legend-item"><i class="legend-swatch" style="background:${p.warn};opacity:0.28"></i>P10–P90</span>` : "");
+        C().renderLineChart(
+          document.getElementById("homeMainChart"),
+          rows,
+          [
+            { key: "load_kw", label: "负荷预测", unit: "kW", color: p.warn, width: 2.3, area: true },
+            { key: "load_actual", label: "负荷实测", unit: "kW", color: p.ok, width: 2.2 },
+          ],
+          {
+            width: 860,
+            height: 320,
+            smooth: true,
+            xAxisMode: "day",
+            band: hasBand ? { lowerKey: "load_kw_p10", upperKey: "load_kw_p90", color: p.warn, label: "P10–P90", unit: "kW" } : null,
+            readoutEl: document.getElementById("homeMainReadout"),
+          }
+        );
+      };
+      drawLoad();
+      document.getElementById("homeBandBtn")?.addEventListener("click", (e) => {
+        homeState.showBand = !homeState.showBand;
+        e.currentTarget.classList.toggle("active", homeState.showBand);
+        drawLoad();
+      });
       C().renderGauge(document.getElementById("homeG1"), loadPass, { unit: "%", label: "负荷", color: p.ok });
       C().renderCompareBars(
         document.getElementById("homeLoadBars"),

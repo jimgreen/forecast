@@ -871,8 +871,30 @@ body.layout-resizing {
 .panel,
 .context-bar,
 .kpi-strip {
-  backdrop-filter: blur(10px);
-  -webkit-backdrop-filter: blur(10px);
+  /* 主区多面板取消大面积 backdrop-filter 模糊，显著降低低配工控机缩放/重绘 GPU 开销 */
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+
+@keyframes btnSpin {
+  to { transform: rotate(360deg); }
+}
+.btn.is-loading {
+  position: relative;
+  pointer-events: none;
+  opacity: 0.78;
+}
+.btn.is-loading::before {
+  content: "";
+  display: inline-block;
+  width: 11px;
+  height: 11px;
+  margin-right: 5px;
+  border: 1.8px solid currentColor;
+  border-right-color: transparent;
+  border-radius: 50%;
+  vertical-align: -1.5px;
+  animation: btnSpin 0.65s linear infinite;
 }
 
 .brand-icon {

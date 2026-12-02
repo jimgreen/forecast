@@ -12,6 +12,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from .model import polar_season_phase
 from .providers import MultiSourceNWPProvider
 from .storage import seed_multi_source_nwp_forecasts
 
@@ -143,10 +144,170 @@ def metric_values(
     }
 
 
-def enrich_dispatch_rows(rows: list[dict[str, object]]) -> list[dict[str, object]]:
-    """为南极考察站调度输入补算新能源合计、净负荷及新能源渗透率。"""
+NON_NEGATIVE_METRICS = {
+    "pv_power_kw",
+    "wind_power_kw",
+    "renewable_power_kw",
+    "load_kw",
+    "wind_speed_mps",
+    "solar_radiation_wm2",
+}
+
+
+def calibrate_residual_quantiles(actual: pd.Series, predicted: pd.Series) -> dict[str, float | int]:
+    """基于验证期残差（actual - predicted）计算有限样本共形修正后的 P10/P50/P90 偏移量。"""
+    aligned = pd.concat([actual, predicted], axis=1).dropna()
+    n = int(len(aligned))
+    if n < 5:
+        return {
+            "q10": 0.0,
+            "q50": 0.0,
+            "q90": 0.0,
+            "half_width": 0.0,
+            "samples": n,
+            "fallback_rel": 0.14,
+        }
+    resid = (aligned.iloc[:, 0].astype(float) - aligned.iloc[:, 1].astype(float)).to_numpy(dtype=float)
+    # 有限样本共形扩张，避免小样本区间覆盖率偏低
+    conformal_scale = min(1.35, max(1.0, (n + 1.0) / max(1.0, n - 1.0)))
+    q10 = float(np.quantile(resid, 0.10)) * conformal_scale
+    q50 = float(np.quantile(resid, 0.50))
+    q90 = float(np.quantile(resid, 0.90)) * conformal_scale
+    # 若残差严重偏态导致单侧不跨 0，用对称 MAD 下界兜底，保证 P10 <= P50 <= P90 且带宽非退化
+    abs_q80 = float(np.quantile(np.abs(resid), 0.80)) * conformal_scale
+    lo_delta = min(q10, -0.35 * abs_q80)
+    hi_delta = max(q90, 0.35 * abs_q80)
+    return {
+        "q10": round(lo_delta, 4),
+        "q50": round(q50, 4),
+        "q90": round(hi_delta, 4),
+        "half_width": round(0.5 * (hi_delta - lo_delta), 4),
+        "samples": n,
+        "fallback_rel": 0.14,
+    }
+
+
+def apply_quantile_bands(
+    predicted: pd.Series,
+    q_info: dict[str, object] | None = None,
+    *,
+    target: str | None = None,
+    lower_limit: float | None = None,
+    upper_limit: float | None = None,
+    solar_radiation: pd.Series | None = None,
+    grow_with_lead: bool = True,
+) -> tuple[pd.Series, pd.Series, pd.Series]:
+    """为 15 分钟预测序列生成满足物理边界与严格保序（P10 <= P50 <= P90）的概率分位区间。"""
+    p50 = pd.to_numeric(predicted, errors="coerce").astype(float).copy()
+    if p50.empty:
+        empty = pd.Series(dtype=float, index=p50.index)
+        return empty, empty, empty
+
+    n = len(p50)
+    lead_factor = np.linspace(0.85, 1.15, n) if (grow_with_lead and n > 1) else np.ones(n, dtype=float)
+    samples = int(q_info.get("samples", 0)) if isinstance(q_info, dict) else 0
+    if isinstance(q_info, dict) and samples >= 5:
+        lo_delta = min(0.0, float(q_info.get("q10", 0.0)))
+        hi_delta = max(0.0, float(q_info.get("q90", 0.0)))
+        p10_arr = p50.to_numpy(dtype=float) + lo_delta * lead_factor
+        p90_arr = p50.to_numpy(dtype=float) + hi_delta * lead_factor
+    else:
+        rel = float(q_info.get("fallback_rel", 0.14)) if isinstance(q_info, dict) else 0.14
+        if target == "temperature_c":
+            half = np.full(n, 1.5, dtype=float) * lead_factor
+        else:
+            floor_map = {
+                "wind_speed_mps": 0.6,
+                "solar_radiation_wm2": 12.0,
+                "pv_power_kw": 2.0,
+                "wind_power_kw": 3.0,
+                "renewable_power_kw": 4.0,
+                "load_kw": 4.0,
+            }
+            floor_val = floor_map.get(target or "", 1.0)
+            half = np.maximum(np.abs(p50.to_numpy(dtype=float)) * rel, floor_val) * lead_factor
+        p10_arr = p50.to_numpy(dtype=float) - half
+        p90_arr = p50.to_numpy(dtype=float) + half
+
+    p10 = pd.Series(p10_arr, index=p50.index, dtype=float)
+    p90 = pd.Series(p90_arr, index=p50.index, dtype=float)
+
+    eff_lower = lower_limit
+    if eff_lower is None and target in NON_NEGATIVE_METRICS:
+        eff_lower = 0.0
+    if eff_lower is not None:
+        p10 = p10.clip(lower=eff_lower)
+        p50 = p50.clip(lower=eff_lower)
+        p90 = p90.clip(lower=eff_lower)
+    if upper_limit is not None and upper_limit > 0:
+        p10 = p10.clip(upper=upper_limit)
+        p50 = p50.clip(upper=upper_limit)
+        p90 = p90.clip(upper=upper_limit)
+
+    if target == "pv_power_kw" and solar_radiation is not None and not solar_radiation.empty:
+        rad = pd.to_numeric(solar_radiation.reindex(p50.index), errors="coerce").fillna(0.0)
+        # 仅在辐照传感器存在白天有效读数时启用夜间零出力截断，避免传感器缺测误杀
+        if float(rad.max()) > 15.0:
+            night_mask = rad <= 2.0
+            p10 = p10.where(~night_mask, 0.0)
+            p50 = p50.where(~night_mask, 0.0)
+            p90 = p90.where(~night_mask, 0.0)
+
+    # 严格保证 P10 <= P50 <= P90，同时保留原 NaN 位置
+    nan_mask = p50.isna()
+    p10 = np.minimum(p10, p50)
+    p90 = np.maximum(p90, p50)
+    p10 = p10.where(~nan_mask, np.nan)
+    p90 = p90.where(~nan_mask, np.nan)
+    return p10, p50, p90
+
+
+def quantile_coverage_metrics(actual: pd.Series, p10: pd.Series, p90: pd.Series) -> dict[str, float | int | None]:
+    """计算 80% 概率置信带（P10–P90）的实测区间覆盖率（PICP）与平均区间宽度（即使实测未到位也计算预测带宽）。"""
+    band_df = pd.concat([p10, p90], axis=1).dropna()
+    width_val = round(float((band_df.iloc[:, 1].astype(float) - band_df.iloc[:, 0].astype(float)).clip(lower=0.0).mean()), 4) if not band_df.empty else None
+    frame = pd.concat([actual, p10, p90], axis=1).dropna()
+    if frame.empty:
+        return {"picp_80": None, "interval_width": width_val, "sample_count": 0}
+    y = frame.iloc[:, 0].astype(float)
+    lo = frame.iloc[:, 1].astype(float)
+    hi = frame.iloc[:, 2].astype(float)
+    covered = ((y >= lo - 1e-9) & (y <= hi + 1e-9)).mean() * 100.0
+    width = (hi - lo).clip(lower=0.0).mean()
+    return {
+        "picp_80": round(float(covered), 2),
+        "interval_width": round(float(width), 4),
+        "sample_count": int(len(frame)),
+    }
+
+
+def enrich_dispatch_rows(
+    rows: list[dict[str, object]],
+    quantile_map: dict[str, dict[str, object]] | None = None,
+) -> list[dict[str, object]]:
+    """为南极考察站调度输入补算新能源合计、净负荷、渗透率、P10/P50/P90 风险边界与储能建议备用裕度。"""
+    n = len(rows)
+    qmap = quantile_map or {}
+
+    def _band_for(val: float | None, target: str, step_idx: int) -> tuple[float | None, float | None, float | None]:
+        if val is None:
+            return None, None, None
+        lead = 0.85 + 0.30 * (step_idx / max(1, n - 1)) if n > 1 else 1.0
+        q_info = qmap.get(target)
+        if isinstance(q_info, dict) and int(q_info.get("samples", 0)) >= 5:
+            lo_delta = min(0.0, float(q_info.get("q10", 0.0))) * lead
+            hi_delta = max(0.0, float(q_info.get("q90", 0.0))) * lead
+        else:
+            rel = 0.14 if target == "renewable_power_kw" else 0.10
+            half = max(abs(val) * rel, 3.0) * lead
+            lo_delta, hi_delta = -half, half
+        p10 = max(0.0, val + lo_delta)
+        p50 = max(0.0, val)
+        p90 = max(p50, val + hi_delta)
+        return round(p10, 3), round(p50, 3), round(p90, 3)
+
     enriched: list[dict[str, object]] = []
-    for row in rows:
+    for idx, row in enumerate(rows):
         item = dict(row)
         pv = item.get("pv_power_kw")
         wind = item.get("wind_power_kw")
@@ -166,17 +327,34 @@ def enrich_dispatch_rows(rows: list[dict[str, object]]) -> list[dict[str, object
         else:
             item["net_load_kw"] = None
             item["renewable_penetration_pct"] = None
+
+        # P10/P50/P90 概率区间与储能旋转备用建议裕度：应对「负荷上冲至 P90 + 新能源下挫至 P10」
+        ren_p10, ren_p50, ren_p90 = _band_for(renewable, "renewable_power_kw", idx)
+        load_p10, load_p50, load_p90 = _band_for(load_val, "load_kw", idx)
+        item["renewable_p10_kw"] = ren_p10
+        item["renewable_p50_kw"] = ren_p50
+        item["renewable_p90_kw"] = ren_p90
+        item["load_p10_kw"] = load_p10
+        item["load_p50_kw"] = load_p50
+        item["load_p90_kw"] = load_p90
+        if load_p50 is not None or ren_p50 is not None:
+            load_up = max(0.0, (load_p90 - load_p50)) if (load_p90 is not None and load_p50 is not None) else 0.0
+            ren_down = max(0.0, (ren_p50 - ren_p10)) if (ren_p50 is not None and ren_p10 is not None) else 0.0
+            item["storage_reserve_kw"] = round(load_up + ren_down, 3)
+        else:
+            item["storage_reserve_kw"] = None
         enriched.append(item)
     return enriched
 
 
 def summarize_dispatch_series(rows: list[dict[str, object]]) -> dict[str, object]:
-    """统计指定预测曲线的峰值、均值、累计量与极地调度风险提示。"""
+    """统计指定预测曲线的峰值、均值、累计量、储能建议备用裕度与极地调度风险提示。"""
     if not rows:
         return {
             "count": 0, "first": None, "peak_pv_kw": None, "peak_wind_kw": None,
             "peak_renewable_kw": None, "peak_load_kw": None, "min_load_kw": None,
             "peak_net_load_kw": None, "avg_penetration_pct": None,
+            "peak_storage_reserve_kw": None, "avg_storage_reserve_kw": None,
             "max_wind_speed_mps": None, "min_temp_c": None, "max_solar_wm2": None,
             "renewable_kwh": None, "load_kwh": None, "alerts": [],
         }
@@ -186,6 +364,7 @@ def summarize_dispatch_series(rows: list[dict[str, object]]) -> dict[str, object
 
     pvs, winds, rens = vals("pv_power_kw"), vals("wind_power_kw"), vals("renewable_power_kw")
     loads, nets, pens = vals("load_kw"), vals("net_load_kw"), vals("renewable_penetration_pct")
+    reserves = vals("storage_reserve_kw")
     wspd, temps, solars = vals("wind_speed_mps"), vals("temperature_c"), vals("solar_radiation_wm2")
 
     alerts: list[dict[str, object]] = []
@@ -214,6 +393,8 @@ def summarize_dispatch_series(rows: list[dict[str, object]]) -> dict[str, object
         "min_load_kw": round(min(loads), 2) if loads else None,
         "peak_net_load_kw": round(max(nets), 2) if nets else None,
         "avg_penetration_pct": round(sum(pens) / len(pens), 2) if pens else None,
+        "peak_storage_reserve_kw": round(max(reserves), 2) if reserves else None,
+        "avg_storage_reserve_kw": round(sum(reserves) / len(reserves), 2) if reserves else None,
         "max_wind_speed_mps": round(max_wspd, 2) if max_wspd is not None else None,
         "min_temp_c": round(min_temp, 2) if min_temp is not None else None,
         "max_solar_wm2": round(max(solars), 1) if solars else None,
@@ -736,38 +917,55 @@ class AnalyticsService:
             s = s[~s.index.duplicated(keep="last")].sort_index()
             return s.reindex(grid)
 
-        def load_pred_series(target_pid: str, col: str) -> pd.Series:
-            # 优先取该目标日对应的日前预测，其次周前预测，最后日内预测（均严格来自数据库物理预测表）
-            merged = pd.Series(np.nan, index=grid, dtype=float)
-            for h in ("day_ahead", "week_ahead", "ultrashort", "hour_ahead"):
-                s = rows_to_series(rt.DB.query_forecasts_in_range(target_pid, col, h, start_iso, end_iso))
-                merged = merged.combine_first(s)
-            return merged
+        if hasattr(rt.DB, "query_daily_bundle"):
+            bundle = rt.DB.query_daily_bundle(pid, weather_pid, start_iso, end_iso)
+            pred_b = bundle.get("predicted", {})
+            act_b = bundle.get("actual", {})
+            p_wspd = rows_to_series(pred_b.get("wind_speed_mps", []))
+            p_temp = rows_to_series(pred_b.get("temperature_c", []))
+            p_solar = rows_to_series(pred_b.get("solar_radiation_wm2", []))
+            p_pv = rows_to_series(pred_b.get("pv_power_kw", []))
+            p_wind = rows_to_series(pred_b.get("wind_power_kw", []))
+            p_ren = rows_to_series(pred_b.get("renewable_power_kw", []))
+            p_load = rows_to_series(pred_b.get("load_kw", []))
+            a_wspd = rows_to_series(act_b.get("wind_speed_mps", []))
+            a_temp = rows_to_series(act_b.get("temperature_c", []))
+            a_solar = rows_to_series(act_b.get("solar_radiation_wm2", []))
+            a_pv = rows_to_series(act_b.get("pv_power_kw", []))
+            a_wind = rows_to_series(act_b.get("wind_power_kw", []))
+            a_ren = rows_to_series(act_b.get("renewable_power_kw", []))
+            a_load = rows_to_series(act_b.get("load_kw", []))
+        else:
+            def load_pred_series(target_pid: str, col: str) -> pd.Series:
+                merged = pd.Series(np.nan, index=grid, dtype=float)
+                for h in ("day_ahead", "week_ahead", "ultrashort", "hour_ahead"):
+                    s = rows_to_series(rt.DB.query_forecasts_in_range(target_pid, col, h, start_iso, end_iso))
+                    merged = merged.combine_first(s)
+                return merged
 
-        def load_actual_series(target_pid: str, col: str) -> pd.Series:
-            return rows_to_series(rt.DB.query_measurements_in_range(target_pid, col, start_iso, end_iso))
+            def load_actual_series(target_pid: str, col: str) -> pd.Series:
+                return rows_to_series(rt.DB.query_measurements_in_range(target_pid, col, start_iso, end_iso))
 
-        p_wspd = load_pred_series(weather_pid, "wind_speed_mps")
-        p_temp = load_pred_series(weather_pid, "temperature_c")
-        p_solar = load_pred_series(weather_pid, "solar_radiation_wm2")
-        p_pv = load_pred_series(pid, "pv_power_kw")
-        p_wind = load_pred_series(pid, "wind_power_kw")
-        p_ren = load_pred_series(pid, "renewable_power_kw")
+            p_wspd = load_pred_series(weather_pid, "wind_speed_mps")
+            p_temp = load_pred_series(weather_pid, "temperature_c")
+            p_solar = load_pred_series(weather_pid, "solar_radiation_wm2")
+            p_pv = load_pred_series(pid, "pv_power_kw")
+            p_wind = load_pred_series(pid, "wind_power_kw")
+            p_ren = load_pred_series(pid, "renewable_power_kw")
+            p_load = load_pred_series(pid, "load_kw")
+            a_wspd = load_actual_series(weather_pid, "wind_speed_mps")
+            a_temp = load_actual_series(weather_pid, "temperature_c")
+            a_solar = load_actual_series(weather_pid, "solar_radiation_wm2")
+            a_pv = load_actual_series(pid, "pv_power_kw")
+            a_wind = load_actual_series(pid, "wind_power_kw")
+            a_ren = load_actual_series(pid, "renewable_power_kw")
+            a_load = load_actual_series(pid, "load_kw")
         if p_ren.isna().all() and (p_pv.notna().any() or p_wind.notna().any()):
             p_ren = p_pv.fillna(0.0) + p_wind.fillna(0.0)
             p_ren = p_ren.where(p_pv.notna() | p_wind.notna())
-        p_load = load_pred_series(pid, "load_kw")
-
-        a_wspd = load_actual_series(weather_pid, "wind_speed_mps")
-        a_temp = load_actual_series(weather_pid, "temperature_c")
-        a_solar = load_actual_series(weather_pid, "solar_radiation_wm2")
-        a_pv = load_actual_series(pid, "pv_power_kw")
-        a_wind = load_actual_series(pid, "wind_power_kw")
-        a_ren = load_actual_series(pid, "renewable_power_kw")
         if a_ren.isna().all() and (a_pv.notna().any() or a_wind.notna().any()):
             a_ren = a_pv.fillna(0.0) + a_wind.fillna(0.0)
             a_ren = a_ren.where(a_pv.notna() | a_wind.notna())
-        a_load = load_actual_series(pid, "load_kw")
 
         def val_or_none(s: pd.Series, ts: pd.Timestamp, digits: int = 2) -> float | None:
             v = s.loc[ts]
@@ -785,29 +983,98 @@ class AnalyticsService:
             for s in (p_wspd, p_temp, p_solar, p_pv, p_wind, p_ren, p_load, a_wspd, a_temp, a_solar, a_pv, a_wind, a_ren, a_load)
         )
 
+        # 读取该点位生效模型的历史残差分位表，与当日实测残差互补，构建三域 P10–P90 概率置信带与储能备用裕度
+        model_qmap: dict[str, dict[str, object]] = {}
+        try:
+            if hasattr(rt, "_load_point_quantile_map"):
+                model_qmap.update(rt._load_point_quantile_map(pid, "day_ahead") or {})
+                if weather_pid != pid:
+                    for k, v in (rt._load_point_quantile_map(weather_pid, "day_ahead") or {}).items():
+                        model_qmap.setdefault(k, v)
+        except Exception:
+            pass
+
+        limits = rt.capacity_limits(pid, None) if hasattr(rt, "capacity_limits") else {}
+
+        def _compute_band(pred_s: pd.Series, act_s: pd.Series, key: str) -> tuple[pd.Series, pd.Series, dict[str, object]]:
+            if pred_s.isna().all():
+                nan_s = pd.Series(np.nan, index=grid, dtype=float)
+                return nan_s, nan_s, {"picp_80": None, "interval_width": None, "sample_count": 0}
+            q_live = calibrate_residual_quantiles(act_s, pred_s)
+            q_used = q_live if int(q_live.get("samples", 0)) >= 12 else (model_qmap.get(key) or q_live)
+            p10_s, _, p90_s = apply_quantile_bands(
+                pred_s,
+                q_used,
+                target=key,
+                upper_limit=limits.get(key),
+                solar_radiation=p_solar if key == "pv_power_kw" else None,
+                grow_with_lead=False,
+            )
+            cov = quantile_coverage_metrics(act_s, p10_s, p90_s)
+            return p10_s, p90_s, cov
+
+        wspd_p10, wspd_p90, cov_wspd = _compute_band(p_wspd, a_wspd, "wind_speed_mps")
+        temp_p10, temp_p90, cov_temp = _compute_band(p_temp, a_temp, "temperature_c")
+        solar_p10, solar_p90, cov_solar = _compute_band(p_solar, a_solar, "solar_radiation_wm2")
+        pv_p10, pv_p90, cov_pv = _compute_band(p_pv, a_pv, "pv_power_kw")
+        wind_p10, wind_p90, cov_wind = _compute_band(p_wind, a_wind, "wind_power_kw")
+        ren_p10, ren_p90, cov_ren = _compute_band(p_ren, a_ren, "renewable_power_kw")
+        load_p10, load_p90, cov_load = _compute_band(p_load, a_load, "load_kw")
+
         series_rows: list[dict[str, object]] = []
+        reserve_vals: list[float] = []
+        ren_down_vals: list[float] = []
+        load_up_vals: list[float] = []
         for ts in grid:
             pv_p, wd_p, rn_p, ld_p = val_or_none(p_pv, ts), val_or_none(p_wind, ts), val_or_none(p_ren, ts), val_or_none(p_load, ts)
+            rn_lo, rn_hi = val_or_none(ren_p10, ts), val_or_none(ren_p90, ts)
+            ld_lo, ld_hi = val_or_none(load_p10, ts), val_or_none(load_p90, ts)
             net_l = round(ld_p - rn_p, 2) if (ld_p is not None and rn_p is not None) else None
             pen = round(min(100.0, max(0.0, rn_p / max(ld_p, 1e-6) * 100.0)), 1) if (ld_p is not None and ld_p > 0 and rn_p is not None) else None
+            ren_down = max(0.0, rn_p - rn_lo) if (rn_p is not None and rn_lo is not None) else None
+            load_up = max(0.0, ld_hi - ld_p) if (ld_p is not None and ld_hi is not None) else None
+            if ren_down is not None or load_up is not None:
+                res_kw = round((ren_down or 0.0) + (load_up or 0.0), 2)
+                reserve_vals.append(res_kw)
+                if ren_down is not None:
+                    ren_down_vals.append(ren_down)
+                if load_up is not None:
+                    load_up_vals.append(load_up)
+            else:
+                res_kw = None
             series_rows.append({
                 "timestamp": ts.isoformat(),
                 "wind_speed_mps": val_or_none(p_wspd, ts),
+                "wind_speed_mps_p10": val_or_none(wspd_p10, ts),
+                "wind_speed_mps_p90": val_or_none(wspd_p90, ts),
                 "wind_speed_actual": val_or_none(a_wspd, ts),
                 "temperature_c": val_or_none(p_temp, ts),
+                "temperature_c_p10": val_or_none(temp_p10, ts),
+                "temperature_c_p90": val_or_none(temp_p90, ts),
                 "temperature_actual": val_or_none(a_temp, ts),
                 "solar_radiation_wm2": val_or_none(p_solar, ts, 1),
+                "solar_radiation_wm2_p10": val_or_none(solar_p10, ts, 1),
+                "solar_radiation_wm2_p90": val_or_none(solar_p90, ts, 1),
                 "solar_radiation_actual": val_or_none(a_solar, ts, 1),
                 "pv_power_kw": pv_p,
+                "pv_power_kw_p10": val_or_none(pv_p10, ts),
+                "pv_power_kw_p90": val_or_none(pv_p90, ts),
                 "pv_actual": val_or_none(a_pv, ts),
                 "wind_power_kw": wd_p,
+                "wind_power_kw_p10": val_or_none(wind_p10, ts),
+                "wind_power_kw_p90": val_or_none(wind_p90, ts),
                 "wind_actual": val_or_none(a_wind, ts),
                 "renewable_power_kw": rn_p,
+                "renewable_power_kw_p10": rn_lo,
+                "renewable_power_kw_p90": rn_hi,
                 "renewable_actual": val_or_none(a_ren, ts),
                 "load_kw": ld_p,
+                "load_kw_p10": ld_lo,
+                "load_kw_p90": ld_hi,
                 "load_actual": val_or_none(a_load, ts),
                 "net_load_kw": net_l,
                 "renewable_penetration_pct": pen,
+                "storage_reserve_kw": res_kw,
             })
 
         def stat_entry(key: str, label: str, group: str, unit: str, pred: pd.Series, act: pd.Series, is_power: bool) -> dict[str, object]:
@@ -877,6 +1144,22 @@ class AnalyticsService:
             "pass_rates": {
                 "weather": pass_w, "renewable": pass_r, "load": pass_l,
                 "overall": round(float(np.mean(valid_groups)), 1) if valid_groups else None,
+            },
+            "polar_season_phase": polar_season_phase(grid),
+            "interval_coverage": {
+                "wind_speed_mps": cov_wspd,
+                "temperature_c": cov_temp,
+                "solar_radiation_wm2": cov_solar,
+                "pv_power_kw": cov_pv,
+                "wind_power_kw": cov_wind,
+                "renewable_power_kw": cov_ren,
+                "load_kw": cov_load,
+            },
+            "reserve_summary": {
+                "peak_storage_reserve_kw": round(max(reserve_vals), 2) if reserve_vals else None,
+                "avg_storage_reserve_kw": round(float(np.mean(reserve_vals)), 2) if reserve_vals else None,
+                "peak_renewable_down_kw": round(max(ren_down_vals), 2) if ren_down_vals else None,
+                "peak_load_up_kw": round(max(load_up_vals), 2) if load_up_vals else None,
             },
             "stats": stats_list,
             "series": series_rows,
@@ -966,14 +1249,39 @@ class AnalyticsService:
         actual_source = "SQLite3 三库实测表" if actual_s.notna().any() else "数据库暂无该时段实测"
         bounds = rt.DB.get_data_date_bounds(point_id, metric)
 
+        # 为实时四线监视叠加概率分位区间（P10–P90）：优先以日内/日前曲线为中心，依据同窗实测残差做共形校准
+        band_source_name = None
+        band_center = pd.Series(dtype=float, index=grid)
+        for cand_name, cand_s in (("intraday", intra_s), ("day_ahead", day_s), ("week_ahead", week_s)):
+            if cand_s.notna().any():
+                band_source_name = cand_name
+                band_center = cand_s
+                break
+        if band_source_name is not None:
+            q_info = calibrate_residual_quantiles(actual_s, band_center)
+            p10_s, _, p90_s = apply_quantile_bands(
+                band_center,
+                q_info,
+                target=metric,
+                grow_with_lead=False,
+            )
+            cov_metrics = quantile_coverage_metrics(actual_s, p10_s, p90_s)
+        else:
+            p10_s = pd.Series(np.nan, index=grid, dtype=float)
+            p90_s = pd.Series(np.nan, index=grid, dtype=float)
+            cov_metrics = {"picp_80": None, "interval_width": None, "sample_count": 0}
+
         series_rows = []
         for idx in grid:
             a = None if pd.isna(actual_s.loc[idx]) else round(float(actual_s.loc[idx]), 3)
             w = None if pd.isna(week_s.loc[idx]) else round(float(week_s.loc[idx]), 3)
             d = None if pd.isna(day_s.loc[idx]) else round(float(day_s.loc[idx]), 3)
             u = None if pd.isna(intra_s.loc[idx]) else round(float(intra_s.loc[idx]), 3)
+            lo = None if pd.isna(p10_s.loc[idx]) else round(float(p10_s.loc[idx]), 3)
+            hi = None if pd.isna(p90_s.loc[idx]) else round(float(p90_s.loc[idx]), 3)
             series_rows.append({
                 "timestamp": idx.isoformat(), "actual": a, "week_ahead": w, "day_ahead": d, "intraday": u,
+                "p10": lo, "p90": hi,
                 "err_week": round(w - a, 3) if (a is not None and w is not None) else None,
                 "err_day": round(d - a, 3) if (a is not None and d is not None) else None,
                 "err_intraday": round(u - a, 3) if (a is not None and u is not None) else None,
@@ -1009,6 +1317,10 @@ class AnalyticsService:
                 "week_ahead": metric_values(actual_s, week_s, target=metric),
                 "day_ahead": metric_values(actual_s, day_s, target=metric),
                 "intraday": metric_values(actual_s, intra_s, target=metric),
+            },
+            "interval_coverage": {
+                "source_horizon": band_source_name,
+                **cov_metrics,
             },
             "latest": latest_row,
             "series": series_rows,

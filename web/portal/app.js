@@ -90,24 +90,119 @@
     },
   };
 
+  /* ==================== 全局统一时区管理器（UTC 默认 / 北京时间 UTC+8，消除图/表 8h 错位） ==================== */
+  const TZ_KEY = "forecast.timeZoneMode.v1";
+  const TimeMgr = (() => {
+    let mode = "utc";
+    try {
+      const saved = localStorage.getItem(TZ_KEY);
+      if (saved === "local" || saved === "utc") mode = saved;
+    } catch (_) {}
+    const pad = (n) => String(n).padStart(2, "0");
+    const getMode = () => mode;
+    const setMode = (next) => {
+      mode = next === "local" ? "local" : "utc";
+      try { localStorage.setItem(TZ_KEY, mode); } catch (_) {}
+      window.dispatchEvent(new CustomEvent("forecast:tzchange", { detail: { mode } }));
+    };
+    const toggle = () => setMode(mode === "utc" ? "local" : "utc");
+    const format = (ts, withSec = false) => {
+      if (!ts) return "—";
+      const d = new Date(ts);
+      if (!Number.isFinite(d.getTime())) return String(ts);
+      const useUtc = mode === "utc";
+      const mo = pad((useUtc ? d.getUTCMonth() : d.getMonth()) + 1);
+      const dd = pad(useUtc ? d.getUTCDate() : d.getDate());
+      const hh = pad(useUtc ? d.getUTCHours() : d.getHours());
+      const mm = pad(useUtc ? d.getUTCMinutes() : d.getMinutes());
+      if (!withSec) return `${mo}-${dd} ${hh}:${mm}`;
+      const ss = pad(useUtc ? d.getUTCSeconds() : d.getSeconds());
+      return `${hh}:${mm}:${ss} ${useUtc ? "UTC" : "UTC+8"}`;
+    };
+    const clockParts = (ts) => {
+      const s = String(ts || "");
+      const d = new Date(s);
+      if (!Number.isFinite(d.getTime())) return null;
+      const useUtc = mode === "utc";
+      return {
+        y: useUtc ? d.getUTCFullYear() : d.getFullYear(),
+        mo: (useUtc ? d.getUTCMonth() : d.getMonth()) + 1,
+        d: useUtc ? d.getUTCDate() : d.getDate(),
+        hh: pad(useUtc ? d.getUTCHours() : d.getHours()),
+        mm: pad(useUtc ? d.getUTCMinutes() : d.getMinutes()),
+      };
+    };
+    return { getMode, setMode, toggle, format, clockParts };
+  })();
+  window.ForecastTime = TimeMgr;
+
+  let routeAbortController = null;
+  let routeCleanups = [];
+
+  function runRouteCleanups() {
+    for (const fn of routeCleanups) {
+      try { fn(); } catch (_) {}
+    }
+    routeCleanups = [];
+    if (routeAbortController) {
+      try { routeAbortController.abort(); } catch (_) {}
+    }
+    routeAbortController = typeof AbortController === "function" ? new AbortController() : null;
+  }
+
+  async function parseApiResponse(resp) {
+    const text = await resp.text();
+    let data = {};
+    if (text) {
+      try {
+        data = JSON.parse(text);
+      } catch (_) {
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}: ${text.slice(0, 120)}`);
+        return { raw: text };
+      }
+    }
+    if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+    return data;
+  }
+
   const api = {
-    async get(url) {
-      const resp = await fetch(url);
-      const data = await resp.json();
-      if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
-      return data;
+    async get(url, opts = {}) {
+      const signal = opts.signal ?? (opts.noAbort ? undefined : routeAbortController?.signal);
+      const resp = await fetch(url, signal ? { signal } : undefined);
+      return parseApiResponse(resp);
     },
-    async post(url, body) {
+    async post(url, body, opts = {}) {
+      const signal = opts.signal ?? undefined;
       const resp = await fetch(url, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(body || {}),
+        ...(signal ? { signal } : {}),
       });
-      const data = await resp.json();
-      if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
-      return data;
+      return parseApiResponse(resp);
+    },
+    async del(url, opts = {}) {
+      const signal = opts.signal ?? undefined;
+      const resp = await fetch(url, {
+        method: "DELETE",
+        ...(signal ? { signal } : {}),
+      });
+      return parseApiResponse(resp);
     },
   };
+
+  async function withLoading(btn, fn) {
+    if (!btn) return fn();
+    if (btn.disabled) return undefined;
+    btn.disabled = true;
+    btn.classList.add("is-loading");
+    try {
+      return await fn();
+    } finally {
+      btn.classList.remove("is-loading");
+      btn.disabled = false;
+    }
+  }
 
   function toast(msg, type = "info") {
     const region = document.getElementById("toastRegion");
@@ -928,14 +1023,71 @@
     state.ensureDomainPoint();
   }
 
+  function syncUrlContextParams() {
+    try {
+      const url = new URL(location.href);
+      const routeId = state.currentRoute?.id || "";
+      if (state.activeDomain && routeId !== "screen" && routeId !== "settings" && routeId !== "logs") {
+        url.searchParams.set("domain", state.activeDomain);
+      } else {
+        url.searchParams.delete("domain");
+      }
+      if (state.selectedPoint && ["home", "points", "training", "monitor", "stats", "evaluation"].includes(routeId)) {
+        url.searchParams.set("point", state.selectedPoint);
+      } else {
+        url.searchParams.delete("point");
+      }
+      if (state.activeHorizon && ["training", "launch", "evaluation"].includes(routeId)) {
+        url.searchParams.set("horizon", state.activeHorizon);
+      } else {
+        url.searchParams.delete("horizon");
+      }
+      if (routeId === "evaluation" && state.evalDate) {
+        url.searchParams.set("date", state.evalDate);
+      } else {
+        url.searchParams.delete("date");
+      }
+      const nextHref = url.pathname + (url.searchParams.toString() ? `?${url.searchParams.toString()}` : "");
+      if (nextHref !== location.pathname + location.search) {
+        history.replaceState(null, "", nextHref);
+      }
+    } catch (_) {}
+  }
+
+  function hydrateContextFromUrl() {
+    try {
+      const qs = new URLSearchParams(location.search);
+      const d = qs.get("domain");
+      if (d && DOMAIN_META[d]) {
+        state.activeDomain = d;
+        try { localStorage.setItem(DOMAIN_KEY, d); } catch (_) {}
+      }
+      const pt = qs.get("point");
+      if (pt) {
+        state.selectedPoint = pt;
+        state.selectedPointByDomain[state.activeDomain] = pt;
+      }
+      const h = qs.get("horizon");
+      if (h && ["week_ahead", "day_ahead", "ultrashort"].includes(h)) {
+        state.activeHorizon = h;
+      }
+      const dt = qs.get("date");
+      if (dt && /^\d{4}-\d{2}-\d{2}$/.test(dt)) {
+        state.evalDate = dt;
+      }
+    } catch (_) {}
+  }
+
   let renderSeq = 0;
 
   async function renderCurrentRoute() {
     const seq = ++renderSeq;
+    runRouteCleanups();
     state._onContextChange = null;
     const route = R().resolveRoute(location.pathname, location.search);
     state.currentRoute = route;
     state.ensureDomainPoint();
+    syncUrlContextParams();
     document.body.dataset.route = route.routePath || route.path;
     document.body.dataset.pageId = route.id;
     document.body.classList.toggle("view-home", route.id === "home" || route.id === "screen");
@@ -959,7 +1111,19 @@
       confirmDanger,
       openPointModal,
       openScheduleModal,
-      setContextChangeHandler: (fn) => { if (seq === renderSeq) state._onContextChange = fn; },
+      withLoading,
+      syncUrl: syncUrlContextParams,
+      onCleanup: (fn) => {
+        if (typeof fn === "function" && seq === renderSeq) routeCleanups.push(fn);
+      },
+      setContextChangeHandler: (fn) => {
+        if (seq === renderSeq) {
+          state._onContextChange = () => {
+            syncUrlContextParams();
+            return fn();
+          };
+        }
+      },
       isStale: () => seq !== renderSeq,
     };
 
@@ -1000,6 +1164,7 @@
         await window.ForecastEvalAdminViews.renderLogsPage(ctx);
       }
     } catch (err) {
+      if (err && err.name === "AbortError") return;
       if (seq === renderSeq) toast(err.message || "页面加载失败", "error");
     }
   }
@@ -1167,7 +1332,7 @@
     const el = document.getElementById("connStatus");
     if (!el) return;
     try {
-      const res = await api.get("/api/health");
+      const res = await api.get("/api/health", { noAbort: true });
       if (res.status !== "ok") throw new Error("unhealthy");
       el.textContent = t("ui.connected");
       el.classList.add("ok");
@@ -1182,8 +1347,13 @@
   function startClock() {
     const el = document.getElementById("liveClock");
     if (!el) return;
-    const tick = () => { el.textContent = new Date().toLocaleTimeString("zh-CN", { hour12: false }); };
+    const tick = () => { el.textContent = TimeMgr.format(new Date().toISOString(), true); };
     tick();
+    el.addEventListener("click", () => {
+      TimeMgr.toggle();
+      tick();
+      toast(`时间基准已切换为 ${TimeMgr.getMode() === "utc" ? "UTC 协调世界时" : "北京时间 (UTC+8)"}`, "ok");
+    });
     setInterval(tick, 1000);
   }
 
@@ -1216,8 +1386,34 @@
           return;
         }
       }
+      // Alt + 1/2/3 快速切换 气象 / 新能源 / 负荷 三域
+      if (!inInput && e.altKey && !e.ctrlKey && !e.metaKey) {
+        if (e.key === "1") { e.preventDefault(); switchDomain("weather"); return; }
+        if (e.key === "2") { e.preventDefault(); switchDomain("renewable"); return; }
+        if (e.key === "3") { e.preventDefault(); switchDomain("load"); return; }
+      }
       if (inInput || e.ctrlKey || e.metaKey || e.altKey) return;
-      if (e.key.toLowerCase() === "b") toggleSidebarVisibility();
+      const k = e.key.toLowerCase();
+      if (k === "b") { toggleSidebarVisibility(); return; }
+      if (k === "/") {
+        const searchInp = document.querySelector('#viewStage input[type="search"]');
+        if (searchInp) { e.preventDefault(); searchInp.focus(); searchInp.select?.(); }
+        return;
+      }
+      if (k === "r") {
+        e.preventDefault();
+        renderCurrentRoute();
+        return;
+      }
+      if (e.key === "[" || e.key === "]") {
+        const stepId = e.key === "["
+          ? ["#ctxEvalDatePrev", "#monStepPrevBtn", "#scrDatePrev"]
+          : ["#ctxEvalDateNext", "#monStepNextBtn", "#scrDateNext"];
+        for (const sel of stepId) {
+          const btn = document.querySelector(sel);
+          if (btn && !btn.hidden && !btn.disabled) { e.preventDefault(); btn.click(); return; }
+        }
+      }
     });
   }
 
@@ -1264,8 +1460,9 @@
       });
     }
     document.querySelector(".workbench-brand")?.addEventListener("click", (e) => { e.preventDefault(); navigate("/screen"); });
-    window.addEventListener("popstate", () => renderCurrentRoute());
-    window.addEventListener("forecast:themechange", () => { if (state.currentRoute) renderCurrentRoute(); });
+    window.addEventListener("popstate", () => { hydrateContextFromUrl(); renderCurrentRoute(); });
+    // 图表与组件已全量绑定 CSS Design Tokens，切主题 0ms 实时生效，无需重拉后端 API 引发闪烁
+    window.addEventListener("forecast:tzchange", () => { if (state.currentRoute) renderCurrentRoute(); });
     window.addEventListener("forecast:langchange", () => {
       if (state.currentRoute) {
         renderSidebar(state.currentRoute, true);
@@ -1274,6 +1471,7 @@
       }
     });
 
+    hydrateContextFromUrl();
     startClock();
     await checkHealth();
     setInterval(() => { if (!document.hidden) checkHealth(); }, 15000);

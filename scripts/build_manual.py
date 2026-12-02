@@ -120,7 +120,7 @@ ARCH_SVG = """
     <text x="260" y="197" text-anchor="middle">本地微气象校准想开就开</text>
 
     <rect x="360" y="128" width="188" height="80" rx="6" fill="#fff" stroke="#99f6e4"/>
-    <text x="454" y="147" text-anchor="middle" font-weight="700" fill="#0f766e">4 套算法 + 加权集成</text>
+    <text x="454" y="147" text-anchor="middle" font-weight="700" fill="#0f766e">5 套算法(含GBDT) + P10/50/90</text>
     <text x="454" y="165" text-anchor="middle">混合特征岭回归 / 物理基线</text>
     <text x="454" y="181" text-anchor="middle">周期相似日 / 分段非线性增强</text>
     <text x="454" y="197" text-anchor="middle">24 维特征 · 训练期防偷看答案</text>
@@ -180,7 +180,7 @@ def build_html() -> str:
     fig_launch = _embed_img("manual_07_launch.png", "图 5-7", "算法启动（/launch）：左边勾点位，上面选周前/日前/日内点「▶ 启动预测」；下面管定时计划，也能行内直接点「执行」马上跑一次。")
     fig_monitor = _embed_img("manual_08_monitor.png", "图 5-8", "预测监视（/realtime-monitor）：把实时值和日内、日前、周前三条预测线画在一张图上，右下角直接看三尺度误差有没有越来越小。")
     fig_stats = _embed_img("manual_09_stats.png", "图 5-9", "周期统计（/stats）：按日、按月、按年汇总发电量、用电量和平均偏差，方便写运行月报。")
-    fig_eval = _embed_img("manual_10_evaluation.png", "图 5-10", "精度评价（/evaluation）：4 套算法同场比误差，新能源支持切「光伏 / 风电」，气象支持切「校准开关 + 三要素」，调好权重直接「★ 发布集成」。")
+    fig_eval = _embed_img("manual_10_evaluation.png", "图 5-10", "精度评价（/evaluation）：5 套算法（含 GBDT 梯度提升树）同场比误差，主图支持一键显隐 P10–P90 概率置信带并显示 80% 区间覆盖率，新能源支持切「光伏 / 风电」，气象支持切「校准开关 + 三要素」，调好权重直接「★ 发布集成」。")
     fig_settings = _embed_img("manual_11_settings.png", "图 5-11", "数据仓与设置（/settings）：集中改全站默认参数，下面直接看各气象站 1/RMSE² 自动定权结果和本地测站清单，右边盯紧三个库的数据条数。")
     fig_logs = _embed_img("manual_12_logs.png", "图 5-12", "运行日志（/logs）：上面三张图看成功率和跑得最多的点位，下面按域、点位、状态一键筛查每次预测用了哪个模型文件。")
 
@@ -339,8 +339,8 @@ def build_html() -> str:
     tut6_steps = "".join([
         _step_card(
             "步骤 1 / 4",
-            "在「精度评价」先看光伏 4 套算法的对比和散点图",
-            "<p>切到<strong>「新能源预测」</strong> → 进<strong>「精度评价」</strong> → 选 <code>P001</code> 并跳到 <code>2025-04-07</code>，点击左上角<strong><code>光伏</code></strong>按钮。左边看 4 套算法虚线与绿色加权集成实线的走势，左下看散点图是否紧贴 <code>y = x</code> 对角线，右边核对每个算法的 MAE、RMSE 和 R²。</p>",
+            "在「精度评价」先看光伏 5 套算法的对比、置信带和散点图",
+            "<p>切到<strong>「新能源预测」</strong> → 进<strong>「精度评价」</strong> → 选 <code>P001</code> 并跳到 <code>2025-04-07</code>，点击左上角<strong><code>光伏</code></strong>按钮。左边看 5 套算法虚线、绿色加权集成实线以及半透明 <code>P10–P90</code> 概率置信带的走势，顶部核对 80% 覆盖率，左下看散点图是否紧贴 <code>y = x</code> 对角线，右边核对每个算法的 MAE、RMSE 和 R²。</p>",
             "tut_6_1_eval_ren_pv.png",
             "图 6-18",
             "新能源精度评价 · 光伏视图：单点多目标自动出现「光伏 / 风电」切换，所有图表和指标表同步刷新。",
@@ -922,7 +922,7 @@ def build_html() -> str:
           margin-bottom: 4mm;
         }}
         @top-right {{
-          content: "v3.2 · A4 标准印刷版";
+          content: "v3.3 · A4 标准印刷版";
           font-family: "Consolas", "Microsoft YaHei", monospace;
           font-size: 8.5pt;
           color: #64748b;
@@ -1034,7 +1034,7 @@ def build_html() -> str:
         <li><a href="#ch3">3. 预测是怎么算出来的</a>
           <ul class="toc-sub">
             <li><a href="#sec3-1">3.1 模型看哪些信息（24 维特征）</a></li>
-            <li><a href="#sec3-2">3.2 4 套算法与加权集成</a></li>
+            <li><a href="#sec3-2">3.2 5 套算法（含 GBDT）与概率区间</a></li>
             <li><a href="#sec3-3">3.3 气象防偷看与微气象校准</a></li>
             <li><a href="#sec3-4">3.4 五个天气源怎么比武定权</a></li>
             <li><a href="#sec3-5">3.5 发电和负荷必须守的硬规矩</a></li>
@@ -1084,7 +1084,7 @@ def build_html() -> str:
           </p>
           <div class="doc-cover-divider"></div>
           <div class="doc-meta-grid">
-            <div class="doc-meta-card"><span>软件版本</span><strong>v3.2 (Schema v9)</strong></div>
+            <div class="doc-meta-card"><span>软件版本</span><strong>v3.4 (Schema v9)</strong></div>
             <div class="doc-meta-card"><span>标准版式</span><strong>ISO A4 纵向 (210×297mm)</strong></div>
             <div class="doc-meta-card"><span>时间分辨率</span><strong>15 分钟 (96 点/天)</strong></div>
             <div class="doc-meta-card"><span>高清图解</span><strong>33 幅实景操作截图</strong></div>
@@ -1120,7 +1120,7 @@ def build_html() -> str:
             <a class="ptoc-ch" href="#ch3">第 3 章 预测是怎么算出来的</a>
             <ul class="ptoc-subs">
               <li><a href="#sec3-1">3.1 24 维极地特征详解</a></li>
-              <li><a href="#sec3-2">3.2 4 套算法与多模型加权集成</a></li>
+              <li><a href="#sec3-2">3.2 5 套算法（含 GBDT）、概率区间与自动滚动更新</a></li>
               <li><a href="#sec3-3">3.3 气象防偷看与微气象校准开关</a></li>
               <li><a href="#sec3-4">3.4 五个天气源比武定权与脏数熔断</a></li>
               <li><a href="#sec3-5">3.5 发电和负荷的 5 条物理硬规矩</a></li>
@@ -1229,8 +1229,8 @@ def build_html() -> str:
           <p>支持全局默认、单站开关、单次训练/启动/评价临时覆写三层控制。实测在 <code>P008</code> 上开启校准后风速 MAE 从 <code>0.392</code> 降到 <code>0.095 m/s</code>；探头检修时一键关闭即可零风险切回纯 NWP。</p>
         </div>
         <div class="feature-card">
-          <h4>4. 懂极地物理规律，不乱报越限和“夜光”</h4>
-          <p>特征里直接塞进极地采暖温差、风寒热损和风速立方项；全 4 套算法统一强制夜间零辐照光伏归零（同时带辐射传感器离线守卫，不误杀缺测历史）；限电历史自动上包络去污；风/光/荷全部有容量硬顶。</p>
+          <h4>4. 懂极地物理规律，跨季自适且给出风险边界</h4>
+          <p>特征里直接塞进极地采暖温差、风寒热损、风速立方与极昼/极夜赤纬项；全 5 套算法（含 GBDT 梯度提升树）统一强制夜间零辐照光伏归零与容量硬顶；输出 <code>P10/P50/P90</code> 概率置信带及储能建议备用裕度；后台定时滚动更新带防退化守卫。</p>
         </div>
         <div class="feature-card">
           <h4>5. 离线单机可跑，直通 RTDB 实时库</h4>
@@ -1275,18 +1275,23 @@ def build_html() -> str:
         </tbody>
       </table>
 
-      <h3 id="sec3-2">3.2 4 套算法与多模型加权集成</h3>
-      <p>没有哪一套算法能在所有点位、所有天气下都拿第一，所以软件内置了 4 套风格不同的模型，外加一套把它们合起来的加权集成：</p>
+      <h3 id="sec3-2">3.2 5 套算法（含 GBDT）、概率区间与自动滚动更新</h3>
+      <p>没有哪一套算法能在所有点位、所有天气下都拿第一，所以软件内置了 5 套风格互补的算法（含 27 维极昼/极夜跨季特征的梯度提升树），外加多模型加权集成与共形分位置信带：</p>
       <table>
         <thead><tr><th>算法名称</th><th>代码标识</th><th>人话讲原理</th><th>什么时候用它最合适</th></tr></thead>
         <tbody>
-          <tr><td><strong>混合特征岭回归</strong></td><td class="mono">hybrid_ridge</td><td>主力基础模型，把上面 24 个特征带 L2 正则化一起算，抗干扰稳得住。</td><td>绝大多数风电、光伏、负荷和气象点位都能直接当主力。</td></tr>
+          <tr><td><strong>混合特征岭回归</strong></td><td class="mono">hybrid_ridge</td><td>主力基础模型，把 24 维极地特征带 L2 正则化一起算，轻快稳定、抗干扰强。</td><td>绝大多数风电、光伏、负荷和气象点位都能直接当主力。</td></tr>
           <tr><td><strong>物理基线岭回归</strong></td><td class="mono">ridge_baseline</td><td>在主力模型算完后再做 3 点（45 分钟）平滑，把锯齿毛刺磨圆。</td><td>出日前、周前调度计划曲线时，曲线更平滑好执行。</td></tr>
           <tr><td><strong>周期相似日加权</strong></td><td class="mono">seasonal_persistence</td><td>65% 听“历史每天同一刻的平均值”，35% 听岭回归动态调整。</td><td>生活区、食堂、主机这类作息非常规律的负荷点效果极好。</td></tr>
-          <tr><td><strong>气象分段非线性增强</strong></td><td class="mono">nonlinear_boost</td><td>在岭回归基础上按历史均值偏离做温和的<strong>零均值物理微调</strong>：风速低于切入自动压低、寒潮突发降温时多补 4h 热惯性采暖增量（严格限幅，不会像老版本那样把负荷白白抬高 20%）。</td><td>风速大起大落、寒潮突然降温或阵风较强的场景。</td></tr>
-          <tr><td><strong>多模型加权平均集成</strong></td><td class="mono">weighted_ensemble</td><td>让上面 4 套模型在验证集上真刀真枪比一遍，谁 RMSE 小就多给谁权重，合成一条最稳的线。</td><td>精度评价完准备正式发给调度用时，优先发布它。</td></tr>
+          <tr><td><strong>气象分段非线性增强</strong></td><td class="mono">nonlinear_boost</td><td>在岭回归基础上按历史均值偏离做温和的<strong>零均值物理微调</strong>：风速低于切入自动压低、寒潮突发降温时多补 4h 热惯性采暖增量（严格限幅，不会把负荷白白抬高）。</td><td>风速大起大落、寒潮突然降温或阵风较强的场景。</td></tr>
+          <tr><td><strong>梯度提升树 (GBDT)</strong></td><td class="mono">gbdt_tree</td><td>在 24 维特征基础上新增 <strong>3 维极昼/极夜太阳赤纬与晴空指数（共 27 维）</strong>，自动检测 LightGBM，无外置依赖时无缝运行内置纯 NumPy 梯度提升回归树，树结构明文 JSON 落盘免重训推理。</td><td>跨季节非线性规律强、风/光高阶耦合明显且积累了较充足历史样本的点位。</td></tr>
+          <tr><td><strong>多模型加权平均集成</strong></td><td class="mono">weighted_ensemble</td><td>让上面 5 套模型在验证集上真刀真枪比一遍，谁归一化 RMSE 小就多给谁权重，合成一条最稳的线，并同步产出 <code>P10/P50/P90</code> 置信带。</td><td>精度评价完准备正式发给调度用时，优先发布它。</td></tr>
         </tbody>
       </table>
+      <ul>
+        <li><strong>概率分位区间（P10 / P50 / P90）与储能建议备用：</strong>基于验证期残差做有限样本共形校准，给每步预测套上严格保序（<code>P10 ≤ P50 ≤ P90</code>）、严守夜间光伏归零和装机上限的 80% 置信带；调度直出接口（<code>/api/dispatch-input</code>）同步算出每 15 分钟的建议储能旋转备用裕度 <code>storage_reserve_kw = (负荷 P90 - 负荷 P50) + (新能源 P50 - 新能源 P10)</code>，直接给 EMS 留足抗波动安全边界。</li>
+        <li><strong>定时自动滚动更新 + 防退化守卫：</strong>后台排班线程按配置周期（每 24h / 3 天 / 7 天）和滚动窗口（14 / 30 / 90 天）自动重训激活模型，并标注极昼/极夜/过渡季季相。若开启「防退化守卫」，只有新模型验证 MAE 未劣于旧模型超 5%（或新样本增长 ≥ 96 点）才自动切新版，否则自动保留旧生效模型并在日志标为 <code>防退化保旧</code>。</li>
+      </ul>
 
       <h3 id="sec3-3">3.3 气象防“偷看答案”与本地微气象可选校准</h3>
       <ul>
@@ -1306,7 +1311,7 @@ def build_html() -> str:
 
       <h3 id="sec3-5">3.5 发电和负荷必须守的 5 条物理硬规矩</h3>
       <ol>
-        <li><strong>半夜没太阳，光伏必须归零：</strong>只要输入气象里白天有正常光照（峰值 &gt; 15 W/m²），凡是辐射 ≤ 5 W/m² 的夜间时段，全部 4 套算法和在线兜底的光伏出力统统置 0；同时带了“传感器离线守卫”——如果整段历史辐射传感器坏了全是 0，不乱清零，保留模型学到的昼夜曲线。</li>
+        <li><strong>半夜没太阳，光伏必须归零：</strong>只要输入气象里白天有正常光照（峰值 &gt; 15 W/m²），凡是辐射 ≤ 5 W/m² 的夜间时段，全部 5 套算法、P10–P90 区间上下界和在线兜底的光伏出力统统置 0；同时带了“传感器离线守卫”——如果整段历史辐射传感器坏了全是 0，不乱清零，保留模型学到的昼夜曲线。</li>
         <li><strong>不准超装机、不准超额定负荷：</strong>风电、光伏、负荷三类容量全部做上限封顶。比如额定 65 kW 的供暖制淡主机 <code>P007</code>，算出来的负荷绝不会冲出 65 kW。</li>
         <li><strong>纯点位绝不串库：</strong>纯风电（<code>P002/P004</code>）只训风电、只写 <code>renewgen.db</code>；纯光伏（<code>P005</code>）只训光伏；纯负荷（<code>P003/P006/P007</code>）只训负荷、只写 <code>load.db</code>。</li>
         <li><strong>没历史数据的新点位，冷启动按装机缩放：</strong>刚建好的点位还凑不够 64 条实测时，系统会借用演示基线并按新点位实际装机/额定负荷等比缩放，同时清零无关列，保证新点位第一天就能合理出数。</li>
@@ -1331,19 +1336,20 @@ def build_html() -> str:
       <!-- ==================== 第 5 章 ==================== -->
       <h2 id="ch5">5. 网页每个页面怎么用（全模块图解）</h2>
 
-      <h3 id="sec5-0">5.0 顶栏和侧边栏怎么顺手用</h3>
+      <h3 id="sec5-0">5.0 顶栏、侧边栏与高频快捷键</h3>
       <ul>
-        <li><strong>顶栏右边：</strong>带了<strong>「说明书」</strong>下拉按钮（点开就能在线看、下 HTML、下 PDF）、刷新按钮、<strong>14 套主题 + 中/英/俄三语</strong>切换、全屏和电子钟。</li>
-        <li><strong>左侧导航栏：</strong>按键盘 <code>B</code> 能一键藏起或拉出；点 <code>«</code> 缩成窄图标条把屏幕全让给图表；拖侧栏右边缘能随便调宽（双击还原默认宽度）；选「悬浮」模式后点完自动收起。</li>
+        <li><strong>顶栏右边：</strong>带了<strong>「说明书」</strong>下拉按钮（在线看、下 HTML、下 PDF）、刷新按钮、<strong>14 套主题零请求瞬切 + 中/英/俄三语</strong>切换、全屏和电子钟。<strong>点击电子钟可一键切换 <code>UTC</code> / <code>北京时间 (UTC+8)</code></strong>，全站曲线横轴与数据表时刻同步转换，消除 8 小时错位。</li>
+        <li><strong>左侧导航栏：</strong>按键盘 <code>B</code> 一键藏起或拉出；点 <code>«</code> 缩成窄图标条把屏幕全让给图表；拖侧栏右边缘自由调宽（双击还原默认宽度）；选「悬浮」模式后点完自动收起。</li>
+        <li><strong>URL 现场记忆与高频快捷键：</strong>切换业务域、点位、日期和尺度会自动写入浏览器地址栏（<code>domain/point/date/horizon</code>），刷新或复制链接分享都不丢现场；日常值班可直接用键盘 <code>/</code> 聚焦搜索、<code>R</code> 刷新当前页、<code>Alt+1/2/3</code> 切气象/新能源/负荷三域、<code>[</code> / <code>]</code> 翻前一日或后一日。</li>
         <li><strong>主区最上面一行：</strong>左边永远是<strong>「气象预测 / 新能源预测 / 负荷预测」</strong>三个业务域切换，点哪个域，下面的点位、模型、曲线和分库就全部切成哪个域，绝不混在一起。</li>
       </ul>
 
       <h3 id="sec5-1">5.1 全景大屏（<code>/screen</code>）</h3>
-      <p>值班室大屏幕常驻页。一屏汇总全站源荷总曲线、光伏/风电/负荷峰值、极地风速曲线、三尺度合格率仪表盘，以及三个数据库里最新的调度运行流水。点上面任意小卡片都能直接跳进对应明细页。</p>
+      <p>值班室大屏幕常驻页。顶栏一屏汇总全站装机、当日发电/负荷峰值、<strong>储能备用(峰)</strong>与三尺度合格率；主图头部带当前<strong>南极季相胶囊</strong>与<strong><code>P10-90</code></strong>置信带开关，并支持<strong><code>源荷 / 风光 / 备用 / 气象</code></strong>四个视角一键切换（切到「备用」可直接查看每 15 分钟建议储能旋转备用裕度曲线 <code>storage_reserve_kw</code>）；下方同步展示三尺度合格率仪表盘与三个数据库里最新的调度运行流水，点任意卡片均可直达对应明细页。</p>
       {fig_screen}
 
       <h3 id="sec5-2">5.2 预测总览（<code>/home</code>）</h3>
-      <p>单域驾驶舱，专门看当前选中业务域（气象、新能源或负荷）今天和明天的 15 分钟预测曲线。气象域看风速、气温、辐射；新能源域看风光出力；负荷域看用电峰谷。支持切换今日/次日或指定历史日期。</p>
+      <p>单域驾驶舱，专门看当前选中业务域（气象、新能源或负荷）今天和明天的 15 分钟预测曲线。顶栏实时显示当前日期的南极季相（<code>极昼 / 极夜 / 过渡季</code>）与<strong><code>调度 CSV</code></strong>直出入口；三域主图均带<strong><code>P10-P90</code></strong>置信带一键开关；新能源与负荷域摘要卡同步给出建议储能旋转备用裕度（峰/均 kW）与 80% 区间覆盖率。</p>
       {fig_home}
 
       <h3 id="sec5-3">5.3 点位定义（<code>/points</code>）</h3>
@@ -1357,15 +1363,15 @@ def build_html() -> str:
       {fig_pts_ren}
 
       <h3 id="sec5-4">5.4 模型训练（<code>/training</code>）</h3>
-      <p>左边选点位，上面挑算法策略（4 选 1）和训练窗天数（14 / 30 / 90 天，按每天 96 个 15 分钟点准确换算），气象域还能单次覆写微气象校准开关，点<strong><code>▶ 训练并落盘</code></strong>即可。左表看每个落盘 JSON 模型的特性徽标、MAE 和生效状态，随时点「设为生效」「滚动更新」或「删除」（带二次确认弹窗）；右表记录每次训练的域、模型和样本数。</p>
+      <p>左边选点位，上面挑算法策略（5 选 1，含 <strong>梯度提升树 GBDT</strong>）和训练窗天数（14 / 30 / 90 天，按每天 96 个 15 分钟点准确换算），气象域还能单次覆写微气象校准开关，点<strong><code>▶ 训练并落盘</code></strong>即可；旁边提供<strong><code>↻ 一键滚动更新</code></strong>，按全局滚动窗口和防退化守卫直接重训当前点位生效模型（训练和滚动等慢操作自带旋转加载态防重复点击）。顶栏实时显示当前自动滚动状态，台账头部可一键直达「滚动策略」或「滚动审计 →」查看防退化保旧记录；左表直接列出每个落盘 JSON 模型的特性徽标（含 <code>GBDT</code> 与 <code>极昼/极夜/过渡季</code> 季相）、MAE、<strong><code>80%覆盖</code></strong>列与生效状态；右表记录每次训练的域、模型和样本数。</p>
       {fig_training}
 
       <h3 id="sec5-5">5.5 算法启动（<code>/launch</code>）</h3>
-      <p>手动算一次和管定时自动算都在这里。左边多选树可以整组勾选，每个点位后面写清了现在挂的是哪个生效模型；上面选周前 7d / 日前 24h / 日内 4h 点<strong><code>▶ 启动预测</code></strong>就行，也可以下拉挑某个历史模型版本重跑对比。左下管自动定时任务（点行内「执行」马上跑一次、点「停用/启用」切开关），右下看近期执行记录，遇到失败记录点行内「重试」直接重跑。</p>
+      <p>手动算一次和管定时自动算都在这里。左边多选树可以整组勾选，每个点位后面写清了现在挂的是哪个生效模型（含 <code>GBDT</code> 标识）；上面选周前 7d / 日前 24h / 日内 4h 点<strong><code>▶ 启动预测</code></strong>就行，也可以下拉挑某个历史模型版本（附季相标签）重跑对比；新能源/负荷域工具栏带<strong><code>调度 CSV</code></strong>一键下载含 <code>P10/P50/P90</code> 与储能备用的标准调度文件。左下管自动定时任务，右下看近期执行记录并支持失败「重试」。</p>
       {fig_launch}
 
       <h3 id="sec5-6">5.6 预测监视（<code>/realtime-monitor</code>）</h3>
-      <p>用来盯紧单点预测到底漂没漂。左上把实时值和日内、日前、周前四条线叠在一张图上，可以点按钮单看其中几条；左上变量下拉会按点位装机自动裁剪（纯风电只出风电，纯光伏只出光伏）；支持按当日、当月、当年翻页，没数据时自动亮出「库内最新」主按钮一键跳转；右下误差矩阵直接给出三尺度的 MAE、RMSE、BIAS、R² 和合格率，点「导出 CSV」直接带走表格。</p>
+      <p>用来盯紧单点预测到底漂没漂。顶栏 KPI 条同步显示<strong>覆盖率</strong>指标；左上把实时值和日内、日前、周前四条线叠在一张图上，右上角芯片可按需单看曲线，并带<strong><code>P10-P90</code></strong>芯片一键叠加半透明概率置信带（鼠标悬停十字准星浮窗同步读出 <code>P10–P90</code> 区间）；左上变量下拉会按点位装机自动裁剪（纯风电只出风电，纯光伏只出光伏）；支持按当日、当月、当年翻页，没数据时自动亮出「库内最新」主按钮一键跳转；右下误差矩阵标题同步透出当前预测带宽（如 <code>误差矩阵 (kW · 带宽 8.00)</code>）并给出三尺度的 MAE、RMSE、BIAS、R² 和合格率，点「导出 CSV」直接带走含 P10/P90 的完整明细。</p>
       {fig_monitor}
 
       <h3 id="sec5-7">5.7 周期统计（<code>/stats</code>）</h3>
@@ -1373,15 +1379,15 @@ def build_html() -> str:
       {fig_stats}
 
       <h3 id="sec5-8">5.8 精度评价（<code>/evaluation</code>）</h3>
-      <p>横向对比 4 套算法谁最准、调权重发集成的地方。气象域支持「校准开关 + 风速/气温/辐射」切换，新能源多目标点支持「光伏 / 风电」切换；右边误差表能直接在权重列里改数，点「自动定权」「应用」或「★ 发布集成」；左下看预测 vs 实测散点图和正负残差；右下查历史评价记录，点「重评」「监视」或「刷新待评」。</p>
+      <p>横向对比 5 套算法（含 GBDT 梯度提升树）谁最准、调权重发集成的地方。顶部 KPI 条精简为 5 项单行齐平（含 <strong>80% 覆盖率</strong>）；主图带<strong><code>P10-P90</code></strong>开关实时显隐概率置信带，鼠标移动时浮窗同步展示 <code>P10–P90</code> 区间；气象域支持「校准开关 + 风速/气温/辐射」切换，新能源多目标点支持「光伏 / 风电」切换；右侧「误差与权重」头部带当前<strong>极地季相胶囊</strong>，集成行直接标出半带宽（<code>±...</code>），并支持直接改权重、点「自动定权」「应用」或「★ 发布集成」；左下看预测 vs 实测散点图和正负残差；右下查历史评价记录，点「重评」「监视」或「刷新待评」。</p>
       {fig_eval}
 
       <h3 id="sec5-9">5.9 数据仓与设置（<code>/settings</code>）</h3>
-      <p>管全局默认规矩和盯三库健康状态。上面改全局微气象校准开关、融合窗口、未知限电去污门槛和默认策略；左下方两张全宽表直接看各气象站的 <code>1/RMSE²</code> 自动定权结果（点「赛马 →」直达）以及本地微气象站接入清单；右边看三个 SQLite 文件的磁盘路径、RTDB Native 状态、Schema 版本和 7 张核心表的实时条数。</p>
+      <p>管全局默认规矩和盯三库健康状态。上面改全局微气象校准开关、融合窗口、未知限电去污门槛、默认策略以及<strong>定时自动滚动更新</strong>（总开关、更新周期 24h/3d/7d、滚动窗口 14/30/90 天、防退化守卫开关），面板右上角可直接点<strong><code>↻ 立即全站滚动</code></strong>或<strong><code>滚动审计 →</code></strong>直达日志页核查守卫结果；左下方两张全宽表直接看各气象站的 <code>1/RMSE²</code> 自动定权结果以及本地微气象站接入清单；右边看三个 SQLite 文件路径、RTDB Native 状态、Schema 版本和 7 张核心表的实时条数。</p>
       {fig_settings}
 
       <h3 id="sec5-10">5.10 运行日志（<code>/logs</code>）</h3>
-      <p>出问题查账、做运维审计的地方。上面三张小图一眼看成功率、周前/日前/日内各自跑了多少次、哪些点跑得最勤；下面分「预测运行」「模型训练」「滚动修正」「弃电事件」4 个标签，工具栏一行塞进了「域 / 点位 / 状态 / 导出 CSV」四个控件，直接查到每次运行到底调用了哪个磁盘模型文件。</p>
+      <p>出问题查账、做运维审计的地方。上面三张小图一眼看成功率、周前/日前/日内各自跑了多少次、哪些点跑得最勤；下面分「预测运行」「模型训练」「滚动修正」「弃电事件」4 个标签，工具栏一行塞进了「域 / 点位 / 状态 / 导出 CSV」四个控件。「预测运行」可直查每次调用的磁盘模型，「滚动修正」清晰标出每次自动/手动重训的算法、季相、守卫结果（<code>已切新版</code> 或 <code>防退化保旧</code>）以及新旧版本 MAE 对比。</p>
       {fig_logs}
 
       <!-- ==================== 第 6 章 ==================== -->
@@ -1466,7 +1472,7 @@ def build_html() -> str:
           <span class="tutorial-tag">4 步 · 集成发布与系统对接</span>
         </div>
         <div class="tutorial-intro">
-          <strong>什么场景会用到：</strong>单模型各有千秋时，把 4 套模型按最优权重合成一条正式曲线发布入库，在日志里查清来龙去脉，并交给下游 EMS 调度程序直接拉走。
+          <strong>什么场景会用到：</strong>单模型各有千秋时，把 5 套模型（含 GBDT）按最优权重合成一条正式曲线和 P10–P90 置信带发布入库，在日志里查清来龙去脉，并交给下游 EMS 调度程序直接拉走（同时拿到储能建议备用裕度）。
         </div>
         <div class="tutorial-steps-wrap">{tut6_steps}</div>
         <div class="tutorial-result">
@@ -1485,6 +1491,8 @@ def build_html() -> str:
           <tr><td><strong>nMAE%</strong></td><td class="mono">MAE / 参考量级 × 100%</td><td>换成百分比方便跨点位比。气象项内置了物理底限，避免 0°C 或半夜 0 辐射把百分比除爆。</td></tr>
           <tr><td><strong>R²</strong></td><td class="mono">1 - 残差平方和/总波动</td><td>越接近 1 说明曲线走势贴得越紧（0.9 以上非常优秀）。</td></tr>
           <tr><td><strong>合格率 (%)</strong></td><td class="mono">落在容差内的点数占比</td><td>调度考核最直接的数字。气象按实用容差判合格：风速 <code>±1.5 m/s</code>、气温 <code>±2.0°C</code>、辐射 <code>±50 W/m²</code>。</td></tr>
+          <tr><td><strong>80% 覆盖率 (PICP)</strong></td><td class="mono">实测落在 [P10, P90] 内的占比</td><td>检验概率置信带准不准：理论理想值在 80% 附近，过低说明区间偏窄、风险低估，过高说明过于保守。</td></tr>
+          <tr><td><strong>储能建议备用 (kW)</strong></td><td class="mono">(负荷P90-P50) + (新能源P50-P10)</td><td>调度接口同步提供的旋转备用裕度，同时兜底“负荷意外上冲 + 风光意外掉出力”两头风险。</td></tr>
         </tbody>
       </table>
       <p>另外，纯风电点评价时系统只算风电、绝不把全 0 的光伏列掺进去拉低均误差；已确认限电的时段统一按理论可用功率对账。</p>
@@ -1528,8 +1536,8 @@ def build_html() -> str:
           <tr><td>点位与设备</td><td class="mono">GET|POST /api/points<br>DELETE /api/points/&lt;id&gt;<br>GET /api/model-devices</td><td>按 <code>domain / scope_level</code> 筛点位；查站区设备清单</td></tr>
           <tr><td>天气源与微气象校准</td><td class="mono">POST /api/nwp-fetch<br>GET /api/nwp-compare<br>POST /api/nwp-weights/auto<br>POST /api/micro-weather/config</td><td>拉最新 5 源 NWP、查赛马对比、按要素 <code>1/RMSE²</code> 自动定权、改单点微气象校准开关</td></tr>
           <tr><td>实测数据写入</td><td class="mono">POST /api/weather-observations<br>POST /api/nwp-forecasts<br>POST /api/energy-measurements</td><td>批量写入微气象、NWP 或风光/负荷实测（支持 <code>rows</code> 数组）</td></tr>
-          <tr><td>训练与模型管理</td><td class="mono">POST /api/train<br>POST /api/model-update<br>GET /api/models<br>POST /api/models/activate</td><td>支持 <code>point_id / target_kind / domain / horizon / strategy / window_size / use_local_weather</code></td></tr>
-          <tr><td>启动预测与供调度</td><td class="mono">POST /api/run<br>POST /api/run/retry<br>GET /api/dispatch-input</td><td>手动/API 触发预测（支持指定 <code>model_id</code> 与 <code>domain</code>）；EMS 拉取 JSON/CSV 调度曲线</td></tr>
+          <tr><td>训练与滚动更新</td><td class="mono">POST /api/train<br>POST /api/model-update<br>GET /api/rolling-update/status<br>POST /api/rolling-update/run</td><td>离线训练（含 <code>gbdt_tree</code>）、单点滚动重训、查全站自动滚动策略状态或一键触发带防退化守卫的滚动更新</td></tr>
+          <tr><td>启动预测与供调度</td><td class="mono">POST /api/run<br>POST /api/run/retry<br>GET /api/dispatch-input</td><td>手动/API 触发预测（支持指定 <code>model_id</code> 与 <code>domain</code>）；EMS 拉取含 <code>P10/P50/P90</code> 与 <code>storage_reserve_kw</code> 的 JSON/CSV 调度曲线</td></tr>
           <tr><td>监视统计与评价</td><td class="mono">GET /api/realtime-monitor<br>GET /api/period-stats<br>POST /api/ensemble/compare<br>POST /api/evaluate-pending</td><td>四线监视、日/月/年统计、多模型对比定权发布集成、批量补评历史运行</td></tr>
           <tr><td>说明书在线与下载</td><td class="mono">GET /docs/manual<br>GET /api/manual/download?format=html|pdf</td><td>在线阅读本手册，或以附件方式下载离线 HTML / 印刷版 PDF</td></tr>
         </tbody>
@@ -1567,19 +1575,20 @@ python scripts/build_manual.py</code></pre>
       <h3>11.1 已经扎实落地的核心成果</h3>
       <ul>
         <li><strong>三大专业域全部打通且边界干净：</strong>气象、新能源、负荷从数据库分仓、模型注册表、预测计算到网页操作台全部彻底解耦。纯新能源点、纯负荷点零跨库串写，混合站 <code>P001</code> 两域模型各自独立生效，互不踩脚。</li>
-        <li><strong>把几个最隐蔽的算法坑一次性填平了：</strong>彻底消除了气象训练的同刻数据泄露；重构了 <code>nonlinear_boost</code> 消除了极地低温负荷双倍增益正偏（实测 MAE 从 <code>10.79 kW</code> 压回到 <code>0.94 kW</code>）；补齐了负荷额定容量上限与全 4 套算法的夜间零辐照光伏归零；实现了 5 路 NWP 分要素自动定权、离群熔断和本地微气象三层可选校准。</li>
-        <li><strong>人机界面与运维体验一步到位：</strong>全站 10 个模块全部按高密度工控台打磨，支持 14 套主题、三语切换、曲线鼠标拖拽编辑、日志按域/模型追溯，并把图文说明书直接挂到网站顶栏，支持随时在线看或打包下载 HTML/PDF。</li>
-        <li><strong>测试兜底让人放心改代码：</strong>配套了 53 项自动化单元测试与端到端回归测试（覆盖气象、新能源、负荷、分库隔离、RTDB 互通、模型落盘与网页接口），每次改完跑一遍几十秒就知道有没有回归。</li>
+        <li><strong>5 套算法（含 GBDT 梯度提升树）与跨季自适全面落地：</strong>除 4 套岭回归与物理增强策略外，正式引入含 27 维极昼/极夜跨季特征的 <code>gbdt_tree</code>（自动检测 LightGBM，无重依赖时无缝运行内置纯 NumPy 梯度提升回归树并明文 JSON 落盘）；彻底消除了气象同刻泄露与低温负荷双倍正偏，全 5 套算法严格遵守夜间光伏归零与装机容量封顶。</li>
+        <li><strong>概率区间预测与定时滚动防退化一次配齐：</strong>验证残差共形校准输出 <code>P10/P50/P90</code> 概率置信带、80% 区间覆盖率与每步储能建议旋转备用裕度（<code>storage_reserve_kw</code>），并接入精度评价、实时监视图表与调度直出 API；后台排班支持按 24h/3d/7d 自动滚动重训，自带防退化守卫，新版本误差劣化超 5% 自动保旧并留痕审计。</li>
+        <li><strong>高性能工程底座与安全加固：</strong>后端全面启用 SQLite 线程局部长连接复用、三库 6 张时序表标准化时间表达式索引、<code>query_daily_bundle()</code> 6 条 SQL 批量合并查库与静态资源 <code>ETag 304</code> 缓存；静态目录采用严格白名单阻断源码越权访问，后台自动/手动滚动重训加装 <code>_ROLLING_LOCK</code> 并发防重入锁。</li>
+        <li><strong>人机界面与测试兜底双保障：</strong>全站 10 个模块按高密度工控台打磨，支持 14 套主题零请求瞬切、中/英/俄三语切换、UTC/北京时间一键切换、URL 现场记忆、值班快捷键、曲线拖拽编辑与 A4 版图文说明书在线/离线双格式下载；配套 58 项全量自动化单元测试与端到端回归测试，每次改动跑一遍即可确保零回归。</li>
       </ul>
-      <h3>11.2 现场上线最关键的前提与下一步建议</h3>
+      <h3>11.2 现场上线最关键的前提与日常运维建议</h3>
       <ul>
-        <li><strong>尽快把各点位真实 SAMP 实时数据接进来：</strong>目前演示库里只有 <code>P001</code> 和气象站 <code>P008/P009</code> 存了较完整的历史实测，<code>P002~P007</code> 仍靠冷启动按装机缩放跑。现场一旦把每台风机、光伏阵列和负荷支路的真实 15 分钟实测陆续灌进对应分库，精度评价、自动定权和滚动更新的威力会立刻成倍发挥出来。</li>
-        <li><strong>持续积累跨季节样本（极昼 / 极夜）：</strong>随着南极春、夏、秋、冬完整周期的实测入库，建议结合定时「滚动更新」机制，让模型自动适应极昼满发和极夜低辐射的季节切换。</li>
-        <li><strong>后续演进方向：</strong>当前岭回归 + 物理残差微调已经做到轻快、透明、可解释、零重依赖；未来在现场积累满数月以上高质量实测后，可依托现有的模型 JSON/策略插件架构，平滑引入梯度提升树（LightGBM）或概率分位区间预测（P10/P50/P90），给储能备用容量决策提供更细的风险边界。</li>
+        <li><strong>尽快把各点位真实 SAMP 实时数据接进来：</strong>目前演示库里只有 <code>P001</code> 和气象站 <code>P008/P009</code> 存了较完整的历史实测，<code>P002~P007</code> 仍靠冷启动按装机缩放跑。现场一旦把每台风机、光伏阵列和负荷支路的真实 15 分钟实测陆续灌进对应分库，GBDT 树模型、自动定权和共形置信带的精度优势会立刻成倍发挥出来。</li>
+        <li><strong>持续保持自动滚动更新与防退化守卫开启：</strong>随着南极春、夏、秋、冬完整周期的实测入库，在「数据仓与设置」保持自动滚动更新（推荐 24h / 30 天窗口）和「防退化守卫」开启，模型会在极昼满发与极夜低辐射切换期平滑演进，同时避免单日脏数据污染线上生效版本。</li>
+        <li><strong>把 <code>storage_reserve_kw</code> 接入下游 EMS 备用计划：</strong>储能能量管理系统在拉取 <code>/api/dispatch-input</code> 时，建议同时读取点预测（P50）与建议旋转备用（<code>storage_reserve_kw</code>），在极端下降风或光伏云遮骤降时段提前预留充放电空间。</li>
       </ul>
 
       <footer class="doc-footer">
-        <span>南极考察站高比例新能源预测平台 · 软件使用与技术说明书（v3.2）</span>
+        <span>南极考察站高比例新能源预测平台 · 软件使用与技术说明书（v3.4）</span>
         <span>在线阅读：<code>/docs/manual</code> · 离线下载：<code>/api/manual/download?format=html|pdf</code></span>
       </footer>
     </main>

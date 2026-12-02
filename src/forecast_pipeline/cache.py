@@ -17,12 +17,17 @@ class PipelineCache:
         self.pending = {}
         self.lock = Lock()
 
-    def get(self, history, targets, capacity_limits, scope):
+    def get(self, history, targets, capacity_limits, scope, forecaster_type: str = "ridge"):
         columns = list(dict.fromkeys((*WEATHER_COLUMNS, *targets)))
         # Backfills and corrections anywhere in history must invalidate the model.
         hashes = pd.util.hash_pandas_object(history[columns].sort_index(), index=True)
-        key = (scope, sha256(hashes.to_numpy().tobytes()).digest(), tuple(targets),
-               tuple(sorted(capacity_limits.items())))
+        key = (
+            scope,
+            str(forecaster_type or "ridge"),
+            sha256(hashes.to_numpy().tobytes()).digest(),
+            tuple(targets),
+            tuple(sorted(capacity_limits.items())),
+        )
         with self.lock:
             if key in self.entries:
                 self.entries.move_to_end(key)
@@ -33,7 +38,12 @@ class PipelineCache:
             return future.result()
         try:
             # Different objects can fit concurrently; identical requests share work.
-            pipeline = IntegratedForecastPipeline().fit(history, targets=targets, capacity_limits=capacity_limits)
+            pipeline = IntegratedForecastPipeline().fit(
+                history,
+                targets=targets,
+                capacity_limits=capacity_limits,
+                forecaster_type=str(forecaster_type or "ridge"),
+            )
             with self.lock:
                 self.entries[key] = pipeline
                 while len(self.entries) > self.maxsize:

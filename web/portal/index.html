@@ -28,7 +28,7 @@
 
   <!-- 南极秦岭站氛围融合底幕 -->
   <div class="cockpit-backdrop" id="cockpitBackdrop" aria-hidden="true">
-    <img class="cockpit-bg-img" src="/web/assets/qinling-hero.jpg" alt="" draggable="false">
+    <img class="cockpit-bg-img" src="/web/assets/qinling-hero.jpg" alt="" draggable="false" loading="lazy" decoding="async">
     <div class="cockpit-vignette"></div>
     <div class="cockpit-grid-overlay"></div>
   </div>
@@ -67,7 +67,7 @@
       <div class="manual-menu-wrap">
         <button type="button" class="manual-menu-btn" id="manualMenuBtn" aria-expanded="false" aria-controls="manualPopover" title="软件说明书（在线阅读 / 下载 HTML / 下载 PDF）">
           <svg class="ui-nav-icon" viewBox="0 0 24 24"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>
-          <span>说明书</span>
+          <span data-i18n="ui.manual">说明书</span>
         </button>
       </div>
       <button type="button" class="icon-btn" id="globalRefreshBtn" data-i18n-title="ui.refresh" title="刷新" aria-label="刷新">
@@ -82,22 +82,22 @@
           <svg class="ui-nav-icon" viewBox="0 0 24 24"><path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3"/></svg>
         </button>
       </div>
-      <span id="liveClock" class="live-clock">--:--:--</span>
+      <button type="button" id="liveClock" class="live-clock" title="点击切换时间基准（UTC 协调世界时 / 北京时间 UTC+8）" style="background:transparent;border:none;cursor:pointer;padding:2px 4px">--:--:-- UTC</button>
     </div>
   </header>
 
   <!-- 软件说明书快捷浮层（脱离顶栏防 overflow 裁切） -->
   <div class="manual-popover" id="manualPopover" role="menu" hidden>
     <a class="manual-pop-item" href="/docs/manual" target="_blank" rel="noopener" role="menuitem">
-      <span class="manual-pop-title">在线阅读说明书</span>
-      <span class="manual-pop-tag">新窗口</span>
+      <span class="manual-pop-title" data-i18n="ui.manual.online">在线阅读说明书</span>
+      <span class="manual-pop-tag">HTML</span>
     </a>
     <a class="manual-pop-item" href="/api/manual/download?format=html" download role="menuitem">
-      <span class="manual-pop-title">下载 HTML 离线版</span>
+      <span class="manual-pop-title" data-i18n="ui.manual.html">下载 HTML 离线版</span>
       <span class="manual-pop-tag accent">.html</span>
     </a>
     <a class="manual-pop-item" href="/api/manual/download?format=pdf" download role="menuitem">
-      <span class="manual-pop-title">下载 PDF 印刷版</span>
+      <span class="manual-pop-title" data-i18n="ui.manual.pdf">下载 PDF 印刷版</span>
       <span class="manual-pop-tag ok">.pdf</span>
     </a>
   </div>

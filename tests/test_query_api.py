@@ -117,16 +117,19 @@ def test_overview_dispatch_input_and_weighted_ensemble_api(api):
     assert ov['data_sources']['nwp_total'] >= 4
     assert ov['data_sources']['micro_station_count'] >= 2
 
-    # 2. 调度标准输入直出接口（JSON 与 CSV）
+    # 2. 调度标准输入直出接口（JSON 与 CSV，含 P10/P50/P90 与储能建议备用裕度）
     di = json.load(urlopen(api + '/api/dispatch-input?horizon=day_ahead&point_id=P001'))
     assert di['horizon'] == 'day_ahead'
     assert len(di['rows']) == 96
     assert 'renewable_power_kw' in di['rows'][0]
     assert 'net_load_kw' in di['rows'][0]
+    assert 'storage_reserve_kw' in di['rows'][0]
+    assert 'renewable_p10_kw' in di['rows'][0] and 'renewable_p90_kw' in di['rows'][0]
     csv_body = urlopen(api + '/api/dispatch-input?horizon=day_ahead&point_id=P001&format=csv').read().decode('utf-8-sig')
     assert 'renewable_power_kw' in csv_body.splitlines()[0]
+    assert 'storage_reserve_kw' in csv_body.splitlines()[0]
 
-    # 3. 同预测点多模型对比与加权平均融合发布
+    # 3. 同预测点多模型对比与加权平均融合发布（5 套算法含 GBDT）
     req = Request(
         api + '/api/ensemble/compare',
         data=json.dumps({
@@ -140,7 +143,8 @@ def test_overview_dispatch_input_and_weighted_ensemble_api(api):
         method='POST',
     )
     ens = json.load(urlopen(req))
-    assert len(ens['models']) == 4
+    assert len(ens['models']) == 5
+    assert any(m['strategy'] == 'gbdt_tree' for m in ens['models'])
     assert abs(sum(ens['weights'].values()) - 1.0) < 0.02
     assert ens['published_run_id'].startswith('ENS-')
     assert len(ens['ensemble']['series']) == 96
@@ -417,7 +421,7 @@ def test_ensemble_tables_persistence_and_empty_date_strictness(api):
     real_res = json.load(urlopen(req_real))
     assert real_res['has_data'] is True
     assert real_res['target_date'] == '2025-04-06'
-    assert len(real_res['models']) == 4
+    assert len(real_res['models']) == 5
     assert real_res['ensemble']['metrics']['pass_rate'] is not None
 
     # 3. 验证评价记录接口支持 date 参数精确按日筛选

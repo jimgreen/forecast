@@ -47,7 +47,7 @@
     targetValue: "",
     errMetric: "mae",
     bottomMode: "err_lines",
-    visibleLines: { actual: true, intraday: true, day_ahead: true, week_ahead: true },
+    visibleLines: { actual: true, intraday: true, day_ahead: true, week_ahead: true, band: true },
     autoRefresh: false,
     timer: null,
   };
@@ -247,12 +247,19 @@
       if (monOverlayWeather) {
         specs.push({ key: "polar_wind", label: "极地风速", unit: "m/s", color: p.c4, width: 1.8, dashed: true });
       }
+      const showScrBand = !monOverlayWeather && rows.some((r) => r.p10 != null && r.p90 != null);
       const leg = document.getElementById("monScrLegend");
       if (leg) {
-        leg.innerHTML = specs.map((s) => `<span class="chart-legend-item"><i class="legend-swatch ${s.dashed ? "dashed" : ""}" style="${s.dashed ? `color:${s.color}` : `background:${s.color}`}"></i>${esc(s.label)}</span>`).join("");
+        leg.innerHTML =
+          specs.map((s) => `<span class="chart-legend-item"><i class="legend-swatch ${s.dashed ? "dashed" : ""}" style="${s.dashed ? `color:${s.color}` : `background:${s.color}`}"></i>${esc(s.label)}</span>`).join("") +
+          (showScrBand ? `<span class="chart-legend-item"><i class="legend-swatch" style="background:${p.c1};opacity:0.28"></i>P10–P90</span>` : "");
       }
       C().renderLineChart(document.getElementById("monScrFourChart"), rows, specs, {
-        width: 900, height: 245, normalize: monOverlayWeather, readoutEl: document.getElementById("monScrReadout"),
+        width: 900,
+        height: 245,
+        normalize: monOverlayWeather,
+        band: showScrBand ? { lowerKey: "p10", upperKey: "p90", color: p.c1, label: "P10–P90", unit } : null,
+        readoutEl: document.getElementById("monScrReadout"),
       });
     }
     drawMonScrChart();
@@ -377,6 +384,7 @@
                   <button type="button" class="chip-btn ${monitorState.visibleLines.intraday ? "active" : ""}" data-line="intraday">日内</button>
                   <button type="button" class="chip-btn ${monitorState.visibleLines.day_ahead ? "active" : ""}" data-line="day_ahead">日前</button>
                   <button type="button" class="chip-btn ${monitorState.visibleLines.week_ahead ? "active" : ""}" data-line="week_ahead">周前</button>
+                  <button type="button" class="chip-btn ${monitorState.visibleLines.band ? "active" : ""}" data-line="band" title="显隐 P10–P90 概率置信带">P10-P90</button>
                 </div>
               </div>
               <div class="chart-wrap">
@@ -503,16 +511,20 @@
         { key: "week_ahead", label: "周前预测", unit, color: p.c5, width: 1.6, dashed: true },
       ];
       const activeSpecs = allLineSpecs.filter((s) => monitorState.visibleLines[s.key]);
+      const showBand = Boolean(monitorState.visibleLines.band && rows.some((r) => r.p10 != null && r.p90 != null));
       const fourLeg = document.getElementById("monFourLegend");
       if (fourLeg) {
-        fourLeg.innerHTML = activeSpecs
-          .map((s) => `<span class="chart-legend-item"><i class="legend-swatch ${s.dashed ? "dashed" : ""}" style="${s.dashed ? `color:${s.color}` : `background:${s.color}`}"></i>${s.label}</span>`)
-          .join("");
+        fourLeg.innerHTML =
+          activeSpecs
+            .map((s) => `<span class="chart-legend-item"><i class="legend-swatch ${s.dashed ? "dashed" : ""}" style="${s.dashed ? `color:${s.color}` : `background:${s.color}`}"></i>${s.label}</span>`)
+            .join("") +
+          (showBand ? `<span class="chart-legend-item"><i class="legend-swatch" style="background:${p.c1};opacity:0.28"></i>P10–P90</span>` : "");
       }
       C().renderLineChart(document.getElementById("monFourChart"), rows, activeSpecs, {
         width: 920,
         height: 255,
         xAxisMode: gran,
+        band: showBand ? { lowerKey: "p10", upperKey: "p90", color: p.c1, label: "P10–P90", unit } : null,
         readoutEl: document.getElementById("monFourReadout"),
       });
 
@@ -599,18 +611,29 @@
       const latest = data.latest || {};
       const periodText = formatPeriodText(gran, monitorState.targetValue);
 
+      const covPicp = data.interval_coverage?.picp_80;
       U().renderKpiStrip([
         { label: "实时值", value: num(latest.actual, 2), unit: curUnit, tone: "ok" },
-        { label: "日内/日前/周前", value: `${num(latest.intraday, 1)}/${num(latest.day_ahead, 1)}/${num(latest.week_ahead, 1)}`, unit: curUnit },
         { label: "日内 MAE", value: num(mI.mae, 2), unit: curUnit, tone: "ok" },
         { label: "日前 MAE", value: num(mD.mae, 2), unit: curUnit },
         { label: "合格率", value: mI.pass_rate != null ? `${num(mI.pass_rate, 1)}%` : "—", tone: "ok" },
+        { label: t("metric.coverage"), value: covPicp != null ? `${num(covPicp, 1)}%` : "—", tone: "accent" },
       ]);
 
       const fourTitle = document.getElementById("monFourTitle");
       if (fourTitle) fourTitle.textContent = `${pt?.id || pointId} · 四线监视 (${periodText})`;
       const matTitle = document.getElementById("monMatrixTitle");
-      if (matTitle) matTitle.textContent = `误差矩阵 (${curUnit || "无量纲"})`;
+      const covObj = data.interval_coverage || {};
+      const srcHorLbl = covObj.source_horizon === "intraday" ? "日内" : covObj.source_horizon === "day_ahead" ? "日前" : covObj.source_horizon === "week_ahead" ? "周前" : "";
+      if (matTitle) {
+        const bwTxt = covObj.interval_width != null ? ` · 带宽 ${num(covObj.interval_width, 2)}` : "";
+        matTitle.textContent = `误差矩阵 (${curUnit || "无量纲"}${bwTxt})`;
+        matTitle.title = srcHorLbl ? `P10–P90 置信带基准尺度：${srcHorLbl} · 80% 覆盖率 ${covObj.picp_80 != null ? `${num(covObj.picp_80, 1)}%` : "—"}` : "";
+      }
+      const bandChip = stage.querySelector('#monLineToggleChips [data-line="band"]');
+      if (bandChip && srcHorLbl) {
+        bandChip.title = `显隐 P10–P90 概率置信带（基准：${srcHorLbl}${covObj.picp_80 != null ? ` · 覆盖 ${num(covObj.picp_80, 1)}%` : ""}${covObj.interval_width != null ? ` · 均宽 ${num(covObj.interval_width, 2)} ${curUnit}` : ""}）`;
+      }
       const dropPill = document.getElementById("monRmseDropPill");
       if (dropPill) dropPill.textContent = `RMSE 降幅 ${mW.rmse && mI.rmse ? `${num((1 - mI.rmse / mW.rmse) * 100, 1)}%` : "—"}`;
 
@@ -694,7 +717,9 @@
       btn.addEventListener("click", () => {
         const k = btn.dataset.line;
         monitorState.visibleLines[k] = !monitorState.visibleLines[k];
-        if (!Object.values(monitorState.visibleLines).some(Boolean)) monitorState.visibleLines[k] = true;
+        if (k !== "band" && !["actual", "intraday", "day_ahead", "week_ahead"].some((x) => monitorState.visibleLines[x])) {
+          monitorState.visibleLines[k] = true;
+        }
         btn.classList.toggle("active", monitorState.visibleLines[k]);
         drawCharts();
       });
@@ -727,8 +752,14 @@
         if (state.currentRoute?.id === "monitor" && !document.hidden) refreshMonitorData();
       }, 15000);
     }
+    ctx.onCleanup?.(() => {
+      if (monitorState.timer) {
+        clearInterval(monitorState.timer);
+        monitorState.timer = null;
+      }
+    });
     document.getElementById("monExportCsvBtn")?.addEventListener("click", () => {
-      Q().downloadCSV(curRows, ["timestamp", "actual", "intraday", "day_ahead", "week_ahead", "err_intraday", "err_day", "err_week"], `realtime-monitor-${state.selectedPoint}-${monitorState.granularity}-${monitorState.targetValue}`);
+      Q().downloadCSV(curRows, ["timestamp", "actual", "intraday", "day_ahead", "week_ahead", "p10", "p90", "err_intraday", "err_day", "err_week"], `realtime-monitor-${state.selectedPoint}-${monitorState.granularity}-${monitorState.targetValue}`);
     });
 
     await refreshMonitorData();
