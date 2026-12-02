@@ -172,6 +172,7 @@ CREATE TABLE IF NOT EXISTS model_registry (
     model_name TEXT NOT NULL,
     model_type TEXT NOT NULL,
     target_kind TEXT NOT NULL CHECK(target_kind IN ('weather', 'energy', 'combined')),
+    domain TEXT NOT NULL DEFAULT '',
     horizon TEXT NOT NULL CHECK(horizon IN ('hour_ahead', 'ultrashort', 'day_ahead', 'week_ahead')),
     point_id TEXT,
     object_id TEXT,
@@ -191,6 +192,7 @@ CREATE TABLE IF NOT EXISTS training_runs (
     point_id TEXT,
     object_id TEXT,
     target_kind TEXT NOT NULL CHECK(target_kind IN ('weather', 'energy', 'combined')),
+    domain TEXT NOT NULL DEFAULT '',
     horizon TEXT NOT NULL CHECK(horizon IN ('hour_ahead', 'ultrashort', 'day_ahead', 'week_ahead')),
     training_mode TEXT NOT NULL CHECK(training_mode IN ('offline', 'rolling')),
     window_size INTEGER,
@@ -556,6 +558,14 @@ class ForecastDB:
             if "model_name" not in run_cols:
                 conn_rg.execute("ALTER TABLE forecast_runs ADD COLUMN model_name TEXT")
                 migrated = True
+            mdl_cols = {row[1] for row in conn_rg.execute("PRAGMA table_info(model_registry)").fetchall()}
+            if "domain" not in mdl_cols:
+                conn_rg.execute("ALTER TABLE model_registry ADD COLUMN domain TEXT NOT NULL DEFAULT ''")
+                migrated = True
+            tr_cols = {row[1] for row in conn_rg.execute("PRAGMA table_info(training_runs)").fetchall()}
+            if "domain" not in tr_cols:
+                conn_rg.execute("ALTER TABLE training_runs ADD COLUMN domain TEXT NOT NULL DEFAULT ''")
+                migrated = True
             if migrated:
                 conn_rg.commit()
                 ensure_rtdb_catalog(conn_rg, "renewgen", "新能源预测数据库")
@@ -708,9 +718,12 @@ class ForecastDB:
                     (object_id, point_id, name, object_type, technology, parent_id, capacity, now, now),
                 )
             default_schedules = [
-                ("SCH-DEFAULT-WEEK-AHEAD", "默认周前调度预测", json.dumps(["P008", "P009", "P001", "P002", "P003"]), json.dumps(["OBJ-WEATHER-P008", "OBJ-WEATHER-P009", "OBJ-GRID", "OBJ-WIND-P002", "OBJ-LOAD-P003"]), "combined", "week_ahead", 10080),
-                ("SCH-DEFAULT-DAY-AHEAD", "默认日前调度预测", json.dumps(["P008", "P009", "P001", "P002", "P003"]), json.dumps(["OBJ-WEATHER-P008", "OBJ-WEATHER-P009", "OBJ-GRID", "OBJ-WIND-P002", "OBJ-LOAD-P003"]), "combined", "day_ahead", 1440),
-                ("SCH-DEFAULT-ULTRASHORT", "默认日内超短期预测", json.dumps(["P008", "P009", "P001", "P002", "P003"]), json.dumps(["OBJ-WEATHER-P008", "OBJ-WEATHER-P009", "OBJ-GRID", "OBJ-WIND-P002", "OBJ-LOAD-P003"]), "combined", "ultrashort", 15),
+                ("SCH-WEATHER-WEEK-AHEAD", "默认周前气象预测", json.dumps(["P008", "P009"]), json.dumps(["OBJ-WEATHER-P008", "OBJ-WEATHER-P009"]), "weather", "week_ahead", 10080),
+                ("SCH-WEATHER-DAY-AHEAD", "默认日前气象预测", json.dumps(["P008", "P009"]), json.dumps(["OBJ-WEATHER-P008", "OBJ-WEATHER-P009"]), "weather", "day_ahead", 1440),
+                ("SCH-WEATHER-ULTRASHORT", "默认日内气象超短期", json.dumps(["P008", "P009"]), json.dumps(["OBJ-WEATHER-P008", "OBJ-WEATHER-P009"]), "weather", "ultrashort", 15),
+                ("SCH-DEFAULT-WEEK-AHEAD", "默认周前调度预测", json.dumps(["P001", "P002", "P003"]), json.dumps(["OBJ-GRID", "OBJ-WIND-P002", "OBJ-LOAD-P003"]), "combined", "week_ahead", 10080),
+                ("SCH-DEFAULT-DAY-AHEAD", "默认日前调度预测", json.dumps(["P001", "P002", "P003"]), json.dumps(["OBJ-GRID", "OBJ-WIND-P002", "OBJ-LOAD-P003"]), "combined", "day_ahead", 1440),
+                ("SCH-DEFAULT-ULTRASHORT", "默认日内超短期预测", json.dumps(["P001", "P002", "P003"]), json.dumps(["OBJ-GRID", "OBJ-WIND-P002", "OBJ-LOAD-P003"]), "combined", "ultrashort", 15),
             ]
             for sch_id, sch_name, p_json, o_json, f_kind, h_name, cadence in default_schedules:
                 conn.execute(
@@ -720,6 +733,23 @@ class ForecastDB:
                     ON CONFLICT(schedule_id) DO NOTHING""",
                     (sch_id, sch_name, p_json, o_json, f_kind, h_name, cadence, now, now),
                 )
+            # 平滑迁移旧版默认综合计划：剥离纯气象点位 P008/P009，改由 SCH-WEATHER-* 独立按 weather 域调度
+            for legacy_id in ("SCH-DEFAULT-WEEK-AHEAD", "SCH-DEFAULT-DAY-AHEAD", "SCH-DEFAULT-ULTRASHORT"):
+                row_s = conn.execute(
+                    "SELECT point_ids_json, object_ids_json FROM forecast_schedules WHERE schedule_id=?",
+                    (legacy_id,),
+                ).fetchone()
+                if row_s:
+                    try:
+                        pids = [p for p in json.loads(row_s["point_ids_json"] or "[]") if p not in ("P008", "P009")]
+                        oids = [o for o in json.loads(row_s["object_ids_json"] or "[]") if o not in ("OBJ-WEATHER-P008", "OBJ-WEATHER-P009")]
+                        if pids and len(pids) != len(json.loads(row_s["point_ids_json"] or "[]")):
+                            conn.execute(
+                                "UPDATE forecast_schedules SET point_ids_json=?, object_ids_json=?, updated_at=? WHERE schedule_id=?",
+                                (json.dumps(pids), json.dumps(oids), now, legacy_id),
+                            )
+                    except Exception:
+                        pass
             for point_id in ("P001", "P002", "P003", "P004", "P005", "P006", "P007", "P008", "P009"):
                 for horizon, schedule_time in (("hour_ahead", "每小时"), ("ultrashort", "每15分钟"), ("day_ahead", "06:00"), ("week_ahead", "06:30")):
                     conn.execute(
@@ -1071,28 +1101,40 @@ class ForecastDB:
         status = str(model.get("status", "active"))
         point_id = model.get("point_id")
         target_kind = str(model.get("target_kind", "combined"))
+        domain = str(model.get("domain") or "").strip()
         horizon = str(model.get("horizon", "day_ahead"))
         model_id = str(model["model_id"])
         with self.connection() as conn:
             # 同一点位/业务域/周期下仅保留一个唯一 active 生效模型，旧版本自动归档为 retired
             if status == "active":
-                conn.execute(
-                    """UPDATE model_registry SET status='retired', updated_at=?
-                       WHERE model_id != ? AND status='active'
-                         AND COALESCE(point_id, '') = COALESCE(?, '')
-                         AND target_kind = ? AND horizon = ?""",
-                    (now, model_id, point_id, target_kind, horizon),
-                )
+                if domain:
+                    conn.execute(
+                        """UPDATE model_registry SET status='retired', updated_at=?
+                           WHERE model_id != ? AND status='active'
+                             AND COALESCE(point_id, '') = COALESCE(?, '')
+                             AND target_kind = ? AND horizon = ?
+                             AND COALESCE(domain, '') = ?""",
+                        (now, model_id, point_id, target_kind, horizon, domain),
+                    )
+                else:
+                    conn.execute(
+                        """UPDATE model_registry SET status='retired', updated_at=?
+                           WHERE model_id != ? AND status='active'
+                             AND COALESCE(point_id, '') = COALESCE(?, '')
+                             AND target_kind = ? AND horizon = ?
+                             AND COALESCE(domain, '') = ''""",
+                        (now, model_id, point_id, target_kind, horizon),
+                    )
             conn.execute(
                 """INSERT INTO model_registry
-                (model_id,model_name,model_type,target_kind,horizon,point_id,object_id,version,status,artifact_path,hyperparams_json,metrics_json,trained_at,updated_at)
-                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                (model_id,model_name,model_type,target_kind,domain,horizon,point_id,object_id,version,status,artifact_path,hyperparams_json,metrics_json,trained_at,updated_at)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 ON CONFLICT(model_id) DO UPDATE SET model_name=excluded.model_name,model_type=excluded.model_type,
-                target_kind=excluded.target_kind,horizon=excluded.horizon,point_id=excluded.point_id,object_id=excluded.object_id,version=excluded.version,
+                target_kind=excluded.target_kind,domain=excluded.domain,horizon=excluded.horizon,point_id=excluded.point_id,object_id=excluded.object_id,version=excluded.version,
                 status=excluded.status,artifact_path=excluded.artifact_path,hyperparams_json=excluded.hyperparams_json,
                 metrics_json=excluded.metrics_json,updated_at=excluded.updated_at""",
                 (model_id, model.get("model_name", "混合特征 Ridge 15分钟"), model.get("model_type", "ridge"),
-                 target_kind, horizon, point_id, model.get("object_id"),
+                 target_kind, domain, horizon, point_id, model.get("object_id"),
                  model.get("version", "v1"), status, model.get("artifact_path"),
                  json.dumps(model.get("hyperparams", {}), ensure_ascii=False), json.dumps(model.get("metrics", {}), ensure_ascii=False),
                  model.get("trained_at", now), now),
@@ -1110,22 +1152,41 @@ class ForecastDB:
         target_kind: str,
         horizon: str,
         object_id: str | None = None,
+        domain: str | None = None,
     ) -> dict[str, object] | None:
-        """查询指定点位、业务域与周期的当前生效（active）模型，优先精确匹配点位与目标域。"""
+        """查询指定点位、业务域与周期的当前生效（active）模型，优先精确匹配点位与专业域。"""
+        dom = str(domain or "").strip()
         with self.connection() as conn:
-            rows = conn.execute(
-                """SELECT * FROM model_registry
-                   WHERE status='active' AND horizon=?
-                     AND (target_kind=? OR target_kind='combined')
-                     AND (point_id=? OR point_id IS NULL)
-                   ORDER BY
-                     CASE WHEN point_id=? THEN 0 ELSE 1 END,
-                     CASE WHEN ? IS NOT NULL AND object_id=? THEN 0 ELSE 1 END,
-                     CASE WHEN target_kind=? THEN 0 ELSE 1 END,
-                     updated_at DESC
-                   LIMIT 5""",
-                (horizon, target_kind, point_id, point_id, object_id, object_id, target_kind),
-            ).fetchall()
+            if dom:
+                rows = conn.execute(
+                    """SELECT * FROM model_registry
+                       WHERE status='active' AND horizon=?
+                         AND (target_kind=? OR target_kind='combined')
+                         AND (point_id=? OR point_id IS NULL)
+                         AND (COALESCE(domain, '')=? OR COALESCE(domain, '')='')
+                       ORDER BY
+                         CASE WHEN point_id=? THEN 0 ELSE 1 END,
+                         CASE WHEN COALESCE(domain, '')=? THEN 0 ELSE 1 END,
+                         CASE WHEN ? IS NOT NULL AND object_id=? THEN 0 ELSE 1 END,
+                         CASE WHEN target_kind=? THEN 0 ELSE 1 END,
+                         updated_at DESC
+                       LIMIT 5""",
+                    (horizon, target_kind, point_id, dom, point_id, dom, object_id, object_id, target_kind),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """SELECT * FROM model_registry
+                       WHERE status='active' AND horizon=?
+                         AND (target_kind=? OR target_kind='combined')
+                         AND (point_id=? OR point_id IS NULL)
+                       ORDER BY
+                         CASE WHEN point_id=? THEN 0 ELSE 1 END,
+                         CASE WHEN ? IS NOT NULL AND object_id=? THEN 0 ELSE 1 END,
+                         CASE WHEN target_kind=? THEN 0 ELSE 1 END,
+                         updated_at DESC
+                       LIMIT 5""",
+                    (horizon, target_kind, point_id, point_id, object_id, object_id, target_kind),
+                ).fetchall()
         decoded = [self._decode_model_row(r) for r in rows]
         for item in decoded:
             if item.get("artifact_exists"):
@@ -1133,18 +1194,20 @@ class ForecastDB:
         return decoded[0] if decoded else None
 
     def activate_model(self, model_id: str) -> dict[str, object]:
-        """将指定模型设为当前同组（point_id/target_kind/horizon）的唯一生效模型。"""
+        """将指定模型设为当前同组（point_id/target_kind/domain/horizon）的唯一生效模型。"""
         now = utc_now()
         with self.connection() as conn:
             row = conn.execute("SELECT * FROM model_registry WHERE model_id=?", (model_id,)).fetchone()
             if row is None:
                 raise ValueError(f"unknown model_id: {model_id}")
+            row_domain = str(row["domain"] or "") if "domain" in row.keys() else ""
             conn.execute(
                 """UPDATE model_registry SET status='retired', updated_at=?
                    WHERE model_id != ? AND status='active'
                      AND COALESCE(point_id, '') = COALESCE(?, '')
-                     AND target_kind = ? AND horizon = ?""",
-                (now, model_id, row["point_id"], row["target_kind"], row["horizon"]),
+                     AND target_kind = ? AND horizon = ?
+                     AND COALESCE(domain, '') = ?""",
+                (now, model_id, row["point_id"], row["target_kind"], row["horizon"], row_domain),
             )
             conn.execute(
                 "UPDATE model_registry SET status='active', updated_at=? WHERE model_id=?",
@@ -1173,6 +1236,7 @@ class ForecastDB:
         limit: int = 100,
         horizons: Sequence[str] | None = None,
         target_kind: str | None = None,
+        domain: str | None = None,
     ) -> list[dict[str, object]]:
         limit = min(max(int(limit), 1), 500)
         clauses, params = [], []
@@ -1187,6 +1251,9 @@ class ForecastDB:
             clauses.append("object_id=?"); params.append(object_id)
         if target_kind:
             clauses.append("(target_kind=? OR target_kind='combined')"); params.append(target_kind)
+        dom = str(domain or "").strip()
+        if dom and dom != "all":
+            clauses.append("(COALESCE(domain, '')=? OR COALESCE(domain, '')='')"); params.append(dom)
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         with self.connection() as conn:
             rows = conn.execute(
@@ -1195,11 +1262,11 @@ class ForecastDB:
             ).fetchall()
         return [self._decode_model_row(row) for row in rows]
 
-    def create_training_run(self, training_id: str, point_id: str | None, target_kind: str, horizon: str, mode: str, window_size: int | None = None, model_id: str | None = None, object_id: str | None = None) -> None:
+    def create_training_run(self, training_id: str, point_id: str | None, target_kind: str, horizon: str, mode: str, window_size: int | None = None, model_id: str | None = None, object_id: str | None = None, domain: str | None = None) -> None:
         with self.connection() as conn:
             conn.execute(
-                "INSERT INTO training_runs(training_id,model_id,point_id,object_id,target_kind,horizon,training_mode,window_size,started_at,status) VALUES(?,?,?,?,?,?,?,?,?, 'running')",
-                (training_id, model_id, point_id, object_id, target_kind, horizon, mode, window_size, utc_now()),
+                "INSERT INTO training_runs(training_id,model_id,point_id,object_id,target_kind,domain,horizon,training_mode,window_size,started_at,status) VALUES(?,?,?,?,?,?,?,?,?,?, 'running')",
+                (training_id, model_id, point_id, object_id, target_kind, str(domain or "").strip(), horizon, mode, window_size, utc_now()),
             )
 
     def finish_training_run(self, training_id: str, status: str, model_id: str | None = None, sample_count: int = 0, metrics: Mapping[str, object] | None = None, error_message: str | None = None) -> None:
@@ -1564,12 +1631,8 @@ class ForecastDB:
                     pv_val = _float_or_none(row.get("pv_power_kw"))
                     wind_val = _float_or_none(row.get("wind_power_kw"))
                     load_val = _float_or_none(row.get("load_kw"))
-                    if pv_val is not None or wind_val is not None or "pv_power_kw" in row or "wind_power_kw" in row:
-                        ren_val = (
-                            (pv_val or 0.0) + (wind_val or 0.0)
-                            if (pv_val is not None or wind_val is not None)
-                            else None
-                        )
+                    if pv_val is not None or wind_val is not None:
+                        ren_val = (pv_val or 0.0) + (wind_val or 0.0)
                         conn.execute(
                             """INSERT OR REPLACE INTO main.renewgen_forecasts
                             (run_id,point_id,issued_at_utc,target_time_utc,horizon,pv_power_kw,wind_power_kw,renewable_power_kw,
@@ -1581,7 +1644,7 @@ class ForecastDB:
                                 row.get("prediction_basis", "available_power"), model_name, q_score,
                             ),
                         )
-                    if load_val is not None or "load_kw" in row:
+                    if load_val is not None:
                         conn.execute(
                             """INSERT OR REPLACE INTO load_db.load_forecasts
                             (run_id,point_id,issued_at_utc,target_time_utc,horizon,load_kw,model_name,quality_score)

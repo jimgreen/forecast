@@ -22,13 +22,29 @@ class IntegratedForecastPipeline:
     history: pd.DataFrame | None = None
     capacity_limits: Mapping[str, float] = field(default_factory=dict)
 
-    def fit(self, observations: pd.DataFrame, targets: tuple[str, ...] = TARGET_COLUMNS, capacity_limits: Mapping[str, float] | None = None) -> "IntegratedForecastPipeline":
+    def fit(
+        self,
+        observations: pd.DataFrame,
+        targets: tuple[str, ...] = TARGET_COLUMNS,
+        capacity_limits: Mapping[str, float] | None = None,
+        exog_weather: pd.DataFrame | None = None,
+    ) -> "IntegratedForecastPipeline":
         data = to_15min(canonicalize_columns(observations), timestamp_col="timestamp", timezone=self.timezone)
         require_columns(data, [*WEATHER_COLUMNS, *targets], "observations")
         self.history = data
         if capacity_limits is not None:
             self.capacity_limits = dict(capacity_limits)
-        self.model = Ridge15MinForecaster(targets=targets, capacity_limits=self.capacity_limits).fit(data)
+        exog_15 = None
+        if exog_weather is not None and not exog_weather.empty:
+            exog_15 = to_15min(
+                canonicalize_columns(exog_weather),
+                timestamp_col="timestamp",
+                timezone=self.timezone,
+                columns=WEATHER_COLUMNS,
+            )
+        self.model = Ridge15MinForecaster(targets=targets, capacity_limits=self.capacity_limits).fit(
+            data, exog_weather=exog_15
+        )
         return self
 
     @classmethod

@@ -13,9 +13,11 @@
 
   const dsState = {
     weatherTab: "nwp", // "nwp" | "micro"
+    nwpViewMode: "race", // "race" (多源赛马) | "edit" (单源编辑)
     nwpSource: "openmeteo-icon",
     nwpMetric: "wind_speed_mps",
     microMetric: "wind_speed_mps",
+    renHistMetric: "renewable_power_kw",
     horizon: "day_ahead",
   };
 
@@ -33,7 +35,7 @@
    * 将编辑后的新能源总实测按原时刻（或点位装机）风光占比拆分回 pv_power_kw / wind_power_kw，
    * 确保 renewable_power_kw 与分项之和完全一致，兼容下游训练与统计计算。
    */
-  function buildPowerSaveRow(pointId, row, domain, pointMeta = null) {
+  function buildPowerSaveRow(pointId, row, domain, pointMeta = null, editKey = null) {
     if (domain === "load") {
       return {
         point_id: pointId,
@@ -43,9 +45,37 @@
         is_realtime: 1,
       };
     }
-    const total = Math.max(0, Number(row.renewable_power_kw ?? 0));
     const origPv = Math.max(0, Number(row._orig_pv_kw ?? 0));
     const origWind = Math.max(0, Number(row._orig_wind_kw ?? 0));
+    if (editKey === "pv_power_kw") {
+      const pvKw = Math.round(Math.max(0, Number(row.pv_power_kw ?? 0)) * 100) / 100;
+      const hasWind = Number(pointMeta?.wind ?? 0) > 0;
+      const windKw = hasWind ? Math.round(origWind * 100) / 100 : 0;
+      return {
+        point_id: pointId,
+        timestamp_utc: row.timestamp,
+        pv_power_kw: pvKw,
+        ...(hasWind ? { wind_power_kw: windKw } : {}),
+        renewable_power_kw: Math.round((pvKw + windKw) * 100) / 100,
+        source: "manual_curve_edit",
+        is_realtime: 1,
+      };
+    }
+    if (editKey === "wind_power_kw") {
+      const windKw = Math.round(Math.max(0, Number(row.wind_power_kw ?? 0)) * 100) / 100;
+      const hasPv = Number(pointMeta?.pv ?? 0) > 0;
+      const pvKw = hasPv ? Math.round(origPv * 100) / 100 : 0;
+      return {
+        point_id: pointId,
+        timestamp_utc: row.timestamp,
+        wind_power_kw: windKw,
+        ...(hasPv ? { pv_power_kw: pvKw } : {}),
+        renewable_power_kw: Math.round((pvKw + windKw) * 100) / 100,
+        source: "manual_curve_edit",
+        is_realtime: 1,
+      };
+    }
+    const total = Math.max(0, Number(row.renewable_power_kw ?? 0));
     const origSum = origPv + origWind;
     let pvShare = 0;
     if (origSum > 1e-6) {
@@ -684,6 +714,204 @@
       if (sources.length && !sources.some((s) => s.source_id === dsState.nwpSource)) {
         dsState.nwpSource = sources[0].source_id;
       }
+      const viewMode = dsState.nwpViewMode || "race";
+      const metricWeights = cmp.metric_weights || {};
+      const metricUnit = cmp.unit || (METRIC_BOUNDS[dsState.nwpMetric]?.unit || "");
+      const modeSegHtml = `
+        <div class="seg-group" id="embNwpModeSeg">
+          <button type="button" class="seg-btn ${viewMode === "race" ? "active" : ""}" data-nmode="race">赛马</button>
+          <button type="button" class="seg-btn ${viewMode === "edit" ? "active" : ""}" data-nmode="edit">编辑</button>
+        </div>
+      `;
+      const metricSegHtml = `
+        <div class="seg-group" id="embNwpMetricSeg">
+          <button type="button" class="seg-btn ${dsState.nwpMetric === "wind_speed_mps" ? "active" : ""}" data-em="wind_speed_mps">风速</button>
+          <button type="button" class="seg-btn ${dsState.nwpMetric === "temperature_c" ? "active" : ""}" data-em="temperature_c">气温</button>
+          <button type="button" class="seg-btn ${dsState.nwpMetric === "solar_radiation_wm2" ? "active" : ""}" data-em="solar_radiation_wm2">辐射</button>
+        </div>
+      `;
+
+      const horizonSelHtml = `
+        <select id="embNwpHorSel" class="ctrl" style="width:94px" aria-label="预测周期">
+          <option value="week_ahead" ${dsState.horizon === "week_ahead" ? "selected" : ""}>周前 7d</option>
+          <option value="day_ahead" ${dsState.horizon === "day_ahead" ? "selected" : ""}>日前 24h</option>
+          <option value="ultrashort" ${dsState.horizon === "ultrashort" ? "selected" : ""}>日内 4h</option>
+        </select>
+      `;
+
+      const bindNwpCommonEvents = () => {
+        host.querySelectorAll("#embNwpModeSeg [data-nmode]").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            if (dsState.nwpViewMode === btn.dataset.nmode) return;
+            dsState.nwpViewMode = btn.dataset.nmode;
+            renderEmbeddedPointDataPanel({ host, ctx, point, mode, subTabsHtml, onSwitchTab });
+          });
+        });
+        host.querySelector("#embNwpHorSel")?.addEventListener("change", (e) => {
+          dsState.horizon = e.target.value;
+          renderEmbeddedPointDataPanel({ host, ctx, point, mode, subTabsHtml, onSwitchTab });
+        });
+        host.querySelectorAll("#embNwpMetricSeg [data-em]").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            dsState.nwpMetric = btn.dataset.em;
+            renderEmbeddedPointDataPanel({ host, ctx, point, mode, subTabsHtml, onSwitchTab });
+          });
+        });
+        host.querySelector("#embNwpFetchBtn")?.addEventListener("click", async (e) => {
+          const btn = e.currentTarget;
+          if (btn) btn.disabled = true;
+          try {
+            await api.post("/api/nwp-fetch", { point_id: pointId, horizon: dsState.horizon });
+            toast("已拉取最新多源 NWP 并入库 weather.db", "ok");
+            renderEmbeddedPointDataPanel({ host, ctx, point, mode, subTabsHtml, onSwitchTab });
+          } catch (err) {
+            toast(err.message, "error");
+          } finally {
+            if (btn) btn.disabled = false;
+          }
+        });
+        host.querySelector("#embNwpAutoWBtn")?.addEventListener("click", async (e) => {
+          const btn = e.currentTarget;
+          if (btn) btn.disabled = true;
+          try {
+            const res = await api.post("/api/nwp-weights/auto", { point_id: pointId, horizon: dsState.horizon, save: true });
+            const modes = res.modes_by_metric || {};
+            const usedObs = Object.values(modes).some((m) => m === "observed_inv_rmse2");
+            toast(usedObs ? "已按历史实测 1/RMSE² 完成三要素自动定权" : "尚无实测重叠，已按多源等权融合生效", "ok");
+            renderEmbeddedPointDataPanel({ host, ctx, point, mode, subTabsHtml, onSwitchTab });
+          } catch (err) {
+            toast(err.message, "error");
+          } finally {
+            if (btn) btn.disabled = false;
+          }
+        });
+      };
+
+      /* ---------- A. 多源赛马与按要素自动定权视图 ---------- */
+      if (viewMode === "race") {
+        const rankings = cmp.rankings || [];
+        const nwpRanks = rankings.filter((r) => r.kind === "nwp").sort((a, b) => Number(b.weight || 0) - Number(a.weight || 0));
+        const fusedRank = rankings.find((r) => r.kind === "fused") || null;
+        const series = (cmp.series || []).slice(0, 96);
+        const pal = C().palette();
+        const srcColors = [pal.c1, pal.c2, pal.c4, pal.c5, pal.c6];
+
+        const rankRowsHtml = [
+          ...nwpRanks.map((r, idx) => {
+            const m = r.metrics || {};
+            const wPct = `${Math.round(Number(r.weight || 0) * 100)}%`;
+            return `<tr class="${idx === 0 && Number(r.weight || 0) > 0 ? "selected" : ""}">
+              <td><b>${esc(r.name)}</b></td>
+              <td class="num"><span class="pill ${idx === 0 ? "accent" : ""}">${wPct}</span></td>
+              <td class="num">${r.sample_count ?? 0}</td>
+              <td class="num">${m.mae != null ? num(m.mae, 2) : "—"}</td>
+              <td class="num">${m.rmse != null ? num(m.rmse, 2) : "—"}</td>
+              <td class="num">${m.bias != null ? num(m.bias, 2) : "—"}</td>
+              <td class="num">${m.pass_rate != null ? `${num(m.pass_rate, 1)}%` : "—"}</td>
+              <td><span class="pill ${r.enabled ? "ok" : ""}">${r.enabled ? "启用" : "停用"}</span></td>
+            </tr>`;
+          }),
+          ...(fusedRank
+            ? [
+                (() => {
+                  const fm = fusedRank.metrics || {};
+                  return `<tr class="selected">
+                    <td><b>★ ${esc(fusedRank.name)}</b></td>
+                    <td class="num"><b>100%</b></td>
+                    <td class="num">${fusedRank.sample_count ?? 0}</td>
+                    <td class="num"><b>${fm.mae != null ? num(fm.mae, 2) : "—"}</b></td>
+                    <td class="num"><b>${fm.rmse != null ? num(fm.rmse, 2) : "—"}</b></td>
+                    <td class="num">${fm.bias != null ? num(fm.bias, 2) : "—"}</td>
+                    <td class="num"><b>${fm.pass_rate != null ? `${num(fm.pass_rate, 1)}%` : "—"}</b></td>
+                    <td><span class="pill ok">生效</span></td>
+                  </tr>`;
+                })(),
+              ]
+            : []),
+        ].join("");
+
+        host.innerHTML = `
+          <section class="panel embedded-data-panel">
+            <div class="curve-editor-shell">
+              <div class="curve-editor-bar">
+                <div class="curve-editor-bar-group curve-editor-bar-left">
+                  ${subTabsHtml}
+                  ${modeSegHtml}
+                  ${horizonSelHtml}
+                  ${metricSegHtml}
+                </div>
+                <div class="curve-editor-bar-group curve-editor-bar-right">
+                  <button type="button" class="btn" id="embNwpFetchBtn">⚡ 拉取 NWP</button>
+                  <button type="button" class="btn btn-primary" id="embNwpAutoWBtn">★ 自动定权</button>
+                </div>
+              </div>
+              <div class="curve-editor-body">
+                <div class="curve-editor-canvas" style="flex:0.82 1 0;min-height:142px">
+                  <div class="chart-legend" style="margin-bottom:2px">
+                    <div class="chart-legend-items" id="embNwpRaceLegend"></div>
+                    <span class="chart-readout" id="embNwpRaceReadout">—</span>
+                  </div>
+                  <svg class="chart-svg" id="embNwpRaceSvg"></svg>
+                </div>
+                <div class="curve-editor-table" style="flex:1.38 1 0;min-height:232px">
+                  <div class="table-wrap" style="border:0">
+                    <table class="data-table">
+                      <thead>
+                        <tr>
+                          <th>气象信源</th>
+                          <th class="num">权重</th>
+                          <th class="num">样本</th>
+                          <th class="num">MAE (${esc(metricUnit)})</th>
+                          <th class="num">RMSE</th>
+                          <th class="num">BIAS</th>
+                          <th class="num">合格率</th>
+                          <th>状态</th>
+                        </tr>
+                      </thead>
+                      <tbody>${rankRowsHtml || `<tr><td colspan="8" class="empty-cell">暂无多源 NWP 对比数据</td></tr>`}</tbody>
+                    </table>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </section>
+        `;
+
+        const specs = [
+          ...nwpRanks
+            .filter((r) => series.some((row) => row[r.id] != null))
+            .map((r, i) => ({
+              key: r.id,
+              label: r.name,
+              unit: metricUnit,
+              color: srcColors[i % srcColors.length],
+              dashed: true,
+              width: 1.4,
+            })),
+          { key: "nwp_fused", label: "★ 多源加权融合", unit: metricUnit, color: pal.accent, width: 2.5, area: true },
+          ...(series.some((row) => row.actual != null)
+            ? [{ key: "actual", label: "本地实测", unit: metricUnit, color: pal.ok, width: 2.2 }]
+            : []),
+        ];
+        const legEl = host.querySelector("#embNwpRaceLegend");
+        if (legEl) {
+          legEl.innerHTML = specs
+            .map((s) => `<span class="chart-legend-item"><i class="legend-swatch ${s.dashed ? "dashed" : ""}" style="${s.dashed ? `color:${s.color}` : `background:${s.color}`}"></i>${esc(s.label)}</span>`)
+            .join("");
+        }
+        C().renderLineChart(host.querySelector("#embNwpRaceSvg"), series, specs, {
+          width: 860,
+          height: 210,
+          tightY: dsState.nwpMetric === "temperature_c",
+          readoutEl: host.querySelector("#embNwpRaceReadout"),
+        });
+
+        bindTabs();
+        bindNwpCommonEvents();
+        return;
+      }
+
+      /* ---------- B. 单源 NWP 曲线与小时×分钟矩阵编辑视图 ---------- */
       const rows = (cmp.series || []).slice(0, 96).map((r) => ({
         timestamp: r.timestamp,
         [dsState.nwpMetric]: Number(r[dsState.nwpSource] ?? r.nwp_fused ?? 0),
@@ -713,16 +941,16 @@
           },
           leftControlsHtml: `
             ${subTabsHtml}
-            <select id="embNwpSrcSel" class="ctrl" style="width:132px">
-              ${sources.map((s) => `<option value="${esc(s.source_id)}" ${s.source_id === dsState.nwpSource ? "selected" : ""}>${esc(s.name)}</option>`).join("")}
+            ${modeSegHtml}
+            <select id="embNwpSrcSel" class="ctrl" style="width:128px;white-space:nowrap" aria-label="选择气象信源">
+              ${sources.map((s) => {
+                const w = metricWeights[s.source_id] ?? s.weight ?? 0;
+                return `<option value="${esc(s.source_id)}" ${s.source_id === dsState.nwpSource ? "selected" : ""}>${esc(s.name)} ${Math.round(Number(w) * 100)}%</option>`;
+              }).join("")}
             </select>
-            <div class="seg-group" id="embNwpMetricSeg">
-              <button type="button" class="seg-btn ${dsState.nwpMetric === "wind_speed_mps" ? "active" : ""}" data-em="wind_speed_mps">风速</button>
-              <button type="button" class="seg-btn ${dsState.nwpMetric === "temperature_c" ? "active" : ""}" data-em="temperature_c">气温</button>
-              <button type="button" class="seg-btn ${dsState.nwpMetric === "solar_radiation_wm2" ? "active" : ""}" data-em="solar_radiation_wm2">辐射</button>
-            </div>
+            ${metricSegHtml}
           `,
-          rightControlsHtml: `<button type="button" class="btn" id="embNwpFetchBtn">⚡ 拉取 NWP</button>`,
+          rightControlsHtml: `<button type="button" class="btn" id="embNwpFetchBtn" title="拉取最新多源 NWP" aria-label="拉取最新多源 NWP">⚡</button>`,
           toast,
           onSave: async (edited) => {
             const issuedAt = new Date().toISOString();
@@ -742,28 +970,10 @@
         });
       };
       const bindNwpBarEvents = () => {
+        bindNwpCommonEvents();
         host.querySelector("#embNwpSrcSel")?.addEventListener("change", (e) => {
           dsState.nwpSource = e.target.value;
           renderEmbeddedPointDataPanel({ host, ctx, point, mode, subTabsHtml, onSwitchTab });
-        });
-        host.querySelectorAll("#embNwpMetricSeg [data-em]").forEach((btn) => {
-          btn.addEventListener("click", () => {
-            dsState.nwpMetric = btn.dataset.em;
-            renderEmbeddedPointDataPanel({ host, ctx, point, mode, subTabsHtml, onSwitchTab });
-          });
-        });
-        host.querySelector("#embNwpFetchBtn")?.addEventListener("click", async (e) => {
-          const btn = e.currentTarget;
-          if (btn) btn.disabled = true;
-          try {
-            await api.post("/api/nwp-fetch", { point_id: pointId, horizon: dsState.horizon });
-            toast("已拉取最新多源 NWP 并入库 weather.db", "ok");
-            renderEmbeddedPointDataPanel({ host, ctx, point, mode, subTabsHtml, onSwitchTab });
-          } catch (err) {
-            toast(err.message, "error");
-          } finally {
-            if (btn) btn.disabled = false;
-          }
         });
       };
       mountNwpEditor(rows, false);
@@ -844,19 +1054,50 @@
       return;
     }
 
-    // 新能源 / 负荷 历史实测（SAMP）：新能源统一为新能源实测，不区分风电/光伏实测
-    const editKey = domain === "load" ? "load_kw" : "renewable_power_kw";
+    // 新能源 / 负荷 历史实测（SAMP）：按点位装机支持新能源分项（总出力 / 光伏 / 风电）编辑，纯单机型直编对应目标列
+    const renHasPv = Number(point?.pv || 0) > 0;
+    const renHasWind = Number(point?.wind || 0) > 0;
+    const renMetricOpts =
+      domain === "renewable"
+        ? renHasPv && renHasWind
+          ? [
+              { id: "renewable_power_kw", label: "总出力" },
+              { id: "wind_power_kw", label: "风电" },
+              { id: "pv_power_kw", label: "光伏" },
+            ]
+          : renHasWind
+          ? [{ id: "wind_power_kw", label: "风电" }]
+          : renHasPv
+          ? [{ id: "pv_power_kw", label: "光伏" }]
+          : [{ id: "renewable_power_kw", label: "总出力" }]
+        : [];
+    if (domain === "renewable" && !renMetricOpts.some((m) => m.id === dsState.renHistMetric)) {
+      dsState.renHistMetric = renMetricOpts[0]?.id || "renewable_power_kw";
+    }
+    const editKey = domain === "load" ? "load_kw" : dsState.renHistMetric;
     const hc = await api.get(`/api/history-center?point_id=${encodeURIComponent(pointId)}&horizon=${encodeURIComponent(dsState.horizon)}&metric=${encodeURIComponent(editKey)}`);
     if (ctx.isStale?.()) return;
     const histList = hc.history_rows || [];
     const cmpList = hc.compare_series || [];
     const rows = histList.length
-      ? histList.slice(-96).map((r) => ({
-          timestamp: r.timestamp_utc || r.timestamp,
-          [editKey]: Number(r[editKey] ?? (domain === "renewable" ? Number(r.pv_power_kw ?? 0) + Number(r.wind_power_kw ?? 0) : r.clean_val ?? r.raw_val ?? 0)),
-          _orig_pv_kw: Number(r.pv_power_kw ?? 0),
-          _orig_wind_kw: Number(r.wind_power_kw ?? 0),
-        }))
+      ? histList.slice(-96).map((r) => {
+          const pvVal = Number(r.pv_power_kw ?? 0);
+          const windVal = Number(r.wind_power_kw ?? 0);
+          const val =
+            editKey === "pv_power_kw"
+              ? pvVal
+              : editKey === "wind_power_kw"
+              ? windVal
+              : editKey === "renewable_power_kw"
+              ? Number(r.renewable_power_kw ?? pvVal + windVal)
+              : Number(r.load_kw ?? r.clean_val ?? r.raw_val ?? 0);
+          return {
+            timestamp: r.timestamp_utc || r.timestamp,
+            [editKey]: val,
+            _orig_pv_kw: pvVal,
+            _orig_wind_kw: windVal,
+          };
+        })
       : cmpList.slice(0, 96).map((r) => ({
           timestamp: r.timestamp,
           [editKey]: Number(r.actual ?? r.cleaned_pred ?? 0),
@@ -870,23 +1111,40 @@
       </section>
     `;
 
+    const renMetricSegHtml =
+      domain === "renewable" && renMetricOpts.length > 1
+        ? `<div class="seg-group" id="embRenMetricSeg">${renMetricOpts
+            .map((m) => `<button type="button" class="seg-btn ${m.id === editKey ? "active" : ""}" data-rm="${m.id}">${esc(m.label)}</button>`)
+            .join("")}</div>`
+        : "";
+    const bindRenMetricEvents = () => {
+      host.querySelectorAll("#embRenMetricSeg [data-rm]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          if (dsState.renHistMetric === btn.dataset.rm) return;
+          dsState.renHistMetric = btn.dataset.rm;
+          renderEmbeddedPointDataPanel({ host, ctx, point, mode, subTabsHtml, onSwitchTab });
+        });
+      });
+    };
+
     const tblName = domain === "load" ? "load_measurements" : "renewgen_measurements";
     const mountPowerEditor = (targetRows, isNewDraft = false) => {
       mountCurveEditor({
         container: host.querySelector("#embCurveEditorHost"),
         rows: targetRows,
         valueKey: editKey,
-        color: domain === "load" ? C().palette().warn : C().palette().ok,
+        color: domain === "load" ? C().palette().warn : editKey === "pv_power_kw" ? C().palette().c2 : C().palette().ok,
         emptyInfo: `${domainMeta.dbName} · ${tblName} 暂无 ${pointId} 历史实测`,
         isNewDraft,
         onCreateBlank: (dateStr) => {
           mountPowerEditor(buildBlank96Rows(dateStr, editKey, { _orig_pv_kw: 0, _orig_wind_kw: 0 }), true);
           bindTabs();
+          bindRenMetricEvents();
         },
-        leftControlsHtml: `${subTabsHtml}`,
+        leftControlsHtml: `${subTabsHtml}${renMetricSegHtml}`,
         toast,
         onSave: async (edited) => {
-          const payloadRows = edited.map((r) => buildPowerSaveRow(pointId, r, domain, point));
+          const payloadRows = edited.map((r) => buildPowerSaveRow(pointId, r, domain, point, editKey));
           await api.post("/api/energy-measurements", { rows: payloadRows });
           toast(`已保存 ${payloadRows.length} 条${domainMeta.shortLabel}实测至 ${domainMeta.dbName}`, "ok");
           if (isNewDraft) renderEmbeddedPointDataPanel({ host, ctx, point, mode, subTabsHtml, onSwitchTab });
@@ -895,6 +1153,7 @@
     };
     mountPowerEditor(rows, false);
     bindTabs();
+    bindRenMetricEvents();
   }
 
   async function renderDomainDataSources(ctx) {

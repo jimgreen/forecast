@@ -170,11 +170,24 @@ class Ridge15MinForecaster:
     coefficients: dict[str, np.ndarray] = field(default_factory=dict)
     feature_count: int = 0
 
-    def fit(self, frame: pd.DataFrame) -> "Ridge15MinForecaster":
+    def fit(self, frame: pd.DataFrame, exog_weather: pd.DataFrame | None = None) -> "Ridge15MinForecaster":
         required = [*WEATHER_COLUMNS, *self.targets]
         require_columns(frame, required, "training data")
         data = frame.copy().sort_index()
-        base = _base_features(data.index, data[list(WEATHER_COLUMNS)].to_numpy(dtype=float))
+        if exog_weather is not None and not exog_weather.empty:
+            exog = exog_weather.copy().sort_index()
+            exog = exog.reindex(data.index)
+            # 对缺失外生预报点位用滞后一阶本地观测补缺，严禁回填同刻实测导致目标泄露
+            for col in WEATHER_COLUMNS:
+                if col not in exog.columns:
+                    exog[col] = np.nan
+                exog[col] = pd.to_numeric(exog[col], errors="coerce")
+                if exog[col].isna().any():
+                    exog[col] = exog[col].fillna(data[col].shift(1)).bfill().ffill()
+            weather_arr = exog[list(WEATHER_COLUMNS)].to_numpy(dtype=float)
+        else:
+            weather_arr = data[list(WEATHER_COLUMNS)].to_numpy(dtype=float)
+        base = _base_features(data.index, weather_arr)
         for target in self.targets:
             y = data[target].to_numpy(dtype=float)
             valid = np.isfinite(y)

@@ -21,7 +21,7 @@
   const MAIN_NAV = [
     { group: "screen", path: "/screen", id: "screen", icon: "screen", label: "全景大屏", ctxMode: "screen" },
     { group: "core", path: "/home", id: "home", icon: "home", label: "预测总览", ctxMode: "domain_only" },
-    { group: "core", path: "/points", id: "points", icon: "points", label: "预测点定义", ctxMode: "domain_only" },
+    { group: "core", path: "/points", id: "points", icon: "points", label: "点位定义", ctxMode: "domain_only" },
     { group: "core", path: "/training", id: "training", icon: "training", label: "模型训练", ctxMode: "horizon_only" },
     { group: "core", path: "/launch", id: "launch", icon: "launch", label: "算法启动", ctxMode: "domain_only" },
     { group: "analytics", path: "/realtime-monitor", id: "monitor", icon: "monitor", label: "预测监视", ctxMode: "domain_only" },

@@ -47,6 +47,7 @@ from forecast_pipeline.analytics import (  # noqa: E402
     HORIZONS,
     HORIZON_GROUPS,
     KINDS,
+    TARGET_NORM_SCALE,
     WEATHER_TARGETS,
     default_history_center_config,
     default_micro_weather_config,
@@ -390,22 +391,185 @@ def resolve_weather_observation_frame(point_id: str | None) -> tuple[pd.DataFram
     return combined, meta
 
 
-def load_weather_training_frame(point_id: str | None) -> tuple[pd.DataFrame, dict[str, object]]:
-    """融合公开 NWP（历史+当前）与本地微气象观测（历史+当前，含绑定气象点继承），构建气象模型训练样本。"""
-    local, local_meta = resolve_weather_observation_frame(point_id)
-    nwp_point = str(local_meta.get("inherited_from") or point_id) if point_id else None
-    nwp_rows = DB.list_nwp_forecasts(point_id=point_id, limit=2000) if point_id else []
-    if not nwp_rows and nwp_point and nwp_point != point_id:
-        nwp_rows = DB.list_nwp_forecasts(point_id=nwp_point, limit=2000)
-    nwp = pd.DataFrame(nwp_rows)
-    nwp_count = 0
-    if not nwp.empty and "target_time_utc" in nwp.columns:
-        nwp["timestamp"] = pd.to_datetime(nwp["target_time_utc"], utc=True, format="ISO8601")
-        nwp = nwp.sort_values(["timestamp", "issued_at_utc"]).drop_duplicates("timestamp", keep="last")
-        for column in WEATHER_TARGETS:
-            nwp[column] = pd.to_numeric(nwp[column], errors="coerce")
-        nwp = nwp[["timestamp", *WEATHER_TARGETS]].dropna(subset=list(WEATHER_TARGETS)).reset_index(drop=True)
-        nwp_count = len(nwp)
+def _select_contiguous_weather_segment(
+    frame: pd.DataFrame,
+    max_gap_days: int = 7,
+    target_date: str | None = None,
+) -> pd.DataFrame:
+    """切分存在跨周/跨年断层的气象序列，若指定 target_date 则匹配其所在连续段，否则选取最新且样本充足的连续片段。"""
+    if frame.empty or len(frame) < 2 or "timestamp" not in frame.columns:
+        return frame
+    df = frame.sort_values("timestamp").drop_duplicates("timestamp", keep="last").reset_index(drop=True)
+    ts = pd.to_datetime(df["timestamp"], utc=True, format="ISO8601")
+    gaps = ts.diff() > pd.Timedelta(days=max_gap_days)
+    if not bool(gaps.any()):
+        return df
+    seg_ids = gaps.cumsum()
+    segments = [grp.reset_index(drop=True) for _, grp in df.groupby(seg_ids, sort=True)]
+    if target_date and len(target_date) >= 10:
+        d_start = pd.Timestamp(f"{target_date[:10]}T00:00:00Z")
+        d_end = d_start + pd.Timedelta(days=1)
+        for seg in segments:
+            s_ts = pd.to_datetime(seg["timestamp"], utc=True, format="ISO8601")
+            if bool(((s_ts >= d_start) & (s_ts < d_end)).any()):
+                return seg
+    # 优先选取最新且样本量 >= 64 的连续段；若均不足 64，选样本最多且最新的段
+    viable = [seg for seg in segments if len(seg) >= 64]
+    if viable:
+        return viable[-1]
+    return max(segments, key=lambda s: (len(s), s["timestamp"].iloc[-1]))
+
+
+def _load_point_nwp_frame(point_id: str | None, limit: int = 3000) -> pd.DataFrame:
+    """加载指定点位（含绑定/默认气象站回退）的多源加权融合历史 NWP 序列。"""
+    if not point_id:
+        return pd.DataFrame(columns=["timestamp", *WEATHER_TARGETS])
+    rows = DB.list_nwp_forecasts(point_id=point_id, limit=limit)
+    if not rows:
+        pt = point_record(point_id)
+        ref = str(pt.get("weather_point_id") or "").strip() if pt else ""
+        if ref and ref != point_id:
+            rows = DB.list_nwp_forecasts(point_id=ref, limit=limit)
+    if not rows:
+        return pd.DataFrame(columns=["timestamp", *WEATHER_TARGETS])
+    nwp = pd.DataFrame(rows)
+    if "target_time_utc" not in nwp.columns:
+        return pd.DataFrame(columns=["timestamp", *WEATHER_TARGETS])
+    nwp["timestamp"] = pd.to_datetime(nwp["target_time_utc"], utc=True, format="ISO8601")
+    nwp = nwp.sort_values(["timestamp", "issued_at_utc"]).drop_duplicates(["timestamp", "source_id"], keep="last")
+    for col in WEATHER_TARGETS:
+        nwp[col] = pd.to_numeric(nwp[col], errors="coerce")
+    agg = nwp.groupby("timestamp", as_index=False)[list(WEATHER_TARGETS)].mean()
+    return agg.dropna(subset=list(WEATHER_TARGETS)).sort_values("timestamp").reset_index(drop=True)
+
+
+def build_weather_exog_frame(
+    target_indexed: pd.DataFrame,
+    nwp_df: pd.DataFrame | None = None,
+) -> pd.DataFrame:
+    """为气象目标构造严格无目标泄露的外生气象输入（优先对齐同刻 NWP，缺口使用滞后 1 步观测）。"""
+    idx = target_indexed.index
+    exog = pd.DataFrame(index=idx, columns=list(WEATHER_TARGETS), dtype=float)
+    if nwp_df is not None and not nwp_df.empty:
+        nwp_idx = nwp_df.copy()
+        if "timestamp" in nwp_idx.columns:
+            nwp_idx["timestamp"] = pd.to_datetime(nwp_idx["timestamp"], utc=True, format="ISO8601")
+            nwp_idx = nwp_idx.drop_duplicates("timestamp", keep="last").set_index("timestamp")
+        nwp_aligned = nwp_idx.reindex(idx)
+        for col in WEATHER_TARGETS:
+            if col in nwp_aligned.columns:
+                exog[col] = pd.to_numeric(nwp_aligned[col], errors="coerce")
+    # 缺失 NWP 对齐点严格使用上一时刻（shift(1)）历史值，严禁回填同刻真值导致目标泄露
+    for col in WEATHER_TARGETS:
+        if exog[col].isna().any() and col in target_indexed.columns:
+            lagged = pd.to_numeric(target_indexed[col], errors="coerce").shift(1)
+            exog[col] = exog[col].fillna(lagged).bfill().ffill().fillna(0.0)
+    return exog
+
+
+def build_weather_val_exog(
+    train_indexed: pd.DataFrame,
+    val_indexed: pd.DataFrame,
+    nwp_df: pd.DataFrame | None = None,
+) -> pd.DataFrame:
+    """为气象验证期构造严格无泄露的外生气象输入（优先使用验证期 NWP 预报，否则按训练集日周期气候态外推）。"""
+    idx = val_indexed.index
+    exog = pd.DataFrame(index=idx, columns=list(WEATHER_TARGETS), dtype=float)
+    if nwp_df is not None and not nwp_df.empty:
+        nwp_idx = nwp_df.copy()
+        if "timestamp" in nwp_idx.columns:
+            nwp_idx["timestamp"] = pd.to_datetime(nwp_idx["timestamp"], utc=True, format="ISO8601")
+            nwp_idx = nwp_idx.drop_duplicates("timestamp", keep="last").set_index("timestamp")
+        nwp_aligned = nwp_idx.reindex(idx)
+        for col in WEATHER_TARGETS:
+            if col in nwp_aligned.columns:
+                exog[col] = pd.to_numeric(nwp_aligned[col], errors="coerce")
+
+    if exog.isna().any().any():
+        # 对无 NWP 覆盖的验证点，使用训练集各 15min 槽位均值 + 训练集末值指数衰减构造无泄露外生气象基准
+        tr = train_indexed.copy()
+        tr_slots = tr.index.hour * 4 + tr.index.minute // 15
+        val_slots = idx.hour * 4 + idx.minute // 15
+        decay = np.exp(-np.arange(len(idx), dtype=float) / 16.0)
+        for col in WEATHER_TARGETS:
+            if not exog[col].isna().any():
+                continue
+            s_tr = pd.to_numeric(tr[col], errors="coerce").dropna() if col in tr.columns else pd.Series(dtype=float)
+            if s_tr.empty:
+                exog[col] = exog[col].fillna(0.0)
+                continue
+            slot_mean = s_tr.groupby(tr_slots[: len(s_tr)] if len(s_tr) == len(tr) else tr.loc[s_tr.index].index.hour * 4 + tr.loc[s_tr.index].index.minute // 15).mean()
+            overall_mean = float(s_tr.mean())
+            last_val = float(s_tr.iloc[-1])
+            clim = pd.Series([float(slot_mean.get(sl, overall_mean)) for sl in val_slots], index=idx, dtype=float)
+            fallback = pd.Series(decay * last_val + (1.0 - decay) * clim.to_numpy(dtype=float), index=idx, dtype=float)
+            if col in ("wind_speed_mps", "solar_radiation_wm2"):
+                fallback = fallback.clip(lower=0.0)
+            exog[col] = exog[col].fillna(fallback)
+    return exog
+
+
+def _parse_optional_bool(value: object) -> bool | None:
+    """解析可选布尔参数：None / '' / 'auto' 返回 None（跟随配置），否则返回明确布尔值。"""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return value
+    s = str(value).strip().lower()
+    if s in {"", "auto", "default", "null", "none"}:
+        return None
+    if s in {"1", "true", "yes", "on", "enabled"}:
+        return True
+    if s in {"0", "false", "no", "off", "disabled", "nwp_only"}:
+        return False
+    return None
+
+
+def is_local_weather_calibration_enabled(
+    point_id: str | None,
+    explicit_override: bool | None = None,
+) -> bool:
+    """判断指定预测点是否启用本地微气象历史校准（优先级：单次请求覆写 > 单点微气象配置 > 全局设置 > 默认启用）。"""
+    if explicit_override is not None:
+        return bool(explicit_override)
+    settings = DB.get_settings()
+    if point_id:
+        mw_cfg = settings.get(micro_weather_config_key(point_id))
+        if isinstance(mw_cfg, dict):
+            if "enable_local_calibration" in mw_cfg and mw_cfg["enable_local_calibration"] is not None:
+                parsed = _parse_optional_bool(mw_cfg["enable_local_calibration"])
+                if parsed is not None:
+                    return parsed
+            fm = str(mw_cfg.get("fusion_method") or "").strip().lower()
+            if fm in {"nwp_only", "none", "disabled", "off"}:
+                return False
+            if fm in {"rolling_bias_correction", "mos", "enabled"}:
+                return True
+    global_flag = _parse_optional_bool(settings.get("localWeatherCalibration"))
+    if global_flag is not None:
+        return global_flag
+    return True
+
+
+def load_weather_training_frame(
+    point_id: str | None,
+    target_date: str | None = None,
+    use_local_weather: bool | None = None,
+) -> tuple[pd.DataFrame, dict[str, object]]:
+    """融合公开 NWP 与（可选的）本地微气象观测，构建连续无断层的气象训练样本。"""
+    cal_enabled = is_local_weather_calibration_enabled(point_id, use_local_weather)
+    if cal_enabled:
+        local, local_meta = resolve_weather_observation_frame(point_id)
+    else:
+        local = pd.DataFrame()
+        local_meta = {
+            "requested_point_id": point_id,
+            "source_point_ids": [],
+            "inherited_from": None,
+            "obs_count": 0,
+        }
+    nwp = _load_point_nwp_frame(point_id, limit=3000)
+    nwp_count = len(nwp)
 
     overlap_count = 0
     mean_bias: dict[str, float | None] = {col: None for col in WEATHER_TARGETS}
@@ -415,10 +579,14 @@ def load_weather_training_frame(point_id: str | None) -> tuple[pd.DataFrame, dic
         if overlap_count > 0:
             for col in WEATHER_TARGETS:
                 mean_bias[col] = round(float((merged[f"{col}_local"] - merged[f"{col}_nwp"]).mean()), 3)
-        # 优先采用本地微气象观测值，缺失时段由历史/当前 NWP 补齐
         local_idx = local.set_index("timestamp")[list(WEATHER_TARGETS)]
         nwp_idx = nwp.set_index("timestamp")[list(WEATHER_TARGETS)]
-        combined = local_idx.combine_first(nwp_idx).sort_index().reset_index()
+        local_is_recent = abs((nwp_idx.index.max() - local_idx.index.max()).total_seconds()) <= 14 * 86400
+        if len(local) >= 64 and local_is_recent and not target_date:
+            # 启用微气象校准且近期本地观测充足时，训练目标严格限定在本地实测观测序列，避免未来无实测的 NWP 稀释偏差学习
+            combined = local_idx.sort_index().reset_index()
+        else:
+            combined = local_idx.combine_first(nwp_idx).sort_index().reset_index()
     elif not local.empty:
         combined = local[["timestamp", *WEATHER_TARGETS]].copy()
     elif not nwp.empty:
@@ -426,14 +594,20 @@ def load_weather_training_frame(point_id: str | None) -> tuple[pd.DataFrame, dic
     else:
         combined = pd.DataFrame()
 
+    # 切分跨年/跨周大断层，保留目标日所在（或最新且样本充足的）连续气象序列
+    if not combined.empty:
+        combined = _select_contiguous_weather_segment(combined, max_gap_days=7, target_date=target_date)
+
     meta = {
+        "local_calibration_enabled": cal_enabled,
         "local_obs_count": int(len(local)),
         "local_weather_sources": local_meta.get("source_point_ids", []),
         "inherited_weather_point": local_meta.get("inherited_from"),
         "nwp_history_count": int(nwp_count),
         "overlap_count": int(overlap_count),
         "nwp_bias_vs_local": mean_bias,
-        "fusion_mode": "public_nwp_plus_local_micro_weather",
+        "segment_samples": int(len(combined)),
+        "fusion_mode": "public_nwp_plus_local_micro_weather" if (cal_enabled and len(local) > 0) else "nwp_only",
     }
     return combined, meta
 
@@ -545,31 +719,37 @@ def object_record(object_id: str | None, fallback_point_id: str | None = None) -
 
 
 def capacity_limits(point_id: str | None, object_id: str | None = None) -> dict[str, float]:
-    """Resolve physical output limits for the selected grid, plant or unit."""
+    """解析指定预测点/对象的物理出力与负荷上限约束（包含 pv/wind/load 三类容量）。"""
     point = point_record(point_id) if point_id else None
-    obj = object_record(object_id, point_id)
     if not point:
         return {}
     pv = float(point.get("pv", 0) or 0)
     wind = float(point.get("wind", 0) or 0)
+    load_cap = float(point.get("load_capacity_kw", 0) or 0)
+    # 仅当调用方显式指定了特定预测对象（且与点位主编号不同）时，才按对象技术类型覆写点位容量；
+    # 避免未指定对象时被历史种子对象（如 OBJ-GRID）压缩 forecast_points 中的最新装机。
+    obj = object_record(object_id, None) if object_id and str(object_id) != str(point_id) else None
     if obj:
         technology = str(obj.get("technology") or "mixed")
         capacity = float(obj.get("capacity_kw", 0) or 0)
-        if technology == "pv":
-            pv, wind = capacity, 0.0
-        elif technology == "wind":
-            pv, wind = 0.0, capacity
-        elif technology == "load":
-            pv, wind = 0.0, 0.0
-        elif capacity > 0 and technology == "mixed":
-            total = max(pv + wind, 1.0)
-            scale = capacity / total
-            pv, wind = pv * scale, wind * scale
-    limits = {}
+        if technology == "pv" and capacity > 0:
+            pv, wind, load_cap = capacity, 0.0, 0.0
+        elif technology == "wind" and capacity > 0:
+            pv, wind, load_cap = 0.0, capacity, 0.0
+        elif technology == "load" and capacity > 0:
+            pv, wind, load_cap = 0.0, 0.0, capacity
+        elif capacity > 0 and technology == "mixed" and (pv + wind) > 0:
+            # 仅当对象容量与点位装机同源或为子单元拆分时按比例折算
+            if str(obj.get("object_type") or "") != "grid":
+                scale = capacity / max(pv + wind, 1.0)
+                pv, wind = pv * scale, wind * scale
+    limits: dict[str, float] = {}
     if pv > 0:
         limits["pv_power_kw"] = pv
     if wind > 0:
         limits["wind_power_kw"] = wind
+    if load_cap > 0:
+        limits["load_kw"] = load_cap
     return limits
 
 
@@ -605,6 +785,112 @@ def prepare_power_training_frame(frame: pd.DataFrame) -> tuple[pd.DataFrame, dic
 def energy_targets_for(frame: pd.DataFrame, minimum_samples: int = 32) -> tuple[str, ...]:
     available = tuple(target for target in ENERGY_TARGETS if target in frame and int(frame[target].notna().sum()) >= minimum_samples)
     return available or ENERGY_TARGETS
+
+
+def normalize_effective_domain(point_id: str | None, target_kind: str, requested_domain: str | None = None) -> str:
+    """解析模型训练与推理归属的专业域（weather / renewable / load / ''），用于混合点分域隔离。"""
+    req = str(requested_domain or "").strip().lower()
+    if req in {"weather", "renewable", "load"}:
+        return req
+    if target_kind == "weather":
+        return "weather"
+    pt = point_record(point_id) if point_id else None
+    if pt:
+        pt_dom = str(pt.get("domain") or "").strip().lower()
+        if pt_dom in {"weather", "renewable", "load"}:
+            return pt_dom
+    return ""
+
+
+def resolve_energy_targets(
+    point_id: str | None,
+    frame: pd.DataFrame,
+    domain: str | None = None,
+    object_id: str | None = None,
+    minimum_samples: int = 32,
+) -> tuple[str, ...]:
+    """按点位专业域、装机配置与对象技术类型严格筛选能量预测目标列，杜绝跨库串写。"""
+    available = energy_targets_for(frame, minimum_samples=minimum_samples)
+    pt = point_record(point_id) if point_id else None
+    obj = object_record(object_id, None) if object_id and str(object_id) != str(point_id) else None
+    dom = str(domain or "").strip().lower()
+    pt_dom = str(pt.get("domain") or "").strip().lower() if pt else ""
+    obj_tech = str(obj.get("technology") or "").strip().lower() if obj else ""
+
+    if dom == "load" or pt_dom == "load" or obj_tech == "load":
+        return ("load_kw",) if "load_kw" in available else ("load_kw",)
+
+    if obj_tech == "pv":
+        return ("pv_power_kw",)
+    if obj_tech == "wind":
+        return ("wind_power_kw",)
+
+    if dom == "renewable" or pt_dom == "renewable":
+        pv_cap = float(pt.get("pv", 0) or 0) if pt else 0.0
+        wind_cap = float(pt.get("wind", 0) or 0) if pt else 0.0
+        selected: list[str] = []
+        if pv_cap > 0 and "pv_power_kw" in available:
+            selected.append("pv_power_kw")
+        if wind_cap > 0 and "wind_power_kw" in available:
+            selected.append("wind_power_kw")
+        if not selected:
+            selected = [c for c in ("pv_power_kw", "wind_power_kw") if c in available]
+        return tuple(selected) or ("pv_power_kw", "wind_power_kw")
+
+    # 混合点位（如 P001）且未限定单域时，仅保留装机 > 0 且样本充足的目标列
+    if pt:
+        selected = []
+        if float(pt.get("pv", 0) or 0) > 0 and "pv_power_kw" in available:
+            selected.append("pv_power_kw")
+        if float(pt.get("wind", 0) or 0) > 0 and "wind_power_kw" in available:
+            selected.append("wind_power_kw")
+        if float(pt.get("load_capacity_kw", 0) or 0) > 0 and "load_kw" in available:
+            selected.append("load_kw")
+        if selected:
+            return tuple(selected)
+    return available
+
+
+def scale_demo_frame_for_point(
+    demo_df: pd.DataFrame,
+    point_id: str | None,
+    object_id: str | None = None,
+) -> pd.DataFrame:
+    """无实测点位冷启动回退演示基线时，按目标点位装机/额定负荷做物理比例缩放与无关列归零。"""
+    if demo_df.empty or not point_id:
+        return demo_df
+    pt = point_record(point_id)
+    if not pt:
+        return demo_df
+    scaled = demo_df.copy()
+    limits = capacity_limits(point_id, object_id)
+    # 基准演示数据参考容量（P001 初始全网基准）
+    pv_cap = float(limits.get("pv_power_kw", 0.0))
+    wind_cap = float(limits.get("wind_power_kw", 0.0))
+    load_cap = float(limits.get("load_kw", 0.0))
+
+    if "pv_power_kw" in scaled.columns:
+        if pv_cap <= 0:
+            scaled["pv_power_kw"] = 0.0
+        else:
+            src_max = float(pd.to_numeric(scaled["pv_power_kw"], errors="coerce").max() or 0.0)
+            if src_max > pv_cap:
+                scaled["pv_power_kw"] = pd.to_numeric(scaled["pv_power_kw"], errors="coerce").fillna(0.0) * (pv_cap / max(src_max, 1e-6))
+    if "wind_power_kw" in scaled.columns:
+        if wind_cap <= 0:
+            scaled["wind_power_kw"] = 0.0
+        else:
+            src_max = float(pd.to_numeric(scaled["wind_power_kw"], errors="coerce").max() or 0.0)
+            if src_max > wind_cap:
+                scaled["wind_power_kw"] = pd.to_numeric(scaled["wind_power_kw"], errors="coerce").fillna(0.0) * (wind_cap / max(src_max, 1e-6))
+    if "load_kw" in scaled.columns:
+        if load_cap <= 0:
+            scaled["load_kw"] = 0.0
+        else:
+            # 演示负荷基准峰值约 72~150 kW（对应全网 260 kW），按目标负荷容量等比缩放并限幅
+            ratio = load_cap / 260.0
+            scaled["load_kw"] = (pd.to_numeric(scaled["load_kw"], errors="coerce").fillna(0.0) * ratio).clip(0.0, load_cap)
+    return scaled
 
 
 def curtailment_summary(point_id: str | None = None) -> dict[str, object]:
@@ -644,37 +930,256 @@ def forecast_anchor(frame: pd.DataFrame) -> pd.Timestamp:
     return pd.Timestamp(now_dt()).floor("15min")
 
 
-def nwp_weather_frame(point_id: str, horizon: str, future_index: pd.DatetimeIndex) -> pd.DataFrame:
-    """多气象信源（Open-Meteo / Visual Crossing / Solcast / Meteoblue）缓存优先 + 加权融合，带确定性兜底。"""
+def weather_forecast_anchor(local_weather: pd.DataFrame | None = None) -> pd.Timestamp:
+    """气象起报锚点：若本地观测在 48 小时内则紧接最新实测起报；否则以当前 UTC 15 分钟整点起报，避免锁死陈旧历史。"""
+    now_bucket = pd.Timestamp(now_dt()).floor("15min")
+    if local_weather is not None and not local_weather.empty and "timestamp" in local_weather.columns:
+        latest = pd.Timestamp(local_weather["timestamp"].max())
+        if latest.tzinfo is None:
+            latest = latest.tz_localize("UTC")
+        latest = latest.tz_convert("UTC")
+        if abs((now_bucket - latest).total_seconds()) <= 48 * 3600:
+            return latest
+    return now_bucket
+
+
+def energy_forecast_anchor(frame: pd.DataFrame | None = None) -> pd.Timestamp:
+    """新能源/负荷起报锚点：近期（48h 内）有实测则紧接最新实测起报，否则切至当前 UTC 15 分钟整点以实时对齐绑定气象预报。"""
+    return weather_forecast_anchor(frame)
+
+
+_NWP_OUTLIER_FLOOR: dict[str, float] = {
+    "wind_speed_mps": 1.5,
+    "temperature_c": 2.0,
+    "solar_radiation_wm2": 60.0,
+}
+
+_DEFAULT_NWP_WEIGHTS: dict[str, float] = {
+    "openmeteo-icon": 0.35,
+    "visual-crossing": 0.20,
+    "solcast-solar": 0.25,
+    "meteoblue-nems": 0.20,
+    "noaa-gfs": 0.15,
+}
+
+
+def resolve_nwp_metric_weights(point_id: str | None = None) -> dict[str, dict[str, float]]:
+    """按「单点分要素权重 -> 全局分要素权重 -> 全局扁平权重 -> 默认先验」解析三要素各自的多源权重表。"""
     settings = DB.get_settings()
-    src_weights: dict[str, float] = settings.get("nwpWeights") if isinstance(settings.get("nwpWeights"), dict) else {
-        "openmeteo-icon": 0.35, "visual-crossing": 0.20, "solcast-solar": 0.25, "meteoblue-nems": 0.20, "noaa-gfs": 0.15,
+    base = settings.get("nwpWeights") if isinstance(settings.get("nwpWeights"), dict) else _DEFAULT_NWP_WEIGHTS
+    pt_wm = settings.get(f"nwpWeightsByPoint.{point_id}") if point_id else None
+    glob_wm = settings.get("nwpWeightsByMetric")
+    out: dict[str, dict[str, float]] = {}
+    for col in WEATHER_TARGETS:
+        if isinstance(pt_wm, dict) and isinstance(pt_wm.get(col), dict) and pt_wm[col]:
+            out[col] = {str(k): max(0.0, float(v)) for k, v in pt_wm[col].items()}
+        elif isinstance(glob_wm, dict) and isinstance(glob_wm.get(col), dict) and glob_wm[col]:
+            out[col] = {str(k): max(0.0, float(v)) for k, v in glob_wm[col].items()}
+        else:
+            out[col] = {str(k): max(0.0, float(v)) for k, v in base.items()}
+    return out
+
+
+def optimize_nwp_weights(
+    point_id: str = "P008",
+    horizon: str = "day_ahead",
+    save: bool = True,
+) -> dict[str, object]:
+    """按历史实测误差（1/RMSE²）为风速/气温/太阳辐射分别计算多源 NWP 最优权重并可选持久化。"""
+    pt = point_record(point_id)
+    effective_pid = point_id
+    if pt and pt.get("domain") not in ("weather", "mixed") and pt.get("weather_point_id"):
+        effective_pid = str(pt["weather_point_id"])
+
+    sources_meta = DB.list_nwp_sources()
+    enabled_sources = [str(s["source_id"]) for s in sources_meta if s.get("enabled", True)]
+    source_name_map = {str(s["source_id"]): str(s["name"]) for s in sources_meta}
+    obs_df, _ = resolve_weather_observation_frame(effective_pid)
+    obs_idx = obs_df.set_index("timestamp")[list(WEATHER_TARGETS)] if not obs_df.empty else pd.DataFrame(columns=list(WEATHER_TARGETS))
+
+    # 读取该点位全周期最新发行版多源历史 NWP，提升与本地实测的重叠样本数
+    raw_rows = DB.list_nwp_forecasts(effective_pid, None, 6000)
+    per_source_df: dict[str, pd.DataFrame] = {}
+    if raw_rows:
+        df_all = pd.DataFrame(raw_rows)
+        if not df_all.empty and "target_time_utc" in df_all.columns:
+            df_all["timestamp"] = pd.to_datetime(df_all["target_time_utc"], utc=True, format="ISO8601")
+            for sid, grp in df_all.groupby("source_id"):
+                sid_str = str(sid)
+                if enabled_sources and sid_str not in enabled_sources:
+                    continue
+                g = grp.sort_values(["timestamp", "issued_at_utc"]).drop_duplicates("timestamp", keep="last").set_index("timestamp")
+                per_source_df[sid_str] = g
+
+    weights_by_metric: dict[str, dict[str, float]] = {}
+    rankings_by_metric: dict[str, list[dict[str, object]]] = {}
+    modes_by_metric: dict[str, str] = {}
+
+    candidate_ids = list(dict.fromkeys([*enabled_sources, *per_source_df.keys()]))
+    if not candidate_ids:
+        candidate_ids = list(_DEFAULT_NWP_WEIGHTS.keys())
+
+    for col in WEATHER_TARGETS:
+        floor_err = max(0.05, _NWP_OUTLIER_FLOOR.get(col, 1.0) * 0.15)
+        scores: dict[str, float] = {}
+        col_ranks: list[dict[str, object]] = []
+        has_obs_match = False
+
+        if not obs_idx.empty and col in obs_idx.columns:
+            actual_s = pd.to_numeric(obs_idx[col], errors="coerce").dropna()
+        else:
+            actual_s = pd.Series(dtype=float)
+
+        for sid in candidate_ids:
+            gdf = per_source_df.get(sid)
+            if gdf is not None and col in gdf.columns:
+                pred_s = pd.to_numeric(gdf[col], errors="coerce").dropna()
+            else:
+                pred_s = pd.Series(dtype=float)
+            m = metric_values(actual_s, pred_s, target=col) if (not actual_s.empty and not pred_s.empty) else metric_values(pd.Series(dtype=float), pd.Series(dtype=float), target=col)
+            n_match = int(m.get("sample_count") or 0)
+            if n_match >= 4 and m.get("rmse") is not None:
+                has_obs_match = True
+                eff_rmse = max(float(m["rmse"]), floor_err)
+                # 1/RMSE² 反方差定权：显著提升高准度信源权重、压低高误差源权重
+                scores[sid] = 1.0 / (eff_rmse ** 2)
+            col_ranks.append({
+                "source_id": sid,
+                "name": source_name_map.get(sid, sid),
+                "sample_count": n_match,
+                "metrics": m,
+            })
+
+        if has_obs_match and scores:
+            modes_by_metric[col] = "observed_inv_rmse2"
+            # 对无历史重叠样本的启用源给极小探索底权（或 0），保证已有实测优势源主导
+            min_score = min(scores.values())
+            for sid in candidate_ids:
+                if sid not in scores and sid in per_source_df:
+                    scores[sid] = min_score * 0.1
+            total_s = sum(scores.values()) or 1.0
+            norm_w = {sid: round(scores.get(sid, 0.0) / total_s, 4) for sid in candidate_ids}
+        else:
+            # 尚无本地实测重叠时，基于多源一致度（距离群体中位数越近权重越高）或等权分配
+            modes_by_metric[col] = "consensus_equal"
+            avail = [sid for sid in candidate_ids if sid in per_source_df] or candidate_ids
+            eq = round(1.0 / max(len(avail), 1), 4)
+            norm_w = {sid: (eq if sid in avail else 0.0) for sid in candidate_ids}
+
+        # 精确补齐四舍五入尾差使和为 1.0
+        if norm_w:
+            top_sid = max(norm_w, key=lambda k: norm_w[k])
+            diff = round(1.0 - sum(norm_w.values()), 4)
+            norm_w[top_sid] = round(max(0.0, norm_w[top_sid] + diff), 4)
+
+        weights_by_metric[col] = norm_w
+        for item in col_ranks:
+            item["weight"] = norm_w.get(str(item["source_id"]), 0.0)
+        col_ranks.sort(key=lambda x: (-float(x["weight"]), float((x["metrics"] or {}).get("rmse") or 1e9)))
+        rankings_by_metric[col] = col_ranks
+
+    # 汇总三要素平均权重写回兼容字段 nwpWeights
+    avg_weights: dict[str, float] = {}
+    for sid in candidate_ids:
+        vals = [weights_by_metric[c].get(sid, 0.0) for c in WEATHER_TARGETS]
+        avg_weights[sid] = round(float(np.mean(vals)), 4)
+
+    if save:
+        settings = DB.get_settings()
+        glob_wm = settings.get("nwpWeightsByMetric") if isinstance(settings.get("nwpWeightsByMetric"), dict) else {}
+        merged_glob = {**glob_wm, **weights_by_metric}
+        DB.save_settings({
+            f"nwpWeightsByPoint.{effective_pid}": weights_by_metric,
+            "nwpWeightsByMetric": merged_glob,
+            "nwpWeights": avg_weights,
+        })
+        _HOT_CACHE.invalidate()
+
+    return {
+        "point_id": point_id,
+        "effective_weather_point_id": effective_pid,
+        "horizon": horizon,
+        "saved": bool(save),
+        "modes_by_metric": modes_by_metric,
+        "weights_by_metric": weights_by_metric,
+        "avg_weights": avg_weights,
+        "rankings_by_metric": rankings_by_metric,
+        "generated_at": now_iso(),
     }
+
+
+def _fuse_nwp_rows_to_index(
+    rows: list[dict[str, object]],
+    future_index: pd.DatetimeIndex,
+    src_weights: dict[str, float] | dict[str, dict[str, float]],
+    enabled_set: set[str],
+) -> pd.DataFrame | None:
+    """多源 NWP 按要素加权融合，内置 >=3 源单点离群自动降权熔断（防单源故障尖峰拉飞整条曲线）。"""
+    if not rows:
+        return None
+    nwp = pd.DataFrame(rows)
+    if nwp.empty or "target_time_utc" not in nwp.columns:
+        return None
+    nwp["timestamp"] = pd.to_datetime(nwp["target_time_utc"], utc=True, format="ISO8601")
+    if enabled_set:
+        filtered = nwp[nwp["source_id"].isin(enabled_set)]
+        if not filtered.empty:
+            nwp = filtered
+    is_per_metric = bool(src_weights) and any(col in src_weights and isinstance(src_weights[col], dict) for col in WEATHER_TARGETS)
+    fused = pd.DataFrame(index=future_index, columns=list(WEATHER_TARGETS), dtype=float)
+    grouped = {
+        str(sid): grp.sort_values(["timestamp", "issued_at_utc"]).drop_duplicates("timestamp", keep="last").set_index("timestamp")
+        for sid, grp in nwp.groupby("source_id")
+    }
+    for col in WEATHER_TARGETS:
+        col_w_map = src_weights.get(col, {}) if is_per_metric else src_weights
+        mat_dict: dict[str, pd.Series] = {}
+        for sid, g in grouped.items():
+            if col in g.columns:
+                mat_dict[sid] = pd.to_numeric(g[col], errors="coerce").reindex(future_index)
+        if not mat_dict:
+            continue
+        mat = pd.DataFrame(mat_dict, index=future_index)
+        # 逐时刻离群熔断：当某时刻 >=3 个有效源，偏离中位数超过 3.5 * max(MAD*1.4826, floor) 的单源权重临时降为 5%
+        floor_scale = _NWP_OUTLIER_FLOOR.get(col, 1.5)
+        valid_cnt = mat.notna().sum(axis=1)
+        med = mat.median(axis=1)
+        mad = mat.sub(med, axis=0).abs().median(axis=1) * 1.4826
+        tol = np.maximum(mad, floor_scale) * 3.5
+
+        num_acc = pd.Series(0.0, index=future_index)
+        den_acc = pd.Series(0.0, index=future_index)
+        for sid in mat.columns:
+            s = mat[sid]
+            base_w = max(0.001, float(col_w_map.get(sid, 0.2))) if isinstance(col_w_map, dict) else 0.2
+            is_outlier = (valid_cnt >= 3) & s.notna() & ((s - med).abs() > tol)
+            eff_w = pd.Series(base_w, index=future_index, dtype=float).where(~is_outlier, base_w * 0.05)
+            num_acc = num_acc + s.fillna(0.0) * eff_w
+            den_acc = den_acc + s.notna().astype(float) * eff_w
+        fused[col] = num_acc.where(den_acc > 0) / den_acc.where(den_acc > 0)
+    if int(fused.notna().all(axis=1).sum()) >= max(1, len(future_index) // 2):
+        return fused.interpolate(method="time").ffill().bfill()
+    return None
+
+
+def nwp_weather_frame(point_id: str, horizon: str, future_index: pd.DatetimeIndex) -> pd.DataFrame:
+    """多气象信源按要素加权融合（含离群熔断）+ 跨尺度复用 + 在线拉取，带防死直线兜底。"""
+    settings = DB.get_settings()
+    weights_by_metric = resolve_nwp_metric_weights(point_id)
+    src_weights: dict[str, float] = settings.get("nwpWeights") if isinstance(settings.get("nwpWeights"), dict) else dict(_DEFAULT_NWP_WEIGHTS)
     enabled_set = {str(s["source_id"]) for s in DB.list_nwp_sources() if s.get("enabled")}
 
-    # 1. 优先融合 SQLite 中多信源缓存的 NWP 预测
+    # 1. 优先融合 SQLite 中该周期多信源缓存的 NWP 预测（按要素权重 + 离群熔断）
     cached = DB.list_nwp_forecasts(point_id, horizon, max(horizon_count(horizon) * 6, 192))
-    nwp = pd.DataFrame(cached)
-    if not nwp.empty:
-        nwp["timestamp"] = pd.to_datetime(nwp["target_time_utc"], utc=True, format="ISO8601")
-        if enabled_set:
-            filtered = nwp[nwp["source_id"].isin(enabled_set)]
-            if not filtered.empty:
-                nwp = filtered
-        # 按各信源加权融合（同信源取最新发行版）
-        fused = pd.DataFrame(index=future_index, columns=list(WEATHER_TARGETS), dtype=float)
-        for col in WEATHER_TARGETS:
-            num_acc = pd.Series(0.0, index=future_index)
-            den_acc = pd.Series(0.0, index=future_index)
-            for sid, grp in nwp.groupby("source_id"):
-                g = grp.sort_values(["timestamp", "issued_at_utc"]).drop_duplicates("timestamp", keep="last").set_index("timestamp")
-                s = pd.to_numeric(g[col], errors="coerce").reindex(future_index)
-                w = max(0.01, float(src_weights.get(str(sid), 0.25)))
-                num_acc = num_acc + s.fillna(0.0) * w
-                den_acc = den_acc + s.notna().astype(float) * w
-            fused[col] = num_acc.where(den_acc > 0) / den_acc.where(den_acc > 0)
-        if fused.notna().all(axis=1).sum() >= max(1, len(future_index) // 2):
-            return fused.interpolate(method="time").ffill().bfill()
+    fused = _fuse_nwp_rows_to_index(cached, future_index, weights_by_metric, enabled_set)
+    if fused is not None:
+        return fused
+
+    # 1b. 若当前周期缓存未覆盖目标窗口，跨周期复用该点位（如 week_ahead 已拉回的 7 天实时预报）
+    cross_cached = DB.list_nwp_forecasts(point_id, None, max(horizon_count(horizon) * 8, 1200))
+    fused_cross = _fuse_nwp_rows_to_index(cross_cached, future_index, weights_by_metric, enabled_set)
+    if fused_cross is not None:
+        return fused_cross
 
     # 2. 缓存不足时，调用多信源适配器（Open-Meteo / Visual Crossing / Solcast / Meteoblue）并行拉取并分别落库
     point = point_record(point_id)
@@ -693,10 +1198,27 @@ def nwp_weather_frame(point_id: str, horizon: str, future_index: pd.DatetimeInde
         provider_frame, per_source_frames, _ = multi.fetch_multi("forecast", future_index[0], future_index[-1])
 
     if provider_frame.empty:
-        template = pd.DataFrame(load_template_rows(horizon))
-        provider_frame = template.set_index(pd.to_datetime(template["timestamp"], utc=True, format="ISO8601"))[list(WEATHER_TARGETS)]
-        provider_frame.index = future_index[: len(provider_frame)]
-        per_source_frames = {"openmeteo-icon": provider_frame}
+        # 优先取库内该点（或 P008）最新具有真实物理波动的 NWP 序列按 15min 槽位相位映射，杜绝退化成平坦死直线
+        hist_nwp = _load_point_nwp_frame(point_id, limit=2000)
+        if hist_nwp.empty and point_id != "P008":
+            hist_nwp = _load_point_nwp_frame("P008", limit=2000)
+        hist_nwp = _select_contiguous_weather_segment(hist_nwp, max_gap_days=7) if not hist_nwp.empty else hist_nwp
+        has_variance = (
+            not hist_nwp.empty
+            and len(hist_nwp) >= 16
+            and (float(hist_nwp["wind_speed_mps"].std()) > 0.05 or float(hist_nwp["temperature_c"].std()) > 0.05)
+        )
+        if has_variance:
+            seq = hist_nwp[list(WEATHER_TARGETS)].reset_index(drop=True)
+            n_seq = len(seq)
+            mapped = pd.DataFrame([seq.iloc[i % n_seq] for i in range(len(future_index))], index=future_index)
+            provider_frame = mapped
+            per_source_frames = {"openmeteo-icon": provider_frame}
+        else:
+            template = pd.DataFrame(load_template_rows(horizon))
+            provider_frame = template.set_index(pd.to_datetime(template["timestamp"], utc=True, format="ISO8601"))[list(WEATHER_TARGETS)]
+            provider_frame.index = future_index[: len(provider_frame)]
+            per_source_frames = {"openmeteo-icon": provider_frame}
 
     provider_frame = provider_frame.reindex(future_index).interpolate(method="time").ffill().bfill()
     issued_at = now_iso()
@@ -717,12 +1239,34 @@ def nwp_weather_frame(point_id: str, horizon: str, future_index: pd.DatetimeInde
     return provider_frame
 
 
-def fused_future_weather(point_id: str, horizon: str, future_index: pd.DatetimeIndex, local: pd.DataFrame | None = None) -> pd.DataFrame:
+def fused_future_weather(
+    point_id: str,
+    horizon: str,
+    future_index: pd.DatetimeIndex,
+    local: pd.DataFrame | None = None,
+    use_local_weather: bool | None = None,
+) -> pd.DataFrame:
     nwp = nwp_weather_frame(point_id, horizon, future_index)
+    cal_enabled = is_local_weather_calibration_enabled(point_id, use_local_weather)
+    # 仅在启用本地微气象校准，且本地观测与目标起报窗口相差不超过 7 天时才参与偏差订正
+    effective_local = None
+    nwp_for_fusion = nwp
+    if cal_enabled and local is not None and not local.empty and "timestamp" in local.columns and len(future_index):
+        latest_local = pd.Timestamp(local["timestamp"].max())
+        if latest_local.tzinfo is None:
+            latest_local = latest_local.tz_localize("UTC")
+        latest_local = latest_local.tz_convert("UTC")
+        if abs((future_index[0] - latest_local).total_seconds()) <= 7 * 86400:
+            effective_local = local
+            # 拼接历史 NWP 与未来 NWP，确保 fuse_weather 能与近期本地观测重叠并算出真实的滚动偏差
+            hist_nwp = _load_point_nwp_frame(point_id, limit=2000)
+            if not hist_nwp.empty:
+                hist_idx = hist_nwp.set_index("timestamp")[list(WEATHER_TARGETS)]
+                nwp_for_fusion = nwp.combine_first(hist_idx).sort_index()
     settings = DB.get_settings()
     mw_cfg = settings.get(micro_weather_config_key(point_id))
     bias_window = int((mw_cfg.get("bias_window") if isinstance(mw_cfg, dict) and mw_cfg.get("bias_window") else None) or settings.get("biasWindow", 96) or 96)
-    fused = fuse_weather(nwp, local=local, bias_window=bias_window)
+    fused = fuse_weather(nwp_for_fusion, local=effective_local, bias_window=bias_window)
     return fused.reindex(future_index)[list(WEATHER_TARGETS)].interpolate(method="time").ffill().bfill()
 
 
@@ -898,6 +1442,31 @@ MODEL_STRATEGIES = {
 }
 
 
+def _apply_energy_physical_bounds(
+    pred: pd.DataFrame,
+    targets: tuple[str, ...],
+    future_weather: pd.DataFrame,
+    limits: dict[str, float],
+) -> pd.DataFrame:
+    """对所有策略统一施加物理硬约束：夜间零辐照光伏归零（仅在辐照传感器存在有效昼夜信号时启用）、非负与容量上限截断。"""
+    out = pred.copy()
+    fw = future_weather.reindex(out.index).ffill().bfill() if not future_weather.empty else pd.DataFrame(index=out.index)
+    for col in targets:
+        if col not in out.columns:
+            continue
+        if col == "pv_power_kw" and "solar_radiation_wm2" in fw.columns:
+            rad = pd.to_numeric(fw["solar_radiation_wm2"], errors="coerce").fillna(0.0)
+            # 仅当输入气象包含有效日照信号（峰值 > 15 W/m²）时执行夜间零辐照强制归零；
+            # 若整段辐照恒为 0（例如辐射传感器缺测/离线），不盲目清零，避免误杀有效光伏曲线。
+            if len(rad) > 0 and float(rad.max()) > 15.0:
+                out[col] = np.where(rad <= 5.0, 0.0, out[col])
+        if col in limits:
+            out[col] = out[col].clip(0.0, limits[col])
+        elif col in ENERGY_TARGETS or col in ("wind_speed_mps", "solar_radiation_wm2"):
+            out[col] = out[col].clip(lower=0.0)
+    return out
+
+
 def apply_strategy_postprocess(
     base_pred: pd.DataFrame,
     history_indexed: pd.DataFrame,
@@ -908,18 +1477,14 @@ def apply_strategy_postprocess(
 ) -> pd.DataFrame:
     """对基线岭回归推理结果施加指定策略后处理（供在线预测与模型文件加载推理共用）。"""
     if strategy == "hybrid_ridge":
-        return base_pred
+        return _apply_energy_physical_bounds(base_pred, targets, future_weather, limits)
 
     if strategy == "ridge_baseline":
         smoothed = base_pred.copy()
         for col in targets:
             if col in smoothed.columns:
                 smoothed[col] = smoothed[col].rolling(3, min_periods=1, center=True).mean()
-                if col in limits:
-                    smoothed[col] = smoothed[col].clip(0.0, limits[col])
-                elif col in ENERGY_TARGETS or col in ("wind_speed_mps", "solar_radiation_wm2"):
-                    smoothed[col] = smoothed[col].clip(lower=0.0)
-        return smoothed
+        return _apply_energy_physical_bounds(smoothed, targets, future_weather, limits)
 
     if strategy == "seasonal_persistence":
         out = base_pred.copy()
@@ -934,11 +1499,7 @@ def apply_strategy_postprocess(
                     seasonal = pd.Series([slot_means[col].get(s, np.nan) for s in pred_slots], index=out.index)
                     seasonal = seasonal.fillna(out[col])
                     out[col] = 0.65 * seasonal + 0.35 * out[col]
-                    if col in limits:
-                        out[col] = out[col].clip(0.0, limits[col])
-                    elif col in ENERGY_TARGETS or col in ("wind_speed_mps", "solar_radiation_wm2"):
-                        out[col] = out[col].clip(lower=0.0)
-        return out
+        return _apply_energy_physical_bounds(out, targets, future_weather, limits)
 
     if strategy == "nonlinear_boost":
         out = base_pred.copy()
@@ -947,29 +1508,59 @@ def apply_strategy_postprocess(
             if col not in out.columns:
                 continue
             if col == "wind_power_kw" and "wind_speed_mps" in fw.columns:
-                w = pd.to_numeric(fw["wind_speed_mps"], errors="coerce").fillna(0.0).clip(0.0, 25.0)
-                w_norm = (w / max(float(w.max()), 1.0)) ** 1.25
-                out[col] = out[col] * (0.88 + 0.22 * w_norm)
+                # 零均值相对风能非线性微调：避免与岭回归已有 wind_power_cube 特征双重叠加，仅在切入/切出与阵风偏离段做物理修正
+                w = pd.to_numeric(fw["wind_speed_mps"], errors="coerce").fillna(0.0).clip(0.0, 35.0)
+                hist_w = pd.to_numeric(history_indexed["wind_speed_mps"], errors="coerce").dropna() if "wind_speed_mps" in history_indexed.columns else pd.Series(dtype=float)
+                w_ref = max(float(hist_w.median()) if not hist_w.empty else float(w.mean()), 2.0)
+                rel_dev = np.clip((w - w_ref) / max(w_ref, 4.0), -1.0, 1.5)
+                adj = 1.0 + np.clip(0.03 * rel_dev * np.abs(rel_dev), -0.05, 0.06)
+                cut_in_scale = np.clip((w - 1.5) / 1.5, 0.0, 1.0)
+                cut_out_scale = np.where(w > 25.0, np.clip(1.0 - (w - 25.0) / 5.0, 0.0, 1.0), 1.0)
+                out[col] = out[col] * adj * cut_in_scale * cut_out_scale
             elif col == "pv_power_kw" and "solar_radiation_wm2" in fw.columns:
+                # 零均值辐照非线性微调（仅在辐照传感器存在有效昼夜信号时启用夜间归零与辐照微调）
                 s = pd.to_numeric(fw["solar_radiation_wm2"], errors="coerce").fillna(0.0).clip(lower=0.0)
-                s_norm = (s / max(float(s.max()), 1.0)) ** 0.92
-                out[col] = np.where(s <= 5.0, 0.0, out[col] * (0.90 + 0.18 * s_norm))
+                if len(s) > 0 and float(s.max()) > 15.0:
+                    hist_s = pd.to_numeric(history_indexed["solar_radiation_wm2"], errors="coerce").dropna() if "solar_radiation_wm2" in history_indexed.columns else pd.Series(dtype=float)
+                    s_pos = hist_s[hist_s > 20.0] if not hist_s.empty else s[s > 20.0]
+                    s_ref = max(float(s_pos.mean()) if not s_pos.empty else 250.0, 50.0)
+                    s_dev = np.clip((s - s_ref) / max(s_ref, 100.0), -1.0, 1.5)
+                    out[col] = np.where(s <= 5.0, 0.0, out[col] * (1.0 + np.clip(0.025 * s_dev, -0.04, 0.04)))
             elif col == "load_kw" and "temperature_c" in fw.columns:
+                # 极地热惯性相对偏差微调：以训练集历史均值气温为基准，避免与岭回归已有采暖温差特征双倍放大
                 t_c = pd.to_numeric(fw["temperature_c"], errors="coerce").fillna(0.0)
                 w_spd = pd.to_numeric(fw.get("wind_speed_mps"), errors="coerce").fillna(0.0).clip(0.0, 30.0) if "wind_speed_mps" in fw.columns else pd.Series(0.0, index=fw.index)
-                hist_t = pd.to_numeric(history_indexed["temperature_c"].tail(16), errors="coerce").dropna() if "temperature_c" in history_indexed.columns else pd.Series(dtype=float)
-                t_concat = pd.concat([hist_t, t_c])
+                hist_t_all = pd.to_numeric(history_indexed["temperature_c"], errors="coerce").dropna() if "temperature_c" in history_indexed.columns else pd.Series(dtype=float)
+                hist_w_all = pd.to_numeric(history_indexed["wind_speed_mps"], errors="coerce").dropna() if "wind_speed_mps" in history_indexed.columns else pd.Series(dtype=float)
+                t_base = float(hist_t_all.mean()) if not hist_t_all.empty else float(t_c.mean())
+                w_base = float(hist_w_all.mean()) if not hist_w_all.empty else float(w_spd.mean())
+                t_concat = pd.concat([hist_t_all.tail(16), t_c])
                 t_inertia = t_concat.rolling(16, min_periods=1).mean().reindex(fw.index).fillna(t_c)
-                cold_boost = np.clip((0.0 - t_inertia) / 65.0, -0.05, 0.14)
-                wind_chill_boost = np.clip(np.maximum(0.0, 5.0 - t_c) * np.sqrt(w_spd) / 900.0, 0.0, 0.08)
-                out[col] = out[col] * (1.0 + cold_boost + wind_chill_boost)
-            if col in limits:
-                out[col] = out[col].clip(0.0, limits[col])
-            elif col in ENERGY_TARGETS or col in ("wind_speed_mps", "solar_radiation_wm2"):
-                out[col] = out[col].clip(lower=0.0)
-        return out
+                # 仅当持续降温相对历史稳态偏冷/偏暖或阵风突增时，施加小幅热惯性滞后修正（幅度严格限制在 [-4%, +6%]）
+                cold_delta = np.clip((t_base - t_inertia) / 220.0, -0.04, 0.05)
+                chill_delta = np.clip((np.sqrt(w_spd) - np.sqrt(max(w_base, 0.0))) * 0.008, -0.015, 0.02)
+                out[col] = out[col] * (1.0 + np.clip(cold_delta + chill_delta, -0.04, 0.06))
+            elif col == "wind_speed_mps":
+                # 南极下降风非对称阵风修正与 NWP 物理锚定
+                nwp_w = pd.to_numeric(fw["wind_speed_mps"], errors="coerce").fillna(out[col]) if "wind_speed_mps" in fw.columns else out[col]
+                gust_factor = 1.0 + np.clip((nwp_w - 8.0) / 80.0, -0.04, 0.09)
+                out[col] = (0.65 * out[col] + 0.35 * nwp_w * gust_factor).rolling(3, min_periods=1, center=True).mean().clip(0.0, 45.0)
+            elif col == "temperature_c":
+                # 极地辐射增温与强风混合热惯性修正
+                nwp_t = pd.to_numeric(fw["temperature_c"], errors="coerce").fillna(out[col]) if "temperature_c" in fw.columns else out[col]
+                rad = pd.to_numeric(fw.get("solar_radiation_wm2"), errors="coerce").fillna(0.0).clip(0.0, 1400.0) if "solar_radiation_wm2" in fw.columns else pd.Series(0.0, index=out.index)
+                wspd = pd.to_numeric(fw.get("wind_speed_mps"), errors="coerce").fillna(0.0).clip(0.0, 45.0) if "wind_speed_mps" in fw.columns else pd.Series(0.0, index=out.index)
+                rad_warm = np.clip(rad / 1200.0 * 0.45, 0.0, 0.45)
+                mix_cool = np.clip(np.sqrt(wspd) * 0.06, 0.0, 0.35)
+                out[col] = (0.70 * out[col] + 0.30 * (nwp_t + rad_warm - mix_cool)).clip(-75.0, 25.0)
+            elif col == "solar_radiation_wm2":
+                # 低照度夜间归零门限 + 晴空包络平滑
+                nwp_s = pd.to_numeric(fw["solar_radiation_wm2"], errors="coerce").fillna(out[col]).clip(0.0, 1400.0) if "solar_radiation_wm2" in fw.columns else out[col]
+                blended = (0.60 * out[col] + 0.40 * nwp_s).rolling(3, min_periods=1, center=True).mean()
+                out[col] = np.where((nwp_s <= 5.0) & (out[col] <= 12.0), 0.0, blended).clip(0.0, 1400.0)
+        return _apply_energy_physical_bounds(out, targets, future_weather, limits)
 
-    return base_pred
+    return _apply_energy_physical_bounds(base_pred, targets, future_weather, limits)
 
 
 def predict_with_strategy(
@@ -980,11 +1571,18 @@ def predict_with_strategy(
     limits: dict[str, float],
     strategy: str,
     cache_key: str,
+    exog_weather: pd.DataFrame | None = None,
 ) -> pd.DataFrame:
     """按指定模型策略生成预测曲线，支撑同点位多模型横向对比与加权集成。"""
-    base_pred = cached_pipeline(history_indexed, targets, limits, f"{cache_key}:hybrid_ridge").predict(
-        horizon_steps, future_weather=future_weather
-    )
+    if exog_weather is not None and not exog_weather.empty:
+        pipe = IntegratedForecastPipeline().fit(
+            history_indexed, targets=targets, capacity_limits=limits, exog_weather=exog_weather
+        )
+        base_pred = pipe.predict(horizon_steps, future_weather=future_weather)
+    else:
+        base_pred = cached_pipeline(history_indexed, targets, limits, f"{cache_key}:hybrid_ridge").predict(
+            horizon_steps, future_weather=future_weather
+        )
     return apply_strategy_postprocess(base_pred, history_indexed, targets, future_weather, limits, strategy)
 
 
@@ -1000,8 +1598,9 @@ def compare_and_ensemble_models(
     strategies: list[str] | None = None,
     custom_weights: dict[str, float] | None = None,
     target_date: str | None = None,
+    use_local_weather: bool | None = None,
 ) -> dict[str, object]:
-    """对同一预测点运行多种已训练/候选模型，横向比较误差并生成加权平均集成结果（支持指定查询日期）。"""
+    """对同一预测点运行多种已训练/候选模型，横向比较误差并生成加权平均集成结果（支持指定查询日期与微气象校准开关）。"""
     if horizon not in HORIZONS:
         raise ValueError("unsupported horizon")
     kind = resolve_domain_kind(domain, None) or "combined"
@@ -1014,10 +1613,12 @@ def compare_and_ensemble_models(
         date_str = None
 
     limits = capacity_limits(point_id, object_id)
-    local_weather, _ = resolve_weather_observation_frame(point_id)
+    cal_enabled = is_local_weather_calibration_enabled(point_id, use_local_weather)
+    local_weather, _ = resolve_weather_observation_frame(point_id) if cal_enabled else (pd.DataFrame(), {})
     bounds = DB.get_data_date_bounds(point_id, "weather" if kind == "weather" else domain)
+    nwp_ref_df = _load_point_nwp_frame(point_id, limit=3000) if kind == "weather" else pd.DataFrame()
     if kind == "weather":
-        frame, _ = load_weather_training_frame(point_id)
+        frame, _ = load_weather_training_frame(point_id, target_date=date_str, use_local_weather=cal_enabled)
         targets = WEATHER_TARGETS
     else:
         frame = load_power_training_frame(point_id)
@@ -1030,7 +1631,7 @@ def compare_and_ensemble_models(
                 quantile=float(settings.get("curtailmentEnvelopeQuantile", 0.85) or 0.85),
                 drop_ratio=float(settings.get("curtailmentDropRatio", 0.45) or 0.45),
             )
-        targets = ("load_kw",) if domain == "load" else ("pv_power_kw", "wind_power_kw") if domain == "renewable" else energy_targets_for(frame)
+        targets = resolve_energy_targets(point_id, frame, domain=domain, object_id=object_id)
 
     def _empty_compare_result(reason: str) -> dict[str, object]:
         return {
@@ -1052,6 +1653,7 @@ def compare_and_ensemble_models(
                 "series": [],
             },
             "validation_scatter": [],
+            "validation_scatter_by_target": {},
         }
 
     if frame.empty or len(frame) < 32:
@@ -1075,15 +1677,26 @@ def compare_and_ensemble_models(
     else:
         train_df = frame.iloc[:-holdout].copy().set_index("timestamp")
         val_df = frame.iloc[-holdout:].copy().set_index("timestamp")
-        future_index = make_future_index(forecast_anchor(frame), horizon)
-    val_weather = val_df[list(WEATHER_TARGETS)] if all(c in val_df.columns for c in WEATHER_TARGETS) else fused_future_weather(point_id, horizon, val_df.index, local=local_weather)
-    if date_str:
-        future_weather = val_weather
-    elif kind == "weather":
-        future_weather = fused_future_weather(point_id, horizon, future_index, local=local_weather)
+        anchor_ts = weather_forecast_anchor(local_weather) if kind == "weather" else energy_forecast_anchor(frame)
+        future_index = make_future_index(anchor_ts, horizon)
+
+    train_exog = None
+    full_exog = None
+    if kind == "weather":
+        # 气象验证严格禁用 val_df 真值作为输入特征：优先取同期 NWP（仅在与本地实测来源独立时），否则按训练集日周期外推
+        use_nwp_for_val = not local_weather.empty and not nwp_ref_df.empty
+        nwp_for_val = nwp_ref_df if use_nwp_for_val else None
+        train_exog = build_weather_exog_frame(train_df, nwp_for_val)
+        full_exog = build_weather_exog_frame(frame.set_index("timestamp"), nwp_for_val)
+        val_weather = build_weather_val_exog(train_df, val_df, nwp_for_val)
+        future_weather = val_weather if date_str else fused_future_weather(point_id, horizon, future_index, local=local_weather)
     else:
-        linked_weather, _, _ = load_linked_weather_forecast(point_id, horizon, future_index)
-        future_weather = linked_weather if linked_weather is not None else fused_future_weather(point_id, horizon, future_index, local=local_weather)
+        val_weather = val_df[list(WEATHER_TARGETS)] if all(c in val_df.columns for c in WEATHER_TARGETS) else fused_future_weather(point_id, horizon, val_df.index, local=local_weather)
+        if date_str:
+            future_weather = val_weather
+        else:
+            linked_weather, _, _ = load_linked_weather_forecast(point_id, horizon, future_index)
+            future_weather = linked_weather if linked_weather is not None else fused_future_weather(point_id, horizon, future_index, local=local_weather)
 
     saved_weights = DB.get_ensemble_weights(point_id, horizon, domain) or DB.get_settings().get(ensemble_weight_key(point_id, horizon, domain))
     model_results: list[dict[str, object]] = []
@@ -1092,20 +1705,37 @@ def compare_and_ensemble_models(
     inv_rmse_scores: dict[str, float] = {}
 
     for strat in selected_strategies:
-        val_pred = predict_with_strategy(train_df, targets, len(val_df), val_weather, limits, strat, f"val:{point_id}:{object_id}:{domain}:{date_str}")
+        val_pred = predict_with_strategy(
+            train_df, targets, len(val_df), val_weather, limits, strat,
+            f"val:{point_id}:{object_id}:{domain}:{date_str}", exog_weather=train_exog,
+        )
         val_pred.index = val_df.index
-        fut_pred = val_pred.copy() if date_str else predict_with_strategy(frame.set_index("timestamp"), targets, len(future_weather), future_weather, limits, strat, f"fut:{point_id}:{object_id}:{domain}")
+        fut_pred = (
+            val_pred.copy()
+            if date_str
+            else predict_with_strategy(
+                frame.set_index("timestamp"), targets, len(future_weather), future_weather, limits, strat,
+                f"fut:{point_id}:{object_id}:{domain}", exog_weather=full_exog,
+            )
+        )
         val_preds[strat] = val_pred
         fut_preds[strat] = fut_pred
-        per_target = {col: metric_values(val_df[col], val_pred[col]) for col in targets if col in val_df.columns and col in val_pred.columns}
+        per_target = {col: metric_values(val_df[col], val_pred[col], target=col) for col in targets if col in val_df.columns and col in val_pred.columns}
         rmses = [m["rmse"] for m in per_target.values() if m.get("rmse") is not None]
+        norm_rmses = [
+            float(m["rmse"]) / max(float(TARGET_NORM_SCALE.get(col, 1.0)), 1e-6)
+            for col, m in per_target.items()
+            if m.get("rmse") is not None
+        ]
         maes = [m["mae"] for m in per_target.values() if m.get("mae") is not None]
         biases = [m["bias"] for m in per_target.values() if m.get("bias") is not None]
         nmaes = [m["nmae"] for m in per_target.values() if m.get("nmae") is not None]
         r2s = [m["r2"] for m in per_target.values() if m.get("r2") is not None]
         passes = [m["pass_rate"] for m in per_target.values() if m.get("pass_rate") is not None]
         avg_rmse = float(np.mean(rmses)) if rmses else 1.0
-        inv_rmse_scores[strat] = 1.0 / max(avg_rmse, 1e-4)
+        avg_norm_rmse = float(np.mean(norm_rmses)) if norm_rmses else 1.0
+        # 多要素不同量纲（风速/气温/辐射）采用归一化 RMSE 定权，防止大数值量纲垄断权重
+        inv_rmse_scores[strat] = 1.0 / max(avg_norm_rmse, 1e-4)
         model_results.append({
             "strategy": strat,
             "name": MODEL_STRATEGIES[strat],
@@ -1121,7 +1751,7 @@ def compare_and_ensemble_models(
             "series": [{"timestamp": idx.isoformat(), **{c: round(float(r[c]), 3) for c in targets if c in r}} for idx, r in fut_pred.iterrows()],
         })
 
-    # 权重归一化：优先使用传入自定义权重，其次已保存权重，否则按验证集 1/RMSE 自动定权
+    # 权重归一化：优先使用传入自定义权重，其次已保存权重，否则按验证集归一化 1/RMSE 自动定权
     raw_weights = custom_weights or (saved_weights if isinstance(saved_weights, dict) else None)
     weights: dict[str, float] = {}
     if raw_weights:
@@ -1136,7 +1766,7 @@ def compare_and_ensemble_models(
     # 计算加权平均验证指标与最终融合输出曲线
     ens_val = sum(val_preds[s][list(targets)] * weights[s] for s in selected_strategies)
     ens_fut = sum(fut_preds[s][list(targets)] * weights[s] for s in selected_strategies)
-    ens_by_target = {col: metric_values(val_df[col], ens_val[col]) for col in targets if col in val_df.columns}
+    ens_by_target = {col: metric_values(val_df[col], ens_val[col], target=col) for col in targets if col in val_df.columns}
     ens_metrics = {
         key: (round(float(np.mean([m[key] for m in ens_by_target.values() if m.get(key) is not None])), 4)
               if any(m.get(key) is not None for m in ens_by_target.values()) else None)
@@ -1144,22 +1774,27 @@ def compare_and_ensemble_models(
     }
     ens_metrics["by_target"] = ens_by_target
 
-    # 验证期散点抽样（用于前端预测 vs 实测相关性散点图与误差分布柱图）
+    # 验证期散点抽样（按要素分别输出，支持气象域风速/气温/辐射三要素切换诊断）
     primary_target = targets[0]
-    scatter_points = [
-        {
-            "timestamp": idx.isoformat(),
-            "actual": round(float(val_df.loc[idx, primary_target]), 3),
-            "predicted": round(float(ens_val.loc[idx, primary_target]), 3),
-            "error": round(float(ens_val.loc[idx, primary_target] - val_df.loc[idx, primary_target]), 3),
-        }
-        for idx in val_df.index[:96]
-    ]
+    scatter_by_target: dict[str, list[dict[str, object]]] = {}
+    for col in targets:
+        if col not in val_df.columns or col not in ens_val.columns:
+            continue
+        scatter_by_target[col] = [
+            {
+                "timestamp": idx.isoformat(),
+                "actual": round(float(val_df.loc[idx, col]), 3),
+                "predicted": round(float(ens_val.loc[idx, col]), 3),
+                "error": round(float(ens_val.loc[idx, col] - val_df.loc[idx, col]), 3),
+            }
+            for idx in val_df.index[:96]
+        ]
+    scatter_points = scatter_by_target.get(primary_target, [])
 
     for item in model_results:
         item["weight"] = weights[str(item["strategy"])]
 
-    eff_date = date_str or (pd.Timestamp(val_df.index[0]).strftime("%Y-%m-%d") if len(val_df.index) else utc_now()[:10])
+    eff_date = date_str or (pd.Timestamp(val_df.index[0]).strftime("%Y-%m-%d") if len(val_df.index) else now_iso()[:10])
     try:
         DB.save_ensemble_comparisons(
             point_id,
@@ -1193,11 +1828,22 @@ def compare_and_ensemble_models(
             "series": [{"timestamp": idx.isoformat(), **{c: round(float(r[c]), 3) for c in targets if c in r}} for idx, r in ens_fut.iterrows()],
         },
         "validation_scatter": scatter_points,
+        "validation_scatter_by_target": scatter_by_target,
         "generated_at": now_iso(),
     }
 
 
-def train_model(point_id: str | None, target_kind: str, horizon: str, mode: str, window_size: int | None = None, object_id: str | None = None, strategy: str = "hybrid_ridge") -> dict[str, object]:
+def train_model(
+    point_id: str | None,
+    target_kind: str,
+    horizon: str,
+    mode: str,
+    window_size: int | None = None,
+    object_id: str | None = None,
+    strategy: str = "hybrid_ridge",
+    use_local_weather: bool | None = None,
+    domain: str | None = None,
+) -> dict[str, object]:
     if target_kind not in KINDS or horizon not in HORIZONS or mode not in {"offline", "rolling"}:
         raise ValueError("invalid training parameters")
     training_id = new_id("TRN")
@@ -1209,8 +1855,10 @@ def train_model(point_id: str | None, target_kind: str, horizon: str, mode: str,
         point_id = str(obj["point_id"])
     if strategy not in MODEL_STRATEGIES or strategy == "weighted_ensemble":
         raise ValueError("invalid model strategy")
+    eff_domain = normalize_effective_domain(point_id, target_kind, domain)
     limits = capacity_limits(point_id, object_id)
-    DB.create_training_run(training_id, point_id, target_kind, horizon, mode, window_size, None, object_id)
+    cal_enabled = is_local_weather_calibration_enabled(point_id, use_local_weather)
+    DB.create_training_run(training_id, point_id, target_kind, horizon, mode, window_size, None, object_id, domain=eff_domain)
     try:
         settings = DB.get_settings()
         hc_cfg = settings.get(history_center_config_key(point_id)) if point_id else None
@@ -1221,15 +1869,21 @@ def train_model(point_id: str | None, target_kind: str, horizon: str, mode: str,
         configured_lookback = int(hc_cfg.get("lookback_steps") or 0) or None
         weather_fusion_meta: dict[str, object] = {}
         unknown_curtail_meta: dict[str, object] = {}
-        _, local_weather_meta = resolve_weather_observation_frame(point_id)
+        local_weather_df, local_weather_meta = (
+            resolve_weather_observation_frame(point_id)
+            if cal_enabled
+            else (pd.DataFrame(), {"requested_point_id": point_id, "source_point_ids": [], "inherited_from": None, "obs_count": 0})
+        )
         if target_kind == "weather":
-            frame, weather_fusion_meta = load_weather_training_frame(point_id)
+            frame, weather_fusion_meta = load_weather_training_frame(point_id, use_local_weather=cal_enabled)
         else:
             frame = load_power_training_frame(point_id)
         quality: dict[str, object] = {
             "curtailment_samples": 0,
             "adjusted_samples": 0,
+            "local_weather_calibration_used": cal_enabled,
             "local_weather": local_weather_meta,
+            "domain": eff_domain,
             "history_config": {"policy": curtail_policy, "quantile": curtail_quantile, "drop_ratio": curtail_ratio, "lookback_steps": configured_lookback},
         }
         if target_kind in {"energy", "combined"}:
@@ -1242,8 +1896,9 @@ def train_model(point_id: str | None, target_kind: str, horizon: str, mode: str,
         else:
             quality["weather_fusion"] = weather_fusion_meta
         if len(frame) < 64:
-            frame = load_demo_frame()
-        energy_targets = energy_targets_for(frame)
+            frame = scale_demo_frame_for_point(load_demo_frame(), point_id, object_id)
+            quality["fallback_demo_scaled"] = True
+        energy_targets = resolve_energy_targets(point_id, frame, domain=eff_domain, object_id=object_id)
         training_targets = WEATHER_TARGETS if target_kind == "weather" else energy_targets if target_kind == "energy" else (*WEATHER_TARGETS, *energy_targets)
         if mode == "rolling":
             frame = frame.tail(min(int(window_size or configured_lookback or 672), len(frame))).reset_index(drop=True)
@@ -1256,12 +1911,26 @@ def train_model(point_id: str | None, target_kind: str, horizon: str, mode: str,
             raise ValueError("not enough historical rows for training")
         train_frame = train_frame.set_index("timestamp")
         test_frame = test_frame.set_index("timestamp")
-        pipeline = IntegratedForecastPipeline().fit(train_frame, targets=training_targets, capacity_limits=limits)
-        prediction = predict_with_strategy(
-            train_frame, training_targets, len(test_frame), test_frame[list(WEATHER_TARGETS)], limits, strategy, f"train:{point_id}:{object_id}"
-        )
+
+        if target_kind == "weather":
+            # 气象模型严格使用无泄露外生气象特征（有独立实测时对齐 NWP，否则滞后 1 步）+ 无泄露验证期输入
+            nwp_ref = _load_point_nwp_frame(point_id, limit=3000)
+            use_nwp = not local_weather_df.empty and not nwp_ref.empty
+            train_exog = build_weather_exog_frame(train_frame, nwp_ref if use_nwp else None)
+            val_exog = build_weather_val_exog(train_frame, test_frame, nwp_ref if use_nwp else None)
+            pipeline = IntegratedForecastPipeline().fit(
+                train_frame, targets=training_targets, capacity_limits=limits, exog_weather=train_exog
+            )
+            base_pred = pipeline.predict(len(test_frame), future_weather=val_exog)
+            prediction = apply_strategy_postprocess(base_pred, train_frame, training_targets, val_exog, limits, strategy)
+            quality["leakage_guarded"] = True
+        else:
+            pipeline = IntegratedForecastPipeline().fit(train_frame, targets=training_targets, capacity_limits=limits)
+            prediction = predict_with_strategy(
+                train_frame, training_targets, len(test_frame), test_frame[list(WEATHER_TARGETS)], limits, strategy, f"train:{point_id}:{object_id}:{eff_domain}"
+            )
         prediction.index = test_frame.index
-        metrics: dict[str, object] = {target: metric_values(test_frame[target], prediction[target]) for target in training_targets}
+        metrics: dict[str, object] = {target: metric_values(test_frame[target], prediction[target], target=target) for target in training_targets}
         MODEL_DIR.mkdir(parents=True, exist_ok=True)
         model_weights = pipeline.model.to_artifact() if pipeline.model else {"targets": list(training_targets), "alpha": 1.0, "feature_count": 0, "capacity_limits": limits, "coefficients": {}}
         artifact = {
@@ -1269,6 +1938,7 @@ def train_model(point_id: str | None, target_kind: str, horizon: str, mode: str,
             "model_id": model_id,
             "point_id": point_id,
             "object_id": object_id,
+            "domain": eff_domain,
             "model_type": strategy,
             "strategy": strategy,
             "model_label": MODEL_STRATEGIES[strategy],
@@ -1280,12 +1950,12 @@ def train_model(point_id: str | None, target_kind: str, horizon: str, mode: str,
         }
         artifact_path = MODEL_DIR / f"{model_id}.json"
         artifact_path.write_text(json.dumps(artifact, ensure_ascii=False, indent=2), encoding="utf-8")
-        model = {"model_id": model_id, "model_name": f"{MODEL_STRATEGIES[strategy]} 15分钟", "model_type": strategy, "target_kind": target_kind, "horizon": horizon, "point_id": point_id, "object_id": object_id, "version": now_dt().strftime("v%Y%m%d%H%M%S"), "status": "active", "artifact_path": str(artifact_path), "hyperparams": {"alpha": 1.0, "mode": mode, "window_size": window_size, "strategy": strategy, "capacity_limits": limits, "curtailment_policy": curtail_policy, "data_quality": quality}, "metrics": {**metrics, "data_quality": quality}}
+        model = {"model_id": model_id, "model_name": f"{MODEL_STRATEGIES[strategy]} 15分钟", "model_type": strategy, "target_kind": target_kind, "domain": eff_domain, "horizon": horizon, "point_id": point_id, "object_id": object_id, "version": now_dt().strftime("v%Y%m%d%H%M%S"), "status": "active", "artifact_path": str(artifact_path), "hyperparams": {"alpha": 1.0, "mode": mode, "window_size": window_size, "strategy": strategy, "domain": eff_domain, "capacity_limits": limits, "curtailment_policy": curtail_policy, "data_quality": quality}, "metrics": {**metrics, "data_quality": quality}}
         DB.register_model(model)
         DB.finish_training_run(training_id, "success", model_id, len(train_frame), metrics)
         if mode == "rolling":
-            DB.save_model_update({"update_id": new_id("UPD"), "model_id": model_id, "point_id": point_id, "object_id": object_id, "horizon": horizon, "update_strategy": "rolling_window", "window_size": len(frame), "sample_count": len(train_frame), "status": "success", "details": {"training_id": training_id, "metrics": metrics, "strategy": strategy}})
-        return {"training_id": training_id, "model_id": model_id, "object_id": object_id, "status": "success", "sample_count": len(train_frame), "metrics": {**metrics, "data_quality": quality}, "artifact_path": str(artifact_path), "capacity_limits": limits, "curtailment_policy": "use_available_power_when_flagged"}
+            DB.save_model_update({"update_id": new_id("UPD"), "model_id": model_id, "point_id": point_id, "object_id": object_id, "horizon": horizon, "update_strategy": "rolling_window", "window_size": len(frame), "sample_count": len(train_frame), "status": "success", "details": {"training_id": training_id, "metrics": metrics, "strategy": strategy, "domain": eff_domain}})
+        return {"training_id": training_id, "model_id": model_id, "object_id": object_id, "domain": eff_domain, "status": "success", "sample_count": len(train_frame), "metrics": {**metrics, "data_quality": quality}, "artifact_path": str(artifact_path), "capacity_limits": limits, "curtailment_policy": "use_available_power_when_flagged"}
     except Exception as exc:
         DB.finish_training_run(training_id, "failed", model_id, 0, {}, str(exc))
         raise
@@ -1298,13 +1968,23 @@ def evaluate_run(run_id: str) -> dict[str, object]:
         if run is None:
             raise ValueError("run not found")
         forecast_kind = run["forecast_kind"]
-        targets = WEATHER_TARGETS if forecast_kind == "weather" else ENERGY_TARGETS if forecast_kind == "energy" else (*WEATHER_TARGETS, *ENERGY_TARGETS)
+        pt = point_record(str(run["point_id"])) if run["point_id"] else None
+        raw_targets = WEATHER_TARGETS if forecast_kind == "weather" else ENERGY_TARGETS if forecast_kind == "energy" else (*WEATHER_TARGETS, *ENERGY_TARGETS)
         details: dict[str, object] = {}
         paired = 0
-        for target in targets:
+        for target in raw_targets:
+            # 过滤掉与该点位物理装机无关的能量列（如纯风电点的 pv_power_kw / load_kw）
+            if pt and target == "pv_power_kw" and float(pt.get("pv", 0) or 0) <= 0:
+                continue
+            if pt and target == "wind_power_kw" and float(pt.get("wind", 0) or 0) <= 0:
+                continue
+            if pt and target == "load_kw" and float(pt.get("load_capacity_kw", 0) or 0) <= 0:
+                continue
             table = "weather_forecasts" if target in WEATHER_TARGETS else "energy_forecasts"
             actual_table = "weather_observations" if target in WEATHER_TARGETS else "energy_measurements"
-            forecast_rows = conn.execute(f"SELECT target_time_utc,{target} AS value FROM {table} WHERE run_id=?", (run_id,)).fetchall()
+            forecast_rows = conn.execute(f"SELECT target_time_utc,{target} AS value FROM {table} WHERE run_id=? AND {target} IS NOT NULL", (run_id,)).fetchall()
+            if not forecast_rows:
+                continue
             authoritative_sql = "LOWER(TRIM(source)) NOT IN ('test','demo','seed','sample','mock','fixture')"
             confirmed_sql = f"{authoritative_sql} AND (curtailment_flag=1 OR NULLIF(TRIM(curtailment_reason),'') IS NOT NULL)"
             if target == "pv_power_kw":
@@ -1315,18 +1995,20 @@ def evaluate_run(run_id: str) -> dict[str, object]:
                 actual_sql = target
             flag_sql = f"CASE WHEN {confirmed_sql} THEN 1 ELSE 0 END" if target in ENERGY_TARGETS else "0"
             source_filter = " AND LOWER(TRIM(source)) NOT IN ('test','demo','seed','sample','mock','fixture')" if target in ENERGY_TARGETS else ""
-            actual_rows = conn.execute(f"SELECT timestamp_utc,{actual_sql} AS value,{flag_sql} AS curtailment_flag FROM {actual_table} WHERE point_id=?{source_filter}", (run["point_id"],)).fetchall()
+            actual_rows = conn.execute(f"SELECT timestamp_utc,{actual_sql} AS value,{flag_sql} AS curtailment_flag FROM {actual_table} WHERE point_id=? AND {target} IS NOT NULL{source_filter}", (run["point_id"],)).fetchall()
             actual = pd.Series({parse_dt(row["timestamp_utc"]): row["value"] for row in actual_rows}, dtype=float)
             predicted = pd.Series({parse_dt(row["target_time_utc"]): row["value"] for row in forecast_rows}, dtype=float)
-            result = metric_values(actual, predicted)
+            result = metric_values(actual, predicted, target=target)
             paired_times = set(actual.index).intersection(predicted.index)
             result["curtailment_samples"] = int(sum(bool(row["curtailment_flag"]) and parse_dt(row["timestamp_utc"]) in paired_times for row in actual_rows)) if target in {"pv_power_kw", "wind_power_kw"} else 0
             details[target] = result
             paired += int(result["sample_count"] or 0)
         available = [value for value in details.values() if value.get("sample_count", 0)]
         status = "success" if available else "pending"
-        aggregate = {key: float(np.mean([float(value[key]) for value in available if value.get(key) is not None])) for key in ("mae", "rmse", "bias", "nmae")} if available else {key: None for key in ("mae", "rmse", "bias", "nmae")}
-        evaluation = {"evaluation_id": previous["evaluation_id"] if previous else new_id("EVA"), "run_id": run_id, "point_id": run["point_id"], "object_id": run["object_id"], "forecast_kind": forecast_kind, "horizon": run["horizon"], "window_start": None, "window_end": None, "sample_count": paired, "status": status, **aggregate, "coverage": None, "metrics": details, "evaluation_basis": "available_power_only_when_confirmed"}
+        aggregate = {key: round(float(np.mean([float(value[key]) for value in available if value.get(key) is not None])), 4) for key in ("mae", "rmse", "bias", "nmae")} if available else {key: None for key in ("mae", "rmse", "bias", "nmae")}
+        pass_vals = [float(value["pass_rate"]) for value in available if value.get("pass_rate") is not None]
+        avg_pass = round(float(np.mean(pass_vals)), 2) if pass_vals else None
+        evaluation = {"evaluation_id": previous["evaluation_id"] if previous else new_id("EVA"), "run_id": run_id, "point_id": run["point_id"], "object_id": run["object_id"], "forecast_kind": forecast_kind, "horizon": run["horizon"], "window_start": None, "window_end": None, "sample_count": paired, "status": status, **aggregate, "pass_rate": avg_pass, "coverage": avg_pass, "metrics": details, "evaluation_basis": "available_power_only_when_confirmed"}
     DB.save_evaluation(evaluation)
     return evaluation
 
@@ -1337,6 +2019,7 @@ def resolve_model_artifact_for_run(
     horizon: str,
     object_id: str | None = None,
     requested_model_id: str | None = None,
+    domain: str | None = None,
 ) -> tuple[dict[str, object] | None, dict[str, object] | None]:
     """按「显式指定 model_id → 当前 active 生效模型 → 无模型兜底」解析并读取磁盘权重文件。"""
     if requested_model_id:
@@ -1349,7 +2032,7 @@ def resolve_model_artifact_for_run(
         artifact = json.loads(apath.read_text(encoding="utf-8"))
         return record, artifact
 
-    record = DB.get_active_model(point_id, kind, horizon, object_id)
+    record = DB.get_active_model(point_id, kind, horizon, object_id, domain=domain)
     if not record:
         return None, None
     apath = Path(str(record.get("artifact_path") or ""))
@@ -1368,21 +2051,35 @@ def execute_run(
     kind: str,
     horizon: str,
     model_id: str | None = None,
+    use_local_weather: bool | None = None,
+    domain: str | None = None,
 ) -> dict[str, object]:
     try:
         with DB.connection() as conn:
             run_row = conn.execute("SELECT object_id, model_id FROM forecast_runs WHERE run_id=?", (run_id,)).fetchone()
         object_id = str(run_row["object_id"]) if run_row and run_row["object_id"] else None
         requested_model_id = model_id or (str(run_row["model_id"]) if run_row and run_row["model_id"] else None)
+        eff_domain = normalize_effective_domain(point_id, kind, domain)
         limits = capacity_limits(point_id, object_id)
-        local_weather, local_weather_meta = resolve_weather_observation_frame(point_id)
-        weather_source_label = "NWP + 本地校正"
+        cal_enabled = is_local_weather_calibration_enabled(point_id, use_local_weather)
+        local_weather, local_weather_meta = (
+            resolve_weather_observation_frame(point_id)
+            if cal_enabled
+            else (pd.DataFrame(), {"requested_point_id": point_id, "source_point_ids": [], "inherited_from": None, "obs_count": 0})
+        )
+        weather_source_label = "NWP + 本地微气象校准" if cal_enabled else "公开NWP（未启用本地微气象校准）"
         linked_weather_point_id: str | None = None
         linked_weather_run_id: str | None = None
 
         model_record, model_artifact = resolve_model_artifact_for_run(
-            point_id, kind, horizon, object_id=object_id, requested_model_id=requested_model_id
+            point_id, kind, horizon, object_id=object_id, requested_model_id=requested_model_id, domain=eff_domain
         )
+        # 若显式要求关闭/开启微气象校准且未指定特定 model_id，避免误用校准模式相反的旧磁盘模型
+        if kind == "weather" and not requested_model_id and model_artifact is not None:
+            art_cal = (model_artifact.get("data_quality") or {}).get("local_weather_calibration_used")
+            if art_cal is not None and bool(art_cal) != cal_enabled:
+                model_record, model_artifact = None, None
+
         used_model_id: str | None = None
         used_model_name = "Ridge 15分钟基线（在线兜底）"
         model_source = "online_fallback"
@@ -1421,19 +2118,47 @@ def execute_run(
                     # 显式指定模型却无法匹配目标列时直接报错，防止静默误用其他模型
                     if requested_model_id:
                         raise
-            return cached_pipeline(hist_idx, targets, eff_limits, fallback_cache_key).predict(horizon, future_weather=fw)
+            fallback_pred = cached_pipeline(hist_idx, targets, eff_limits, fallback_cache_key).predict(horizon, future_weather=fw)
+            return _apply_energy_physical_bounds(fallback_pred, targets, fw, eff_limits)
 
         if kind == "weather":
-            fused_train, weather_fusion_meta = load_weather_training_frame(point_id)
+            fused_train, weather_fusion_meta = load_weather_training_frame(point_id, use_local_weather=cal_enabled)
             history = fused_train if len(fused_train) >= 64 else load_demo_frame()[["timestamp", *WEATHER_TARGETS]]
             history_indexed = history.set_index("timestamp")
-            future_index = make_future_index(forecast_anchor(local_weather if not local_weather.empty else fused_train), horizon)
-            future_weather = fused_future_weather(point_id, horizon, future_index, local=local_weather)
-            predictions = _predict_with_optional_artifact(
-                history_indexed, WEATHER_TARGETS, future_weather, {}, f"weather:{point_id}"
+            future_index = make_future_index(weather_forecast_anchor(local_weather if cal_enabled else None), horizon)
+            # 若即将使用的 MOS 磁盘模型本身基于「原始 NWP -> 本地微气象」训练，则直接喂入原始多源 NWP，避免偏差双重叠加
+            art_uses_mos = (
+                model_artifact is not None
+                and bool((model_artifact.get("data_quality") or {}).get("local_weather_calibration_used"))
+                and int(((model_artifact.get("data_quality") or {}).get("weather_fusion") or {}).get("overlap_count") or 0) >= 32
             )
-            rows = [{"timestamp": index.isoformat(), **{column: float(value) for column, value in row.items()}, "source": "公开NWP(历史+当前+预测) + 本地微气象融合", "quality_score": 0.92} for index, row in predictions.iterrows()]
-            weather_source_label = f"NWP({weather_fusion_meta.get('nwp_history_count', 0)}) + 本地微气象({weather_fusion_meta.get('local_obs_count', 0)})"
+            if art_uses_mos and cal_enabled:
+                future_weather = nwp_weather_frame(point_id, horizon, future_index)
+            else:
+                future_weather = fused_future_weather(
+                    point_id, horizon, future_index, local=local_weather if cal_enabled else None, use_local_weather=cal_enabled
+                )
+            if model_record is not None and model_artifact is not None:
+                predictions = _predict_with_optional_artifact(
+                    history_indexed, WEATHER_TARGETS, future_weather, {}, f"weather:{point_id}:cal={int(cal_enabled)}"
+                )
+            else:
+                # 无磁盘模型在线兜底时，同样采用无泄露外生气象拟合，杜绝恒等泄露
+                nwp_ref = _load_point_nwp_frame(point_id, limit=3000)
+                exog_hist = build_weather_exog_frame(
+                    history_indexed,
+                    nwp_ref if (cal_enabled and not local_weather.empty and not nwp_ref.empty) else None,
+                )
+                predictions = IntegratedForecastPipeline().fit(
+                    history_indexed, targets=WEATHER_TARGETS, exog_weather=exog_hist
+                ).predict(horizon, future_weather=future_weather)
+            src_text = "公开NWP + 本地微气象校准" if (cal_enabled and len(local_weather) > 0) else "公开多源 NWP 基准"
+            rows = [{"timestamp": index.isoformat(), **{column: float(value) for column, value in row.items()}, "source": src_text, "quality_score": 0.92 if cal_enabled else 0.88} for index, row in predictions.iterrows()]
+            weather_source_label = (
+                f"NWP({weather_fusion_meta.get('nwp_history_count', 0)}) + 本地微气象({weather_fusion_meta.get('local_obs_count', 0)})"
+                if cal_enabled
+                else f"公开NWP({weather_fusion_meta.get('nwp_history_count', 0)}) · 未启用本地校准"
+            )
         else:
             settings = DB.get_settings()
             hc_cfg = settings.get(history_center_config_key(point_id))
@@ -1442,27 +2167,45 @@ def execute_run(
             curtail_quantile = float(hc_cfg.get("envelope_quantile") or settings.get("curtailmentEnvelopeQuantile", 0.85) or 0.85)
             curtail_ratio = float(hc_cfg.get("drop_ratio") or settings.get("curtailmentDropRatio", 0.45) or 0.45)
             history = load_power_training_frame(point_id)
-            source_history = history if len(history) >= 64 else load_demo_frame()
+            source_history = history if len(history) >= 64 else scale_demo_frame_for_point(load_demo_frame(), point_id, object_id)
             source_history, quality = prepare_power_training_frame(source_history)
             source_history, unknown_curtail_meta = clean_unknown_curtailment_training_frame(
                 source_history, policy=curtail_policy, quantile=curtail_quantile, drop_ratio=curtail_ratio
             )
             history_indexed = source_history.set_index("timestamp")
             anchor_source = history if not history.empty else local_weather
-            future_index = make_future_index(forecast_anchor(anchor_source), horizon)
+            future_index = make_future_index(energy_forecast_anchor(anchor_source), horizon)
             # 优先读取绑定气象预测点的已存储气象预测结果作为新能源/负荷预测的输入条件
             linked_weather, linked_weather_point_id, linked_weather_run_id = load_linked_weather_forecast(point_id, horizon, future_index)
             if linked_weather is not None:
                 future_weather = linked_weather
                 weather_source_label = f"气象预测输入({linked_weather_point_id}:{linked_weather_run_id})"
             else:
-                future_weather = fused_future_weather(point_id, horizon, future_index, local=local_weather)
-            energy_targets = energy_targets_for(source_history)
+                future_weather = fused_future_weather(point_id, horizon, future_index, local=local_weather, use_local_weather=cal_enabled)
+            energy_targets = resolve_energy_targets(point_id, source_history, domain=eff_domain, object_id=object_id)
             targets = energy_targets if kind == "energy" else (*WEATHER_TARGETS, *energy_targets)
             predictions = _predict_with_optional_artifact(
-                history_indexed, targets, future_weather, limits, f"energy:{point_id}:{object_id}:{kind}:{curtail_policy}"
+                history_indexed, targets, future_weather, limits, f"energy:{point_id}:{object_id}:{eff_domain}:{kind}:{curtail_policy}"
             )
-            rows = [{"timestamp": index.isoformat(), **{column: float(value) for column, value in row.items()}, "pv_available_power_kw": float(row.get("pv_power_kw", 0.0)), "wind_available_power_kw": float(row.get("wind_power_kw", 0.0)), "prediction_basis": f"unknown_curtailment_{curtail_policy}", "source": weather_source_label, "quality_score": 0.90 if quality["adjusted_samples"] or unknown_curtail_meta.get("suspected_total_samples") else 0.86} for index, row in predictions.iterrows()]
+            q_score = 0.90 if quality["adjusted_samples"] or unknown_curtail_meta.get("suspected_total_samples") else 0.86
+            rows = []
+            for index, row in predictions.iterrows():
+                # 仅写入本次真实预测的目标列，杜绝纯新能源点向 load.db 串写、纯负荷点向 renewgen.db 串写
+                item: dict[str, object] = {
+                    "timestamp": index.isoformat(),
+                    **{column: float(row[column]) for column in targets if column in row and pd.notna(row[column])},
+                    "source": weather_source_label,
+                    "quality_score": q_score,
+                }
+                if "pv_power_kw" in item:
+                    item["pv_available_power_kw"] = item["pv_power_kw"]
+                if "wind_power_kw" in item:
+                    item["wind_available_power_kw"] = item["wind_power_kw"]
+                if "pv_power_kw" in item or "wind_power_kw" in item:
+                    item["prediction_basis"] = f"unknown_curtailment_{curtail_policy}"
+                else:
+                    item["prediction_basis"] = "load_forecast"
+                rows.append(item)
         DB.update_run_model(run_id, used_model_id, used_model_name)
         written = DB.save_forecast_rows(run_id, point_id, horizon, rows, kind, used_model_name, weather_source_label)
         return {
@@ -1476,6 +2219,7 @@ def execute_run(
             "weather_point_id": linked_weather_point_id,
             "weather_run_id": linked_weather_run_id,
             "weather_input_source": weather_source_label,
+            "local_weather_calibration_used": cal_enabled,
             "evaluation": evaluate_run(run_id),
         }
     except Exception as exc:
@@ -1497,9 +2241,12 @@ def run_schedule(schedule: dict[str, object]) -> list[str]:
     if not targets:
         targets = [(str(point_id), str(point_id)) for point_id in schedule.get("point_ids", [])]
     for point_id, object_id in targets:
+        # 域隔离守卫：纯气象站（domain='weather'）严禁走 combined/energy 功率分支，始终按 weather 调度
+        pt_rec = point_record(point_id)
+        eff_kind = "weather" if (pt_rec and pt_rec.get("domain") == "weather") else str(schedule["forecast_kind"])
         run_id = new_id("FC")
-        DB.create_run(run_id, point_id, schedule["forecast_kind"], schedule["horizon"], "scheduled", object_id=object_id)
-        execute_run(run_id, point_id, schedule["forecast_kind"], schedule["horizon"])
+        DB.create_run(run_id, point_id, eff_kind, schedule["horizon"], "scheduled", object_id=object_id)
+        execute_run(run_id, point_id, eff_kind, schedule["horizon"])
         run_ids.append(run_id)
     if run_ids:
         DB.mark_schedule_run(schedule["schedule_id"], run_ids[-1], next_schedule_at(schedule))
@@ -1775,7 +2522,8 @@ class Handler(BaseHTTPRequestHandler):
                 )})
             elif parsed.path == "/api/models":
                 horizons = resolve_horizons(query.get("horizon", [None])[0], query.get("horizon_group", [None])[0])
-                kind = resolve_domain_kind(query.get("domain", [None])[0], query.get("kind", [None])[0])
+                req_domain = query.get("domain", [None])[0]
+                kind = resolve_domain_kind(req_domain, query.get("kind", [None])[0])
                 self.json_response({"models": DB.list_models(
                     query.get("point_id", [None])[0],
                     None,
@@ -1783,6 +2531,7 @@ class Handler(BaseHTTPRequestHandler):
                     int(query.get("limit", [100])[0]),
                     horizons=horizons,
                     target_kind=kind,
+                    domain=req_domain,
                 )})
             elif parsed.path in {"/api/training-runs", "/api/trainings"}:
                 self.json_response({"training_runs": DB.list_training_runs(int(query.get("limit", [50])[0]))})
@@ -1951,11 +2700,15 @@ class Handler(BaseHTTPRequestHandler):
                 strategies = payload.get("strategies") if isinstance(payload.get("strategies"), list) else None
                 weights = payload.get("weights") if isinstance(payload.get("weights"), dict) else None
                 target_date = str(payload.get("target_date") or "").strip()[:10] or None
+                use_local_weather = _parse_optional_bool(payload.get("use_local_weather"))
                 is_read_only = not payload.get("save_weights") and not payload.get("publish_ensemble")
-                cache_key = f"ens:{point_id}:{horizon}:{domain}:{object_id}:{strategies}:{weights}:{target_date}"
+                cache_key = f"ens:{point_id}:{horizon}:{domain}:{object_id}:{strategies}:{weights}:{target_date}:{use_local_weather}"
                 result = _HOT_CACHE.get(cache_key) if is_read_only else None
                 if result is None:
-                    result = compare_and_ensemble_models(point_id, horizon, domain, object_id, strategies, weights, target_date=target_date)
+                    result = compare_and_ensemble_models(
+                        point_id, horizon, domain, object_id, strategies, weights,
+                        target_date=target_date, use_local_weather=use_local_weather,
+                    )
                     if is_read_only:
                         _HOT_CACHE.set(cache_key, result)
                 if payload.get("save_weights") and isinstance(result.get("weights"), dict) and result["weights"]:
@@ -2013,6 +2766,8 @@ class Handler(BaseHTTPRequestHandler):
                 requested_model_id = str(payload.get("model_id") or "").strip() or None
                 if requested_model_id and DB.get_model(requested_model_id) is None:
                     raise ValueError(f"unknown model_id: {requested_model_id}")
+                use_local_weather = _parse_optional_bool(payload.get("use_local_weather"))
+                req_domain = str(payload.get("domain") or "").strip().lower() or None
 
                 def run_one(spec: tuple[str, str]) -> dict[str, object]:
                     point_id, object_id = spec
@@ -2020,7 +2775,10 @@ class Handler(BaseHTTPRequestHandler):
                     DB.create_run(run_id, point_id, kind, horizon, trigger, scheduled_at, object_id, model_id=requested_model_id)
                     if scheduled_at and parse_dt(scheduled_at) > now_dt():
                         return {"run_id": run_id, "object_id": object_id, "model_id": requested_model_id, "status": "accepted"}
-                    result = execute_run(run_id, point_id, kind, horizon, model_id=requested_model_id)
+                    result = execute_run(
+                        run_id, point_id, kind, horizon,
+                        model_id=requested_model_id, use_local_weather=use_local_weather, domain=req_domain,
+                    )
                     result["object_id"] = object_id
                     return result
 
@@ -2043,9 +2801,21 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     point_ids = payload.get("point_ids") or [payload.get("point_id")]
                     train_specs = [(str(point_id) if point_id else None, None) for point_id in point_ids]
+                use_local_weather = _parse_optional_bool(payload.get("use_local_weather"))
+                req_domain = str(payload.get("domain") or "").strip().lower() or None
                 def train_one(spec: tuple[str | None, str | None]) -> dict[str, object]:
                     point_id, object_id = spec
-                    return train_model(point_id, str(payload.get("target_kind", "combined")), str(payload.get("horizon", "day_ahead")), str(payload.get("mode", "offline")), int(payload["window_size"]) if payload.get("window_size") else None, object_id, str(payload.get("strategy", "hybrid_ridge")))
+                    return train_model(
+                        point_id,
+                        str(payload.get("target_kind", "combined")),
+                        str(payload.get("horizon", "day_ahead")),
+                        str(payload.get("mode", "offline")),
+                        int(payload["window_size"]) if payload.get("window_size") else None,
+                        object_id,
+                        str(payload.get("strategy", "hybrid_ridge")),
+                        use_local_weather=use_local_weather,
+                        domain=req_domain,
+                    )
                 if len(train_specs) > 1:
                     with ThreadPoolExecutor(max_workers=min(4, len(train_specs)), thread_name_prefix="forecast-train") as pool:
                         results = list(pool.map(train_one, train_specs))
@@ -2059,7 +2829,19 @@ class Handler(BaseHTTPRequestHandler):
                     obj = DB.resolve_object(str(payload["object_id"]))
                     if not obj: raise ValueError("unknown object_id")
                     point_id = obj["point_id"]
-                result = train_model(point_id, str(payload.get("target_kind", "combined")), str(payload.get("horizon", "day_ahead")), "rolling", int(payload.get("window_size", 672)), object_id, str(payload.get("strategy", "hybrid_ridge")))
+                use_local_weather = _parse_optional_bool(payload.get("use_local_weather"))
+                req_domain = str(payload.get("domain") or "").strip().lower() or None
+                result = train_model(
+                    point_id,
+                    str(payload.get("target_kind", "combined")),
+                    str(payload.get("horizon", "day_ahead")),
+                    "rolling",
+                    int(payload.get("window_size", 672)),
+                    object_id,
+                    str(payload.get("strategy", "hybrid_ridge")),
+                    use_local_weather=use_local_weather,
+                    domain=req_domain,
+                )
                 self.json_response(result)
             elif parsed.path == "/api/models/activate":
                 mid = str(payload.get("model_id") or "").strip()
@@ -2080,6 +2862,14 @@ class Handler(BaseHTTPRequestHandler):
                         horizon=str(payload.get("horizon") or "day_ahead"),
                         mode=str(payload.get("mode") or "forecast"),
                         source_ids=payload.get("source_ids") if isinstance(payload.get("source_ids"), list) else None,
+                    )
+                )
+            elif parsed.path == "/api/nwp-weights/auto":
+                self.json_response(
+                    optimize_nwp_weights(
+                        point_id=str(payload.get("point_id") or "P008"),
+                        horizon=str(payload.get("horizon") or "day_ahead"),
+                        save=bool(payload.get("save", True)),
                     )
                 )
             elif parsed.path == "/api/micro-weather/config":

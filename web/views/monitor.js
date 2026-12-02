@@ -292,7 +292,20 @@
     const domPts = state.pointsForDomain(activeDom);
     const pt0 = domPts.find((p) => p.id === state.selectedPoint) || domPts[0] || state.points[0];
     state.selectedPoint = pt0?.id || (activeDom === "weather" ? "P008" : "P001");
-    const metricChoices = METRICS_BY_DOMAIN[activeDom] || METRICS_BY_DOMAIN.renewable;
+    const metricsForPoint = (dom, pt) => {
+      if (dom === "weather") return METRICS_BY_DOMAIN.weather;
+      if (dom === "load") return METRICS_BY_DOMAIN.load;
+      if (dom === "renewable") {
+        const hasPv = Number(pt?.pv || 0) > 0;
+        const hasWind = Number(pt?.wind || 0) > 0;
+        if (hasPv && hasWind) return METRICS_BY_DOMAIN.renewable;
+        if (hasWind) return [{ id: "wind_power_kw", label: "风电出力 (kW)" }];
+        if (hasPv) return [{ id: "pv_power_kw", label: "光伏出力 (kW)" }];
+        return METRICS_BY_DOMAIN.renewable;
+      }
+      return METRICS_BY_DOMAIN[dom] || METRICS_BY_DOMAIN.renewable;
+    };
+    let metricChoices = metricsForPoint(activeDom, pt0);
     if (!metricChoices.some((m) => m.id === monitorState.metric)) {
       monitorState.metric = metricChoices[0].id;
     }
@@ -344,7 +357,7 @@
                 <div id="monTargetWrap" style="display:inline-flex;align-items:center;gap:4px">
                   ${renderTargetPicker(initGran, monitorState.targetValue)}
                 </div>
-                <button type="button" class="btn" id="monJumpDbBtn" hidden title="跳转至数据库最新有记录日期"></button>
+                <button type="button" class="btn btn-primary" id="monJumpDbBtn" hidden title="跳转至数据库最新有记录日期"></button>
               </div>
               <div class="panel-head-actions" style="flex-wrap:nowrap;flex-shrink:0">
                 <label style="display:inline-flex;align-items:center;gap:4px;font-size:12px;color:var(--text-secondary);cursor:pointer;white-space:nowrap">
@@ -357,9 +370,9 @@
 
           <div class="dash-grid-sys">
             <section class="panel">
-              <div class="panel-head">
-                <h2 id="monFourTitle">${esc(state.selectedPoint)} · 四线监视</h2>
-                <div class="preset-chips" id="monLineToggleChips">
+              <div class="panel-head" style="flex-wrap:nowrap;gap:6px">
+                <h2 id="monFourTitle" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0">${esc(state.selectedPoint)} · 四线监视</h2>
+                <div class="preset-chips" id="monLineToggleChips" style="flex-wrap:nowrap;flex-shrink:0">
                   <button type="button" class="chip-btn ${monitorState.visibleLines.actual ? "active" : ""}" data-line="actual">实时值</button>
                   <button type="button" class="chip-btn ${monitorState.visibleLines.intraday ? "active" : ""}" data-line="intraday">日内</button>
                   <button type="button" class="chip-btn ${monitorState.visibleLines.day_ahead ? "active" : ""}" data-line="day_ahead">日前</button>
@@ -545,10 +558,25 @@
       }
     }
 
+    const syncMetricChoicesForPoint = (pt) => {
+      metricChoices = metricsForPoint(activeDom, pt);
+      if (!metricChoices.some((m) => m.id === monitorState.metric)) {
+        monitorState.metric = metricChoices[0].id;
+      }
+      const sel = document.getElementById("monMetricSel");
+      if (sel) {
+        sel.innerHTML = metricChoices
+          .map((m) => `<option value="${m.id}" ${m.id === monitorState.metric ? "selected" : ""}>${esc(m.label)}</option>`)
+          .join("");
+        sel.value = monitorState.metric;
+      }
+    };
+
     async function refreshMonitorData() {
       const mySeq = ++monLoadSeq;
       const gran = ensureTargetValue();
       const pt = domPts.find((p) => p.id === state.selectedPoint) || domPts[0] || state.points[0];
+      syncMetricChoicesForPoint(pt);
       const pointId = pt?.id || state.selectedPoint;
       const apiWindowMode = gran === "day" ? "date" : gran === "month" ? "month" : "year";
       const qs = new URLSearchParams({

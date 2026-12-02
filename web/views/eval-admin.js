@@ -188,6 +188,22 @@
     const prevKw = state._treeSearchByKey?.[searchKey] || "";
     const PT = () => window.ForecastPointTree;
 
+    const TARGET_META_MAP = {
+      wind_speed_mps: { id: "wind_speed_mps", label: "风速", unit: "m/s" },
+      temperature_c: { id: "temperature_c", label: "气温", unit: "°C" },
+      solar_radiation_wm2: { id: "solar_radiation_wm2", label: "辐射", unit: "W/m²" },
+      pv_power_kw: { id: "pv_power_kw", label: "光伏", unit: "kW" },
+      wind_power_kw: { id: "wind_power_kw", label: "风电", unit: "kW" },
+      load_kw: { id: "load_kw", label: "负荷", unit: "kW" },
+    };
+    const DOMAIN_TARGETS =
+      domain === "weather"
+        ? [TARGET_META_MAP.wind_speed_mps, TARGET_META_MAP.temperature_c, TARGET_META_MAP.solar_radiation_wm2]
+        : domain === "renewable"
+        ? [TARGET_META_MAP.wind_power_kw, TARGET_META_MAP.pv_power_kw]
+        : [TARGET_META_MAP.load_kw];
+    let activeTarget = DOMAIN_TARGETS[0].id;
+
     const stage = document.getElementById("viewStage");
     stage.innerHTML = `
       <div class="points-workspace" id="evalWorkspace">
@@ -204,13 +220,18 @@
             <section class="panel">
               <div class="panel-head">
                 <h2 id="evalMainTitle">${esc(state.selectedPoint)} · 多模型对比</h2>
-                <div class="panel-head-actions" style="flex-wrap:nowrap">
+                <div class="panel-head-actions" style="flex-wrap:nowrap;gap:4px">
+                  ${domain === "weather" ? `<select id="evalLocalCalSel" class="ctrl" style="width:106px" aria-label="本地微气象校准">
+                    <option value="auto">校准: 默认</option>
+                    <option value="1">校准: 启用</option>
+                    <option value="0">校准: 关闭</option>
+                  </select>` : ""}
+                  <div class="seg-group" id="evalTargetSeg" ${DOMAIN_TARGETS.length <= 1 ? 'style="display:none"' : ""}>${DOMAIN_TARGETS.map((tm) => `<button type="button" class="seg-btn ${tm.id === activeTarget ? "active" : ""}" data-eval-target="${tm.id}">${esc(tm.label)}</button>`).join("")}</div>
                   <div class="seg-group" id="evalModeSeg">
                     <button type="button" class="seg-btn active" data-em="curves">曲线</button>
                     <button type="button" class="seg-btn" data-em="rmse">RMSE</button>
                     <button type="button" class="seg-btn" data-em="mae">MAE</button>
                   </div>
-                  <button type="button" class="btn btn-primary" id="evalPublishBtn">★ 发布集成</button>
                 </div>
               </div>
               <div class="chart-wrap">
@@ -227,7 +248,8 @@
                 <h2>误差与权重</h2>
                 <div class="panel-head-actions" style="flex-wrap:nowrap">
                   <button type="button" class="btn" id="evalAutoWBtn">自动定权</button>
-                  <button type="button" class="btn btn-primary" id="evalApplyWBtn">应用</button>
+                  <button type="button" class="btn" id="evalApplyWBtn">应用</button>
+                  <button type="button" class="btn btn-primary" id="evalPublishBtn">★ 发布集成</button>
                 </div>
               </div>
               <div class="table-wrap" style="flex:1 1 0">
@@ -267,7 +289,7 @@
               </div>
               <div class="table-wrap">
                 <table class="data-table">
-                  <thead><tr><th>运行编号</th><th>周期</th><th class="num">MAE</th><th class="num">RMSE</th><th>状态</th><th>操作</th></tr></thead>
+                  <thead><tr><th>运行编号</th><th>周期</th><th class="num">样本</th><th class="num">MAE</th><th class="num">合格率</th><th>状态</th><th>操作</th></tr></thead>
                   <tbody id="evalHistoryTbody"></tbody>
                 </table>
               </div>
@@ -286,25 +308,60 @@
       const p = C().palette();
       const models = ensembleData.models || [];
       const ens = ensembleData.ensemble || {};
-      const em = ens.metrics || {};
       const hasData = Boolean(ensembleData.has_data && models.length);
       const availMax = ensembleData.available_date_range?.obs_max_date || ensembleData.available_date_range?.max_date || "";
       const evalDate = state.evalDate || fallbackDay;
       const horizon = state.activeHorizon || "day_ahead";
-      const primaryTarget = ensembleData.primary_target || (domain === "weather" ? "wind_speed_mps" : domain === "load" ? "load_kw" : "renewable_power_kw");
+      const availTargets = Array.isArray(ensembleData.targets) && ensembleData.targets.length
+        ? ensembleData.targets.filter((tid) => TARGET_META_MAP[tid])
+        : DOMAIN_TARGETS.map((x) => x.id);
+      if (!availTargets.includes(activeTarget)) activeTarget = availTargets[0] || DOMAIN_TARGETS[0].id;
+      const targetSeg = document.getElementById("evalTargetSeg");
+      if (targetSeg) {
+        if (availTargets.length > 1) {
+          targetSeg.style.display = "";
+          targetSeg.innerHTML = availTargets
+            .map((tid) => {
+              const tm = TARGET_META_MAP[tid] || { id: tid, label: tid };
+              return `<button type="button" class="seg-btn ${tid === activeTarget ? "active" : ""}" data-eval-target="${tid}">${esc(tm.label)}</button>`;
+            })
+            .join("");
+          targetSeg.querySelectorAll("[data-eval-target]").forEach((b) =>
+            b.addEventListener("click", () => {
+              activeTarget = b.dataset.evalTarget;
+              draw();
+            })
+          );
+        } else {
+          targetSeg.style.display = "none";
+        }
+      }
+      const primaryTarget = availTargets.includes(activeTarget)
+        ? activeTarget
+        : (ensembleData.primary_target || (domain === "load" ? "load_kw" : "wind_power_kw"));
+      const targetMeta = TARGET_META_MAP[primaryTarget] || null;
+      const targetUnit = targetMeta ? targetMeta.unit : "kW";
+      const targetMetricsOf = (metObj) => {
+        if (!metObj) return {};
+        if (metObj.by_target && metObj.by_target[primaryTarget]) {
+          return metObj.by_target[primaryTarget];
+        }
+        return metObj;
+      };
+      const em = targetMetricsOf(ens.metrics || {});
       const mColors = [p.c1, p.c5, p.c2, p.c6];
 
       U().renderKpiStrip([
-        { label: "MAE", value: num(em.mae, 3), tone: "ok" },
-        { label: "RMSE", value: num(em.rmse, 3) },
-        { label: "BIAS", value: num(em.bias, 3) },
+        { label: "MAE", value: num(em.mae, 3), unit: targetUnit, tone: "ok" },
+        { label: "RMSE", value: num(em.rmse, 3), unit: targetUnit },
+        { label: "BIAS", value: num(em.bias, 3), unit: targetUnit },
         { label: "R²", value: em.r2 != null ? num(em.r2, 3) : "—", tone: "ok" },
         { label: "合格率", value: em.pass_rate != null ? `${num(em.pass_rate, 1)}%` : "—", tone: "ok" },
       ]);
       const r2Lbl = document.getElementById("evalGaugeR2");
       if (r2Lbl) r2Lbl.textContent = `R² ${num(em.r2, 3)}`;
       const titleEl = document.getElementById("evalMainTitle");
-      if (titleEl) titleEl.textContent = `${state.selectedPoint} · 多模型对比`;
+      if (titleEl) titleEl.textContent = targetMeta ? `${state.selectedPoint} · ${targetMeta.label} (${targetMeta.unit})` : `${state.selectedPoint} · 多模型对比`;
 
       const autoBtn = document.getElementById("evalAutoWBtn");
       const applyBtn = document.getElementById("evalApplyWBtn");
@@ -329,18 +386,19 @@
         } else {
           tbodyEl.innerHTML =
             models
-              .map(
-                (m) => `<tr title="BIAS ${num(m.metrics?.bias, 3)}">
+              .map((m) => {
+                const mm = targetMetricsOf(m.metrics);
+                return `<tr title="BIAS ${num(mm.bias, 3)} ${esc(targetUnit)}">
                   <td><b>${esc(m.name)}</b></td>
-                  <td class="num">${num(m.metrics?.mae, 3)}</td>
-                  <td class="num">${num(m.metrics?.rmse, 3)}</td>
-                  <td class="num">${num(m.metrics?.r2, 3)}</td>
-                  <td class="num">${m.metrics?.pass_rate != null ? `${num(m.metrics.pass_rate, 1)}%` : "—"}</td>
+                  <td class="num">${num(mm.mae, 3)}</td>
+                  <td class="num">${num(mm.rmse, 3)}</td>
+                  <td class="num">${num(mm.r2, 3)}</td>
+                  <td class="num">${mm.pass_rate != null ? `${num(mm.pass_rate, 1)}%` : "—"}</td>
                   <td class="cell-inline-host"><input type="number" step="0.01" min="0" max="1" class="cell-inline-control num" data-ws="${esc(m.strategy)}" value="${Number(m.weight || 0).toFixed(2)}"></td>
-                </tr>`
-              )
+                </tr>`;
+              })
               .join("") +
-            `<tr class="selected" title="BIAS ${num(em.bias, 3)}">
+            `<tr class="selected" title="BIAS ${num(em.bias, 3)} ${esc(targetUnit)}">
               <td><b>★ ${esc(ens.name || "多模型加权集成")}</b></td>
               <td class="num"><b>${num(em.mae, 3)}</b></td>
               <td class="num"><b>${num(em.rmse, 3)}</b></td>
@@ -363,21 +421,21 @@
         });
         const specs = hasData
           ? [
-              ...models.map((m, i) => ({ key: m.strategy, label: m.name, unit: "", color: mColors[i % mColors.length], dashed: true, width: 1.5 })),
-              { key: "ensemble", label: "★ 加权平均集成", unit: "", color: p.ok, width: 2.8, area: true },
+              ...models.map((m, i) => ({ key: m.strategy, label: m.name, unit: targetUnit, color: mColors[i % mColors.length], dashed: true, width: 1.5 })),
+              { key: "ensemble", label: "★ 加权平均集成", unit: targetUnit, color: p.ok, width: 2.8, area: true },
             ]
           : [];
         if (leg) leg.innerHTML = specs.map((s) => `<span class="chart-legend-item"><i class="legend-swatch ${s.dashed ? "dashed" : ""}" style="${s.dashed ? `color:${s.color}` : `background:${s.color}`}"></i>${esc(s.label)}</span>`).join("");
-        C().renderLineChart(svg, merged, specs, { width: 880, height: 220, xAxisMode: horizon === "day_ahead" ? "day" : "auto", readoutEl: rdo });
+        C().renderLineChart(svg, merged, specs, { width: 880, height: 220, tightY: primaryTarget === "temperature_c", xAxisMode: horizon === "day_ahead" ? "day" : "auto", readoutEl: rdo });
       } else {
         const k = chartMode;
-        if (leg) leg.innerHTML = `<span class="chart-legend-item">单模型 vs 加权平均 ${k.toUpperCase()}（越低越优）</span>`;
-        if (rdo) rdo.textContent = hasData ? `集成 ${k.toUpperCase()}: ${num(em[k], 3)}` : "—";
+        if (leg) leg.innerHTML = `<span class="chart-legend-item">单模型 vs 加权平均 ${k.toUpperCase()} (${esc(targetUnit)}，越低越优)</span>`;
+        if (rdo) rdo.textContent = hasData ? `集成 ${k.toUpperCase()}: ${num(em[k], 3)} ${targetUnit}` : "—";
         C().renderCompareBars(
           svg,
           hasData
             ? [
-                ...models.map((m) => ({ label: m.name, value: m.metrics?.[k] || 0 })),
+                ...models.map((m) => ({ label: m.name, value: targetMetricsOf(m.metrics)?.[k] || 0 })),
                 { label: "★ 加权平均集成", value: em[k] || 0, highlight: true },
               ]
             : [],
@@ -386,17 +444,26 @@
       }
 
       C().renderGauge(document.getElementById("evalGaugeSvg"), em.pass_rate ?? null, { unit: "%", label: "合格率", color: p.ok });
-      const scatter = ensembleData.validation_scatter || [];
+      const scatterMap = ensembleData.validation_scatter_by_target || {};
+      const scatter = Array.isArray(scatterMap[primaryTarget])
+        ? scatterMap[primaryTarget]
+        : (ensembleData.validation_scatter || []);
       if (diagMode === "scatter") {
         const dt = document.getElementById("evalDiagTitle");
-        if (dt) dt.textContent = "预测 vs 实测相关性 (y=x)";
+        if (dt) dt.textContent = targetMeta ? `${targetMeta.label} 预测 vs 实测相关性 (y=x)` : "预测 vs 实测相关性 (y=x)";
         C().renderScatterChart(document.getElementById("evalDiagSvg"), scatter, { width: 360, height: 195 });
       } else {
         const dt = document.getElementById("evalDiagTitle");
-        if (dt) dt.textContent = "正负残差分布 (预测 - 实测)";
+        if (dt) dt.textContent = targetMeta ? `${targetMeta.label} 正负残差分布 (${targetMeta.unit})` : "正负残差分布 (预测 - 实测)";
         C().renderResidualBarChart(document.getElementById("evalDiagSvg"), scatter, { width: 360, height: 195 });
       }
     }
+
+    const evalCalPayload = () => {
+      if (domain !== "weather") return {};
+      const v = document.getElementById("evalLocalCalSel")?.value;
+      return v === "1" ? { use_local_weather: true } : v === "0" ? { use_local_weather: false } : {};
+    };
 
     async function refreshEvalData() {
       const mySeq = ++evalLoadSeq;
@@ -404,8 +471,8 @@
       const horizon = state.activeHorizon || "day_ahead";
       const evalDate = state.evalDate || fallbackDay;
       const [cmp, evalRes] = await Promise.all([
-        api.post("/api/ensemble/compare", { point_id: pointId, horizon, domain, target_date: evalDate }),
-        api.get(`/api/evaluations?point_id=${encodeURIComponent(pointId)}&date=${encodeURIComponent(evalDate)}&limit=40`),
+        api.post("/api/ensemble/compare", { point_id: pointId, horizon, domain, target_date: evalDate, ...evalCalPayload() }),
+        api.get(`/api/evaluations?point_id=${encodeURIComponent(pointId)}&domain=${encodeURIComponent(domain)}&date=${encodeURIComponent(evalDate)}&limit=40`),
       ]);
       if ((ctx.isStale && ctx.isStale()) || mySeq !== evalLoadSeq) return;
 
@@ -417,22 +484,33 @@
           evaluations
             .map((e) => {
               const hShort = e.horizon === "week_ahead" ? "周前 7d" : e.horizon === "ultrashort" ? "日内 4h" : "日前 24h";
-              return `<tr title="${esc(e.run_id)} · 样本 ${e.sample_count ?? 0}">
+              const pr = e.pass_rate ?? e.coverage;
+              return `<tr title="${esc(e.run_id)} · RMSE ${e.rmse != null ? num(e.rmse, 3) : "—"}">
                 <td class="num">${esc(String(e.run_id || "").slice(-11))}</td>
                 <td>${esc(hShort)}</td>
+                <td class="num">${e.sample_count ?? 0}</td>
                 <td class="num">${e.mae != null ? num(e.mae, 2) : "—"}</td>
-                <td class="num">${e.rmse != null ? num(e.rmse, 2) : "—"}</td>
+                <td class="num">${pr != null ? `${num(pr, 1)}%` : "—"}</td>
                 <td>${U().statusPill(e.status)}</td>
-                <td><button type="button" class="btn-link" data-reval="${esc(e.run_id)}">重评</button></td>
+                <td>
+                  <button type="button" class="btn-link" data-reval="${esc(e.run_id)}">重评</button>
+                  <button type="button" class="btn-link" data-ev-watch="${esc(e.point_id || pointId)}">监视</button>
+                </td>
               </tr>`;
             })
-            .join("") || `<tr><td colspan="6" class="empty-cell">${esc(t("empty.noData"))}</td></tr>`;
+            .join("") || `<tr><td colspan="7" class="empty-cell">${esc(t("empty.noData"))}</td></tr>`;
 
         histTbody.querySelectorAll("[data-reval]").forEach((b) =>
           b.addEventListener("click", async () => {
             await api.post("/api/evaluate", { run_id: b.dataset.reval });
             ctx.toast(`已重新评价 ${b.dataset.reval}`, "ok");
             refreshEvalData();
+          })
+        );
+        histTbody.querySelectorAll("[data-ev-watch]").forEach((b) =>
+          b.addEventListener("click", () => {
+            state.selectedPoint = b.dataset.evWatch;
+            ctx.navigate?.("/realtime-monitor");
           })
         );
       }
@@ -455,6 +533,11 @@
       return w;
     };
 
+    document.getElementById("evalLocalCalSel")?.addEventListener("change", () => refreshEvalData());
+    stage.querySelectorAll("#evalTargetSeg [data-eval-target]").forEach((b) => b.addEventListener("click", () => {
+      activeTarget = b.dataset.evalTarget;
+      draw();
+    }));
     stage.querySelectorAll("#evalModeSeg [data-em]").forEach((b) => b.addEventListener("click", () => {
       chartMode = b.dataset.em;
       stage.querySelectorAll("#evalModeSeg [data-em]").forEach((x) => x.classList.toggle("active", x === b));
@@ -466,12 +549,12 @@
       draw();
     }));
     document.getElementById("evalAutoWBtn")?.addEventListener("click", async () => {
-      ensembleData = await api.post("/api/ensemble/compare", { point_id: state.selectedPoint, horizon: state.activeHorizon || "day_ahead", domain, target_date: state.evalDate || fallbackDay, save_weights: true });
+      ensembleData = await api.post("/api/ensemble/compare", { point_id: state.selectedPoint, horizon: state.activeHorizon || "day_ahead", domain, target_date: state.evalDate || fallbackDay, save_weights: true, ...evalCalPayload() });
       draw();
       ctx.toast("已按验证集 1/RMSE 自动定权", "ok");
     });
     document.getElementById("evalApplyWBtn")?.addEventListener("click", async () => {
-      ensembleData = await api.post("/api/ensemble/compare", { point_id: state.selectedPoint, horizon: state.activeHorizon || "day_ahead", domain, target_date: state.evalDate || fallbackDay, weights: readWeights(), save_weights: true });
+      ensembleData = await api.post("/api/ensemble/compare", { point_id: state.selectedPoint, horizon: state.activeHorizon || "day_ahead", domain, target_date: state.evalDate || fallbackDay, weights: readWeights(), save_weights: true, ...evalCalPayload() });
       draw();
       ctx.toast("自定义加权权重已生效", "ok");
     });
@@ -479,7 +562,7 @@
       const btn = e.currentTarget;
       if (btn) btn.disabled = true;
       try {
-        const res = await api.post("/api/ensemble/compare", { point_id: state.selectedPoint, horizon: state.activeHorizon || "day_ahead", domain, target_date: state.evalDate || fallbackDay, weights: readWeights(), save_weights: true, publish_ensemble: true });
+        const res = await api.post("/api/ensemble/compare", { point_id: state.selectedPoint, horizon: state.activeHorizon || "day_ahead", domain, target_date: state.evalDate || fallbackDay, weights: readWeights(), save_weights: true, publish_ensemble: true, ...evalCalPayload() });
         ensembleData = res;
         draw();
         ctx.toast(`已发布加权平均输出 (${res.published_run_id})`, "ok");
@@ -510,14 +593,36 @@
     const tables = healthRes.tables || {};
     const stations = obsRes.stations || [];
 
+    const localWxCal = String(st.localWeatherCalibration || "enabled") === "disabled" ? "disabled" : "enabled";
+
     U().renderKpiStrip([
       { label: "公开气象信源", value: `${nwps.filter((n) => n.enabled).length}/${nwps.length}`, tone: "ok" },
       { label: "NWP 缓存总点数", value: String(tables.nwp_forecasts ?? 0), tone: "accent" },
+      { label: "微气象校准", value: localWxCal === "disabled" ? "关闭" : "启用", tone: localWxCal === "disabled" ? "warn" : "ok" },
       { label: "气象融合窗口", value: String(st.biasWindow || 96), unit: "点" },
       { label: "未知限电去污", value: st.curtailmentCleaningPolicy === "none" ? "关闭" : `P${Math.round(Number(st.curtailmentEnvelopeQuantile || 0.85) * 100)} 上包络`, tone: "ok" },
       { label: "本地微气象站", value: String(stations.length), tone: "accent" },
-      { label: "SQLite Schema", value: `v${healthRes.schema_version ?? 7}` },
     ]);
+
+    const srcNameMap = new Map(nwps.map((n) => [n.source_id, n.name]));
+    const wxPoints = (ctx.state?.points || []).filter((p) => p.domain === "weather");
+    const topWeightText = (wMap) => {
+      if (!wMap || typeof wMap !== "object") return "默认先验";
+      const entries = Object.entries(wMap).sort((a, b) => Number(b[1] || 0) - Number(a[1] || 0));
+      if (!entries.length) return "默认先验";
+      const [sid, w] = entries[0];
+      return `${srcNameMap.get(sid) || sid} ${Math.round(Number(w) * 100)}%`;
+    };
+    const nwpAutoRows = wxPoints.map((wp) => {
+      const wm = st[`nwpWeightsByPoint.${wp.id}`] || st.nwpWeightsByMetric || {};
+      return `<tr>
+        <td><b>${esc(wp.id)} · ${esc(wp.name)}</b></td>
+        <td class="num">${esc(topWeightText(wm.wind_speed_mps))}</td>
+        <td class="num">${esc(topWeightText(wm.temperature_c))}</td>
+        <td class="num">${esc(topWeightText(wm.solar_radiation_wm2))}</td>
+        <td><button type="button" class="btn-link" data-jump-nwp="${esc(wp.id)}">赛马 →</button></td>
+      </tr>`;
+    }).join("");
 
     const stage = document.getElementById("viewStage");
     stage.innerHTML = `
@@ -529,6 +634,12 @@
               <button type="button" class="btn btn-primary" id="saveAllSettingsBtn">${esc(t("action.save"))}</button>
             </div>
             <div class="compact-form-grid">
+              <label class="field"><span>本地微气象历史校准</span>
+                <select id="sLocalWxCal" class="ctrl">
+                  <option value="enabled" ${localWxCal === "enabled" ? "selected" : ""}>启用</option>
+                  <option value="disabled" ${localWxCal === "disabled" ? "selected" : ""}>关闭</option>
+                </select>
+              </label>
               <label class="field"><span>NWP + 本地微气象融合窗口</span>
                 <select id="sBiasWin" class="ctrl">
                   ${[48, 96, 192, 672].map((v) => `<option value="${v}" ${(st.biasWindow || 96) == v ? "selected" : ""}>${v} 点 (${v / 4}h)</option>`).join("")}
@@ -563,22 +674,33 @@
               </label>
             </div>
 
-            <div class="sub-card-box" style="margin-top:8px;flex:1 1 auto">
-              <h3><span>本地微气象站接入清单 (${stations.length})</span><span class="pill ok">自动在线质控</span></h3>
-              <div class="table-wrap" style="margin-top:4px">
-                <table class="data-table">
-                  <thead><tr><th>测站 / 来源</th><th class="num">样本数</th><th class="num">质量%</th><th>状态</th></tr></thead>
-                  <tbody>
-                    ${stations.length
-                      ? stations.map((s) => `<tr>
-                          <td><b>${esc(s.name)}</b></td>
-                          <td class="num">${s.sample_count ?? 0}</td>
-                          <td class="num">${num(s.quality, 1)}%</td>
-                          <td><span class="pill ok">${esc(s.status || "在线")}</span></td>
-                        </tr>`).join("")
-                      : `<tr><td colspan="4" class="empty-cell">暂无本地微气象入库</td></tr>`}
-                  </tbody>
-                </table>
+            <div style="display:flex;flex-direction:column;gap:6px;margin-top:8px;flex:1 1 auto;min-height:0">
+              <div class="sub-card-box" style="flex:1 1 0;min-height:0">
+                <h3><span>多源 NWP 自动定权概况</span><span class="pill accent">1/RMSE²</span></h3>
+                <div class="table-wrap" style="margin-top:4px">
+                  <table class="data-table">
+                    <thead><tr><th>气象站</th><th class="num">风速主导</th><th class="num">气温主导</th><th class="num">辐射主导</th><th>操作</th></tr></thead>
+                    <tbody>${nwpAutoRows || `<tr><td colspan="5" class="empty-cell">暂无气象站定义</td></tr>`}</tbody>
+                  </table>
+                </div>
+              </div>
+              <div class="sub-card-box" style="flex:1.1 1 0;min-height:0">
+                <h3><span>本地微气象站 (${stations.length})</span><span class="pill ok">在线质控</span></h3>
+                <div class="table-wrap" style="margin-top:4px">
+                  <table class="data-table">
+                    <thead><tr><th>测站 / 来源</th><th class="num">样本</th><th class="num">质量%</th><th>状态</th></tr></thead>
+                    <tbody>
+                      ${stations.length
+                        ? stations.map((s) => `<tr>
+                            <td><b>${esc(s.name)}</b></td>
+                            <td class="num">${s.sample_count ?? 0}</td>
+                            <td class="num">${num(s.quality, 1)}%</td>
+                            <td><span class="pill ok">${esc(s.status || "在线")}</span></td>
+                          </tr>`).join("")
+                        : `<tr><td colspan="4" class="empty-cell">暂无本地微气象入库</td></tr>`}
+                    </tbody>
+                  </table>
+                </div>
               </div>
             </div>
           </section>
@@ -617,8 +739,18 @@
     );
 
     stage.querySelectorAll("[data-go]").forEach((b) => b.addEventListener("click", () => navigate(b.dataset.go)));
+    stage.querySelectorAll("[data-jump-nwp]").forEach((b) => b.addEventListener("click", () => {
+      if (ctx.state) {
+        ctx.state.activeDomain = "weather";
+        ctx.state.selectedPoint = b.dataset.jumpNwp;
+        if (ctx.state.selectedPointByDomain) ctx.state.selectedPointByDomain.weather = b.dataset.jumpNwp;
+        if (ctx.state.pointsSubTabByDomain) ctx.state.pointsSubTabByDomain.weather = "nwp";
+      }
+      navigate("/points");
+    }));
     document.getElementById("saveAllSettingsBtn").addEventListener("click", async () => {
       await api.post("/api/settings", {
+        localWeatherCalibration: document.getElementById("sLocalWxCal").value,
         biasWindow: Number(document.getElementById("sBiasWin").value),
         curtailmentCleaningPolicy: document.getElementById("sCurtailPol").value,
         curtailmentEnvelopeQuantile: Number(document.getElementById("sCurtailQ").value),
@@ -705,7 +837,17 @@
               <button type="button" class="seg-btn" data-ltab="curtail">弃电事件 (${curts.length})</button>
             </div>
             <div class="panel-head-actions">
-              <select id="logStatusSel" class="ctrl">
+              <select id="logDomainSel" class="ctrl" style="width:94px" aria-label="业务域筛选">
+                <option value="all">全部域</option>
+                <option value="weather">气象</option>
+                <option value="renewable">新能源</option>
+                <option value="load">负荷</option>
+              </select>
+              <select id="logPointSel" class="ctrl" style="width:128px" aria-label="点位筛选">
+                <option value="all">全部点位</option>
+                ${(state.points || []).map((pt) => `<option value="${esc(pt.id)}">${esc(pt.id)} · ${esc(String(pt.name || "").slice(0, 6))}</option>`).join("")}
+              </select>
+              <select id="logStatusSel" class="ctrl" style="width:94px" aria-label="状态筛选">
                 <option value="all">全部状态</option>
                 <option value="success">仅成功</option>
                 <option value="failed">仅失败</option>
@@ -748,42 +890,85 @@
     let activeTab = "runs";
     const pager = Q().installPager(document.getElementById("logTableWrap"), document.getElementById("logTbody"), document.getElementById("logPagerHost"));
 
+    const ptDomainMap = new Map((state.points || []).map((pt) => [pt.id, pt.domain || "mixed"]));
+    const domainOfRecord = (rec, kindField) => {
+      if (rec.domain && rec.domain !== "all") return rec.domain;
+      if (rec[kindField] === "weather") return "weather";
+      const pd = ptDomainMap.get(rec.point_id);
+      if (pd === "weather" || pd === "renewable" || pd === "load") return pd;
+      return "mixed";
+    };
+    const domainPill = (d) =>
+      d === "weather"
+        ? `<span class="pill accent">气象</span>`
+        : d === "renewable"
+        ? `<span class="pill ok">新能源</span>`
+        : d === "load"
+        ? `<span class="pill warn">负荷</span>`
+        : `<span class="pill">综合</span>`;
+
+    function getFilteredList(tab) {
+      const stFilter = document.getElementById("logStatusSel")?.value || "all";
+      const domFilter = document.getElementById("logDomainSel")?.value || "all";
+      const ptFilter = document.getElementById("logPointSel")?.value || "all";
+      const matchCommon = (r, kindField, hasStatus = true) => {
+        if (hasStatus && stFilter !== "all" && r.status !== stFilter) return false;
+        if (ptFilter !== "all" && r.point_id !== ptFilter) return false;
+        if (domFilter !== "all") {
+          const d = domainOfRecord(r, kindField);
+          if (d !== domFilter && !(d === "mixed" && domFilter !== "weather")) return false;
+        }
+        return true;
+      };
+      if (tab === "runs") return runs.filter((r) => matchCommon(r, "forecast_kind", true));
+      if (tab === "train") return trns.filter((r) => matchCommon(r, "target_kind", true));
+      if (tab === "updates") return upds.filter((r) => matchCommon(r, "target_kind", true));
+      return curts.filter((r) => matchCommon(r, "technology", false));
+    }
+
     function drawTable() {
-      const stFilter = document.getElementById("logStatusSel").value;
       const thead = document.getElementById("logThead");
       const tbody = document.getElementById("logTbody");
+      const list = getFilteredList(activeTab);
       if (activeTab === "runs") {
-        const list = runs.filter((r) => stFilter === "all" || r.status === stFilter);
-        thead.innerHTML = `<tr><th>运行编号</th><th>预测点</th><th>周期</th><th>类型</th><th>触发</th><th>开始时间</th><th class="num">写入</th><th>状态</th><th>操作</th></tr>`;
-        tbody.innerHTML = list.map((r) => `<tr>
-          <td class="num">${esc(r.run_id)}</td>
-          <td>${esc(state.pointName(r.point_id))}</td>
-          <td>${esc(t(`horizon.${r.horizon}`))}</td>
-          <td>${esc(r.forecast_kind)}</td>
-          <td>${esc(r.trigger_type)}</td>
-          <td class="num">${U().fmtTs(r.started_at)}</td>
-          <td class="num">${r.rows_written ?? 0}</td>
-          <td>${U().statusPill(r.status)}</td>
-          <td>
-            <button type="button" class="btn-link" data-log-watch="${esc(r.point_id)}">监视</button>
-            ${r.status === "failed" ? `<button type="button" class="btn-link" data-log-retry="${esc(r.run_id)}">重试</button>` : ""}
-          </td>
-        </tr>`).join("") || `<tr><td colspan="9" class="empty-cell">${esc(t("empty.noData"))}</td></tr>`;
+        thead.innerHTML = `<tr><th>运行编号</th><th>点位</th><th>周期</th><th>域 / 类型</th><th>使用模型</th><th>触发</th><th>开始时间</th><th class="num">写入</th><th>状态</th><th>操作</th></tr>`;
+        tbody.innerHTML = list.map((r) => {
+          const d = domainOfRecord(r, "forecast_kind");
+          const modelCell = r.model_id
+            ? `<span class="pill ok mono" title="${esc(r.model_id)} · ${esc(r.model_name || "")}">${esc(String(r.model_id).slice(-10))}</span>`
+            : `<span class="pill" title="${esc(r.model_name || "在线兜底")}">${esc(r.model_name || "在线兜底")}</span>`;
+          return `<tr title="${esc(r.error_message || "")}">
+            <td class="num">${esc(r.run_id)}</td>
+            <td>${esc(state.pointName(r.point_id))}</td>
+            <td>${esc(t(`horizon.${r.horizon}`))}</td>
+            <td>${domainPill(d)}</td>
+            <td>${modelCell}</td>
+            <td>${esc(r.trigger_type)}</td>
+            <td class="num">${U().fmtTs(r.started_at)}</td>
+            <td class="num">${r.rows_written ?? 0}</td>
+            <td>${U().statusPill(r.status)}</td>
+            <td>
+              <button type="button" class="btn-link" data-log-watch="${esc(r.point_id)}">监视</button>
+              ${r.status === "failed" ? `<button type="button" class="btn-link" data-log-retry="${esc(r.run_id)}">重试</button>` : ""}
+            </td>
+          </tr>`;
+        }).join("") || `<tr><td colspan="10" class="empty-cell">${esc(t("empty.noData"))}</td></tr>`;
       } else if (activeTab === "train") {
-        const list = trns.filter((r) => stFilter === "all" || r.status === stFilter);
-        thead.innerHTML = `<tr><th>训练编号</th><th>预测点</th><th>周期</th><th>模式</th><th class="num">样本数</th><th>开始时间</th><th>状态</th></tr>`;
+        thead.innerHTML = `<tr><th>训练编号</th><th>点位</th><th>域</th><th>产出模型</th><th>周期</th><th>模式</th><th class="num">样本数</th><th>开始时间</th><th>状态</th></tr>`;
         tbody.innerHTML = list.map((r) => `<tr>
           <td class="num">${esc(r.training_id)}</td>
           <td>${esc(state.pointName(r.point_id))}</td>
+          <td>${domainPill(domainOfRecord(r, "target_kind"))}</td>
+          <td class="mono">${r.model_id ? esc(String(r.model_id).slice(-10)) : "—"}</td>
           <td>${esc(t(`horizon.${r.horizon}`))}</td>
           <td>${esc(r.training_mode)}</td>
           <td class="num">${r.sample_count ?? 0}</td>
           <td class="num">${U().fmtTs(r.started_at)}</td>
           <td>${U().statusPill(r.status)}</td>
-        </tr>`).join("") || `<tr><td colspan="7" class="empty-cell">${esc(t("empty.noData"))}</td></tr>`;
+        </tr>`).join("") || `<tr><td colspan="9" class="empty-cell">${esc(t("empty.noData"))}</td></tr>`;
       } else if (activeTab === "updates") {
-        thead.innerHTML = `<tr><th>更新编号</th><th>模型编号</th><th>预测点</th><th>周期</th><th class="num">窗口</th><th class="num">样本</th><th>时间</th><th>状态</th></tr>`;
-        tbody.innerHTML = upds.map((u) => `<tr>
+        thead.innerHTML = `<tr><th>更新编号</th><th>模型编号</th><th>点位</th><th>周期</th><th class="num">窗口</th><th class="num">样本</th><th>时间</th><th>状态</th></tr>`;
+        tbody.innerHTML = list.map((u) => `<tr>
           <td class="num">${esc(u.update_id)}</td>
           <td class="num">${esc(u.model_id)}</td>
           <td>${esc(state.pointName(u.point_id))}</td>
@@ -794,8 +979,8 @@
           <td>${U().statusPill(u.status)}</td>
         </tr>`).join("") || `<tr><td colspan="8" class="empty-cell">${esc(t("empty.noData"))}</td></tr>`;
       } else {
-        thead.innerHTML = `<tr><th>事件编号</th><th>预测点</th><th>起止时间</th><th class="num">弃电功率(kW)</th><th>原因</th><th>来源</th></tr>`;
-        tbody.innerHTML = curts.map((c) => `<tr>
+        thead.innerHTML = `<tr><th>事件编号</th><th>点位</th><th>起止时间</th><th class="num">弃电功率(kW)</th><th>原因</th><th>来源</th></tr>`;
+        tbody.innerHTML = list.map((c) => `<tr>
           <td class="num">${esc(c.event_id)}</td>
           <td>${esc(state.pointName(c.point_id))}</td>
           <td class="num">${U().fmtTs(c.start_time_utc)} — ${U().fmtTs(c.end_time_utc)}</td>
@@ -815,10 +1000,11 @@
       stage.querySelectorAll("#logTabSeg [data-ltab]").forEach((x) => x.classList.toggle("active", x === b));
       drawTable();
     }));
-    document.getElementById("logStatusSel").addEventListener("change", drawTable);
+    document.getElementById("logDomainSel")?.addEventListener("change", drawTable);
+    document.getElementById("logPointSel")?.addEventListener("change", drawTable);
+    document.getElementById("logStatusSel")?.addEventListener("change", drawTable);
     document.getElementById("logExportBtn").addEventListener("click", () => {
-      const map = { runs, train: trns, updates: upds, curtail: curts };
-      const list = map[activeTab] || [];
+      const list = getFilteredList(activeTab);
       if (!list.length) { ctx.toast("当前无可导出记录", "error"); return; }
       Q().downloadCSV(list, Object.keys(list[0]), `forecast-log-${activeTab}`);
     });

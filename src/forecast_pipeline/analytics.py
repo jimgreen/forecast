@@ -71,7 +71,28 @@ def resolve_domain_kind(domain: str | None = None, kind: str | None = None) -> s
     return None
 
 
-def metric_values(actual: pd.Series, predicted: pd.Series) -> dict[str, float | int | None]:
+WEATHER_METRIC_FLOOR_TOL: dict[str, float] = {
+    "wind_speed_mps": 1.5,
+    "temperature_c": 2.0,
+    "solar_radiation_wm2": 50.0,
+}
+
+TARGET_NORM_SCALE: dict[str, float] = {
+    "wind_speed_mps": 10.0,
+    "temperature_c": 20.0,
+    "solar_radiation_wm2": 500.0,
+    "pv_power_kw": 120.0,
+    "wind_power_kw": 140.0,
+    "renewable_power_kw": 260.0,
+    "load_kw": 260.0,
+}
+
+
+def metric_values(
+    actual: pd.Series,
+    predicted: pd.Series,
+    target: str | None = None,
+) -> dict[str, float | int | None]:
     """计算预测评价多维误差指标：MAE、RMSE、BIAS、nMAE、MAPE、最大误差、R² 与调度合格率。"""
     values = pd.concat([actual, predicted], axis=1).dropna()
     if values.empty:
@@ -89,7 +110,8 @@ def metric_values(actual: pd.Series, predicted: pd.Series) -> dict[str, float | 
     bias = float(error.mean())
     max_ae = float(abs_err.max())
     scale = max(float(np.abs(y_true).mean()), 1e-9)
-    nmae = float(mae / scale * 100.0)
+    nmae_denom = max(scale, WEATHER_METRIC_FLOOR_TOL.get(target or "", 0.0)) if target in WEATHER_METRIC_FLOOR_TOL else scale
+    nmae = float(mae / max(nmae_denom, 1e-9) * 100.0)
     nz = np.abs(y_true) > max(scale * 0.05, 1e-6)
     mape = float((abs_err[nz] / np.abs(y_true[nz])).mean() * 100.0) if bool(nz.any()) else None
     ss_res = float(np.square(error).sum())
@@ -97,10 +119,16 @@ def metric_values(actual: pd.Series, predicted: pd.Series) -> dict[str, float | 
     y_std = float(y_true.std(ddof=0)) if len(y_true) > 1 else 0.0
     if ss_tot <= max(1e-6, float(len(y_true)) * 1e-4) or (y_std / max(scale, 1.0) < 0.05):
         # 实测处于低波动平稳区间时，避免极小分母导致 R² 虚低，改用归一化拟合优度
-        r2 = max(0.0, min(1.0, 1.0 - (rmse / max(scale * 0.25, 0.5)) ** 2))
+        r2_scale = max(scale * 0.25, WEATHER_METRIC_FLOOR_TOL.get(target or "", 0.5))
+        r2 = max(0.0, min(1.0, 1.0 - (rmse / r2_scale) ** 2))
     else:
         r2 = max(-1.0, min(1.0, float(1.0 - ss_res / ss_tot)))
-    tol = max(float(np.abs(y_true).max()) * 0.15, scale * 0.2, 1.0)
+    if target == "temperature_c":
+        tol = 2.0
+    elif target in WEATHER_METRIC_FLOOR_TOL:
+        tol = max(float(np.abs(y_true).max()) * 0.15, WEATHER_METRIC_FLOOR_TOL[target])
+    else:
+        tol = max(float(np.abs(y_true).max()) * 0.15, scale * 0.2, 1.0)
     pass_rate = float((abs_err <= tol).mean() * 100.0)
     return {
         "mae": round(mae, 4),
@@ -202,6 +230,7 @@ def micro_weather_config_key(point_id: str) -> str:
 def default_micro_weather_config(point_id: str) -> dict[str, object]:
     return {
         "point_id": point_id,
+        "enable_local_calibration": True,
         "sampling_minutes": 15,
         "bias_window": 96,
         "fusion_method": "rolling_bias_correction",
@@ -281,9 +310,20 @@ class AnalyticsService:
             effective_pid = str(pt["weather_point_id"])
 
         settings = rt.DB.get_settings()
-        src_weights: dict[str, float] = settings.get("nwpWeights") if isinstance(settings.get("nwpWeights"), dict) else {
+        base_weights: dict[str, float] = settings.get("nwpWeights") if isinstance(settings.get("nwpWeights"), dict) else {
             "openmeteo-icon": 0.35, "visual-crossing": 0.20, "solcast-solar": 0.25, "meteoblue-nems": 0.20, "noaa-gfs": 0.15,
         }
+        pt_wm = settings.get(f"nwpWeightsByPoint.{effective_pid}")
+        glob_wm = settings.get("nwpWeightsByMetric")
+        if isinstance(pt_wm, dict) and isinstance(pt_wm.get(metric), dict) and pt_wm[metric]:
+            src_weights = {str(k): float(v) for k, v in pt_wm[metric].items()}
+            weights_source = f"point:{effective_pid}:{metric}"
+        elif isinstance(glob_wm, dict) and isinstance(glob_wm.get(metric), dict) and glob_wm[metric]:
+            src_weights = {str(k): float(v) for k, v in glob_wm[metric].items()}
+            weights_source = f"metric:{metric}"
+        else:
+            src_weights = {str(k): float(v) for k, v in base_weights.items()}
+            weights_source = "global_default"
         api_keys: dict[str, object] = settings.get("nwpApiKeys") if isinstance(settings.get("nwpApiKeys"), dict) else {}
         sources_meta = rt.DB.list_nwp_sources()
         source_name_map = {str(s["source_id"]): str(s["name"]) for s in sources_meta}
@@ -368,7 +408,7 @@ class AnalyticsService:
         for s in sources_meta:
             sid = str(s["source_id"])
             ser = aligned_sources.get(sid)
-            m = metric_values(actual_series, ser) if ser is not None and not ser.empty else metric_values(pd.Series(dtype=float), pd.Series(dtype=float))
+            m = metric_values(actual_series, ser, target=metric) if ser is not None and not ser.empty else metric_values(pd.Series(dtype=float), pd.Series(dtype=float), target=metric)
             rankings.append({
                 "id": sid,
                 "name": str(s["name"]),
@@ -394,7 +434,7 @@ class AnalyticsService:
             "requires_key": False,
             "has_api_key": True,
             "sample_count": int(fused_series.notna().sum()),
-            "metrics": metric_values(actual_series, fused_series),
+            "metrics": metric_values(actual_series, fused_series, target=metric),
         })
         if not local_fc_series.empty:
             rankings.append({
@@ -408,7 +448,7 @@ class AnalyticsService:
                 "requires_key": False,
                 "has_api_key": True,
                 "sample_count": int(local_fc_series.notna().sum()),
-                "metrics": metric_values(actual_series, local_fc_series),
+                "metrics": metric_values(actual_series, local_fc_series, target=metric),
             })
 
         series_rows: list[dict[str, object]] = []
@@ -431,6 +471,8 @@ class AnalyticsService:
             "metric": metric,
             "unit": UNIT_MAP.get(metric, ""),
             "actual_source": actual_source,
+            "weights_source": weights_source,
+            "metric_weights": src_weights,
             "local_obs_meta": obs_meta,
             "rankings": rankings,
             "series": series_rows,
@@ -781,7 +823,7 @@ class AnalyticsService:
                 "min": round(float(valid_p.min()), 2) if len(valid_p) else None,
                 "avg": round(float(valid_p.mean()), 2) if len(valid_p) else None,
                 "energy_kwh": round(float(valid_p.sum() * 0.25), 1) if is_power and len(valid_p) else None,
-                "metrics": metric_values(act, pred),
+                "metrics": metric_values(act, pred, target=key),
             }
 
         stats_list = [
@@ -964,9 +1006,9 @@ class AnalyticsService:
                 "intraday": intra_rows[-1]["run_id"] if intra_rows else None,
             },
             "metrics": {
-                "week_ahead": metric_values(actual_s, week_s),
-                "day_ahead": metric_values(actual_s, day_s),
-                "intraday": metric_values(actual_s, intra_s),
+                "week_ahead": metric_values(actual_s, week_s, target=metric),
+                "day_ahead": metric_values(actual_s, day_s, target=metric),
+                "intraday": metric_values(actual_s, intra_s, target=metric),
             },
             "latest": latest_row,
             "series": series_rows,
@@ -1058,7 +1100,7 @@ class AnalyticsService:
             sub = frame.loc[frame["bkey"] == b_lbl] if not frame.empty else pd.DataFrame(columns=["actual", "pred"])
             a_col = sub["actual"].dropna() if not sub.empty else pd.Series(dtype=float)
             p_col = sub["pred"].dropna() if not sub.empty else pd.Series(dtype=float)
-            m = metric_values(sub["actual"], sub["pred"]) if not sub.empty else metric_values(pd.Series(dtype=float), pd.Series(dtype=float))
+            m = metric_values(sub["actual"], sub["pred"], target=metric) if not sub.empty else metric_values(pd.Series(dtype=float), pd.Series(dtype=float), target=metric)
             a_avg = round(float(a_col.mean()), 2) if len(a_col) else None
             p_avg = round(float(p_col.mean()), 2) if len(p_col) else None
             a_kwh = round(float(a_col.sum() * 0.25), 2) if is_power and len(a_col) else None
@@ -1104,7 +1146,7 @@ class AnalyticsService:
             "pred_kwh": round(float(sum(prd_kwh_list)), 1) if is_power and prd_kwh_list else None,
             "kwh_bias": round(float(np.mean(err_kwh_list)), 1) if is_power and err_kwh_list else None,
             "kwh_mae": round(float(np.mean([abs(x) for x in err_kwh_list])), 1) if is_power and err_kwh_list else None,
-            "metrics": metric_values(frame["actual"], frame["pred"]) if not frame.empty else metric_values(pd.Series(dtype=float), pd.Series(dtype=float)),
+            "metrics": metric_values(frame["actual"], frame["pred"], target=metric) if not frame.empty else metric_values(pd.Series(dtype=float), pd.Series(dtype=float), target=metric),
         }
 
         return {
