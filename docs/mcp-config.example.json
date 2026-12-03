@@ -10,7 +10,7 @@
       "url": "http://127.0.0.1:18766/mcp"
     },
     "antarctic-forecast-stdio": {
-      "command": "D:\\Python\\Python314\\python.exe",
+      "command": "D:\\Python\\Python311\\python.exe",
       "args": [
         "d:\\codex\\forecast\\scripts\\run_mcp_server.py",
         "--transport",
