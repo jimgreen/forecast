@@ -1,0 +1,24 @@
+{
+  "mcpServers": {
+    "antarctic-forecast": {
+      "transport": "streamable-http",
+      "url": "http://127.0.0.1:18765/mcp",
+      "altUrl": "http://127.0.0.1:18765/api/mcp"
+    },
+    "antarctic-forecast-standalone": {
+      "transport": "streamable-http",
+      "url": "http://127.0.0.1:18766/mcp"
+    },
+    "antarctic-forecast-stdio": {
+      "command": "D:\\Python\\Python314\\python.exe",
+      "args": [
+        "d:\\codex\\forecast\\scripts\\run_mcp_server.py",
+        "--transport",
+        "stdio"
+      ],
+      "env": {
+        "PYTHONPATH": "d:\\codex\\forecast\\src"
+      }
+    }
+  }
+}

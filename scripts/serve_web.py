@@ -86,6 +86,39 @@ class _RuntimeProxy:
 
 _ANALYTICS = AnalyticsService(_RuntimeProxy(globals()))
 
+MCP_PATHS = {"/mcp", "/api/mcp"}
+_MCP_BRIDGE = None
+_MCP_BRIDGE_LOCK = threading.Lock()
+
+
+def get_mcp_bridge():
+    """懒初始化官方 MCP Python SDK Streamable HTTP 桥接器，共享当前实例的 DB 与缓存。"""
+    global _MCP_BRIDGE
+    if _MCP_BRIDGE is not None:
+        return _MCP_BRIDGE
+    with _MCP_BRIDGE_LOCK:
+        if _MCP_BRIDGE is None:
+            from forecast_pipeline.mcp_server import StreamableHTTPBridge
+
+            bridge = StreamableHTTPBridge(
+                service=_RuntimeProxy(globals()),
+                stateless_http=True,
+                json_response=True,
+            )
+            bridge.start()
+            _MCP_BRIDGE = bridge
+    return _MCP_BRIDGE
+
+
+def close_mcp_bridge() -> None:
+    """释放后台 MCP ASGI 事件循环与会话管理器资源。"""
+    global _MCP_BRIDGE
+    with _MCP_BRIDGE_LOCK:
+        bridge = _MCP_BRIDGE
+        _MCP_BRIDGE = None
+    if bridge is not None:
+        bridge.close()
+
 
 def latest_dispatch_rows(
     point_id: str,
@@ -2823,8 +2856,87 @@ class Handler(BaseHTTPRequestHandler):
             self.json_response({"error": "JSON object required"}, 400); return None
         return value
 
+    def _read_raw_body(self) -> bytes:
+        """兼容 Content-Length 与 Transfer-Encoding: chunked 读取完整 HTTP 请求体。"""
+        te = (self.headers.get("Transfer-Encoding") or "").lower()
+        if "chunked" in te:
+            chunks: list[bytes] = []
+            while True:
+                line = self.rfile.readline()
+                if not line:
+                    break
+                size_hex = line.split(b";", 1)[0].strip()
+                if not size_hex:
+                    break
+                size = int(size_hex, 16)
+                if size == 0:
+                    # 吸收末尾空行或 trailer headers
+                    while True:
+                        trailer = self.rfile.readline()
+                        if trailer in (b"", b"\r\n", b"\n"):
+                            break
+                    break
+                chunks.append(self.rfile.read(size))
+                self.rfile.read(2)  # CRLF
+            return b"".join(chunks)
+        length = int(self.headers.get("Content-Length") or "0")
+        return self.rfile.read(length) if length > 0 else b""
+
+    def handle_mcp_streamable_http(self, method: str) -> None:
+        """将 /mcp 与 /api/mcp 请求原样交由官方 MCP SDK StreamableHTTPSessionManager 处理。"""
+        parsed = urllib.parse.urlparse(self.path)
+        body = self._read_raw_body() if method in {"POST", "PUT", "PATCH"} else b""
+        req_headers = [(k, v) for k, v in self.headers.items()]
+        client_addr = (str(self.client_address[0]), int(self.client_address[1])) if self.client_address else ("127.0.0.1", 0)
+        server_addr = (str(self.server.server_address[0]), int(self.server.server_address[1])) if self.server else ("127.0.0.1", 18765)
+        try:
+            bridge = get_mcp_bridge()
+            status, resp_headers, resp_body = bridge.handle_request(
+                method=method,
+                path=parsed.path,
+                query_string=parsed.query,
+                headers=req_headers,
+                body=body,
+                client=client_addr,
+                server=server_addr,
+            )
+        except Exception as exc:
+            self.json_response({"jsonrpc": "2.0", "error": {"code": -32603, "message": str(exc)}, "id": None}, 500)
+            return
+        self.send_response(status)
+        has_content_type = False
+        for k, v in resp_headers:
+            kl = k.lower()
+            if kl in {"content-length", "transfer-encoding", "connection"}:
+                continue
+            if kl == "content-type":
+                has_content_type = True
+            self.send_header(k, v)
+        if not has_content_type and resp_body:
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(resp_body)))
+        self.end_headers()
+        if resp_body:
+            self.wfile.write(resp_body)
+
+    def do_OPTIONS(self) -> None:  # noqa: N802
+        parsed = urllib.parse.urlparse(self.path)
+        if parsed.path in MCP_PATHS:
+            self.send_response(204)
+            self.send_header("Allow", "POST, GET, DELETE, OPTIONS")
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Access-Control-Allow-Methods", "POST, GET, DELETE, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type, Accept, Mcp-Session-Id, MCP-Protocol-Version, Last-Event-ID")
+            self.end_headers()
+            return
+        self.send_response(204)
+        self.end_headers()
+
     def do_GET(self) -> None:  # noqa: N802
         parsed = urllib.parse.urlparse(self.path)
+        if parsed.path in MCP_PATHS:
+            self.handle_mcp_streamable_http("GET")
+            return
         query = urllib.parse.parse_qs(parsed.query)
         try:
             if parsed.path == "/favicon.ico":
@@ -2838,7 +2950,19 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError("unsupported manual format: expected html or pdf")
                 self.serve_manual_file(fmt, download=True)
             elif parsed.path == "/api/health":
-                self.json_response({**DB.health(), "time": now_iso(), "scheduler": "enabled"})
+                self.json_response(
+                    {
+                        **DB.health(),
+                        "time": now_iso(),
+                        "scheduler": "enabled",
+                        "mcp": {
+                            "sdk": "official-mcp-python-sdk",
+                            "transport": "streamable-http",
+                            "endpoints": ["/mcp", "/api/mcp"],
+                            "tool_prefix": "forecast_",
+                        },
+                    }
+                )
             elif parsed.path == "/api/rtdb/catalog":
                 db_key = query.get("db", [None])[0]
                 self.json_response(DB.rtdb_catalog(db_key))
@@ -3179,7 +3303,11 @@ class Handler(BaseHTTPRequestHandler):
             self.json_response({"error": str(exc)}, 500)
 
     def do_POST(self) -> None:  # noqa: N802
-        parsed = urllib.parse.urlparse(self.path); payload = self.read_json()
+        parsed = urllib.parse.urlparse(self.path)
+        if parsed.path in MCP_PATHS:
+            self.handle_mcp_streamable_http("POST")
+            return
+        payload = self.read_json()
         if payload is None: return
         try:
             if parsed.path == "/api/rolling-update/run":
@@ -3504,6 +3632,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_DELETE(self) -> None:  # noqa: N802
         parsed = urllib.parse.urlparse(self.path)
+        if parsed.path in MCP_PATHS:
+            self.handle_mcp_streamable_http("DELETE")
+            return
         try:
             _HOT_CACHE.invalidate()
             if parsed.path.startswith("/api/points/"):
@@ -3626,11 +3757,13 @@ def main() -> None:
     parser.add_argument("--host", default="127.0.0.1"); parser.add_argument("--port", type=int, default=18765)
     args = parser.parse_args(); server = ThreadingHTTPServer((args.host, args.port), Handler); scheduler = SchedulerThread(); scheduler.start()
     print(f"Forecast HMI: http://{args.host}:{args.port}/")
+    print(f"Forecast MCP (Streamable HTTP): http://{args.host}:{args.port}/mcp (alias: /api/mcp)")
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         print("\nStopping Forecast HMI")
     finally:
+        close_mcp_bridge()
         scheduler.stop_event.set(); server.server_close()
 
 

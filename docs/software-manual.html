@@ -688,7 +688,7 @@
         </li>
         <li><a href="#ch7">7. 怎么判断预测准不准（指标说明）</a></li>
         <li><a href="#ch8">8. 三个数据库与 RTDB 怎么对接</a></li>
-        <li><a href="#ch9">9. REST API 接口速查表</a></li>
+        <li><a href="#ch9">9. REST API 与官方 MCP 接口速查</a></li>
         <li><a href="#ch10">10. 启动部署、测试与故障排查</a></li>
         <li><a href="#ch11">11. 项目总结</a></li>
       </ul>
@@ -704,12 +704,12 @@
           </p>
           <div class="doc-cover-divider"></div>
           <div class="doc-meta-grid">
-            <div class="doc-meta-card"><span>软件版本</span><strong>v3.4 (Schema v9)</strong></div>
+            <div class="doc-meta-card"><span>软件版本</span><strong>v3.5 (Schema v9)</strong></div>
             <div class="doc-meta-card"><span>标准版式</span><strong>ISO A4 纵向 (210×297mm)</strong></div>
             <div class="doc-meta-card"><span>时间分辨率</span><strong>15 分钟 (96 点/天)</strong></div>
             <div class="doc-meta-card"><span>高清图解</span><strong>33 幅实景操作截图</strong></div>
             <div class="doc-meta-card"><span>数据库架构</span><strong>SQLite3 三库 + RTDB</strong></div>
-            <div class="doc-meta-card"><span>编制日期</span><strong>2026-12-02</strong></div>
+            <div class="doc-meta-card"><span>编制日期</span><strong>2026-12-03</strong></div>
           </div>
         </div>
         <div class="doc-cover-foot">
@@ -787,9 +787,10 @@
             </ul>
           </div>
           <div class="ptoc-group">
-            <a class="ptoc-ch" href="#ch9">第 9 章 REST API 接口速查表</a>
+            <a class="ptoc-ch" href="#ch9">第 9 章 REST API 与官方 MCP 协议接入</a>
             <ul class="ptoc-subs">
-              <li><a href="#ch9">健康检查、NWP、训练、启动、监视、评价与下载接口</a></li>
+              <li><a href="#sec9-1">9.1 REST API 接口速查</a></li>
+              <li><a href="#sec9-2">9.2 官方 MCP 接入（Streamable HTTP 与安全分级）</a></li>
             </ul>
           </div>
           <div class="ptoc-group">
@@ -1511,31 +1512,68 @@ curl -X POST "http://127.0.0.1:18765/api/run" -H "Content-Type: application/json
       <p>训练好的模型权重单独落盘在 <code>docs/models/MDL-*.json</code>（可用 <code>FORECAST_MODEL_DIR</code> 改路径），明文 JSON，随时可审计、可备份。</p>
 
       <!-- ==================== 第 9 章 ==================== -->
-      <h2 id="ch9">9. 外部系统怎么通过接口拿数（REST API 速查）</h2>
+      <h2 id="ch9">9. 外部系统与 AI 智能体怎么接入（REST API + 官方 MCP）</h2>
+      <h3 id="sec9-1">9.1 REST API 接口速查</h3>
       <table>
         <thead><tr><th>用途</th><th>方法与路径</th><th>常用参数</th></tr></thead>
         <tbody>
-          <tr><td>健康检查与 RTDB 读写</td><td class="mono">GET /api/health<br>GET /api/rtdb/catalog<br>GET|POST /api/rtdb/table</td><td>查三库路径和表行数；按 <code>db=renewgen|load|weather&amp;table=...</code> 标准读写任意表</td></tr>
+          <tr><td>健康检查与 RTDB 读写</td><td class="mono">GET /api/health<br>GET /api/rtdb/catalog<br>GET|POST /api/rtdb/table</td><td>查三库路径、表行数与 MCP 发现元数据；按 <code>db=renewgen|load|weather&amp;table=...</code> 标准读写任意表</td></tr>
           <tr><td>点位与设备</td><td class="mono">GET|POST /api/points<br>DELETE /api/points/&lt;id&gt;<br>GET /api/model-devices</td><td>按 <code>domain / scope_level</code> 筛点位；查站区设备清单</td></tr>
           <tr><td>天气源与微气象校准</td><td class="mono">POST /api/nwp-fetch<br>GET /api/nwp-compare<br>POST /api/nwp-weights/auto<br>POST /api/micro-weather/config</td><td>拉最新 5 源 NWP、查赛马对比、按要素 <code>1/RMSE²</code> 自动定权、改单点微气象校准开关</td></tr>
           <tr><td>实测数据写入</td><td class="mono">POST /api/weather-observations<br>POST /api/nwp-forecasts<br>POST /api/energy-measurements</td><td>批量写入微气象、NWP 或风光/负荷实测（支持 <code>rows</code> 数组）</td></tr>
           <tr><td>训练与滚动更新</td><td class="mono">POST /api/train<br>POST /api/model-update<br>GET /api/rolling-update/status<br>POST /api/rolling-update/run</td><td>离线训练（含 <code>gbdt_tree</code>）、单点滚动重训、查全站自动滚动策略状态或一键触发带防退化守卫的滚动更新</td></tr>
           <tr><td>启动预测与供调度</td><td class="mono">POST /api/run<br>POST /api/run/retry<br>GET /api/dispatch-input</td><td>手动/API 触发预测（支持指定 <code>model_id</code> 与 <code>domain</code>）；EMS 拉取含 <code>P10/P50/P90</code> 与 <code>storage_reserve_kw</code> 的 JSON/CSV 调度曲线</td></tr>
           <tr><td>监视统计与评价</td><td class="mono">GET /api/realtime-monitor<br>GET /api/period-stats<br>POST /api/ensemble/compare<br>POST /api/evaluate-pending</td><td>四线监视、日/月/年统计、多模型对比定权发布集成、批量补评历史运行</td></tr>
+          <tr><td>官方 MCP 协议入口</td><td class="mono">POST|GET|DELETE /mcp<br>POST|GET|DELETE /api/mcp</td><td>官方 MCP Python SDK Streamable HTTP 端点，支持 <code>initialize</code> / <code>tools/*</code> / <code>resources/*</code> / <code>prompts/*</code></td></tr>
           <tr><td>说明书在线与下载</td><td class="mono">GET /docs/manual<br>GET /api/manual/download?format=html|pdf</td><td>在线阅读本手册，或以附件方式下载离线 HTML / 印刷版 PDF</td></tr>
         </tbody>
       </table>
 
+      <h3 id="sec9-2">9.2 官方 MCP 协议接入（Streamable HTTP 与安全分级）</h3>
+      <p>
+        平台已内置基于官方 <strong>MCP Python SDK（<code>mcp / FastMCP</code>）</strong> 的标准服务端，AI 智能体或统一调度网关可直接对接查询预测、做精度诊断或在确认后触发建模更新。推荐统一使用 <strong>Streamable HTTP</strong>：主 Web 服务启动后即在同一端口直接开放 <code>POST /mcp</code> 与 <code>POST /api/mcp</code>（零额外进程，与网页共享同一三库与缓存）；也支持通过 <code>scripts/run_mcp_server.py</code> 独立启动（默认 <code>127.0.0.1:18766</code>）或兼容 <code>stdio</code> 模式，配置示例见 <code>docs/mcp-config.example.json</code>。
+      </p>
+      <div class="callout">
+        <strong>命名与高危写操作安全规矩：</strong><br>
+        全部 14 个工具统一带模块前缀 <code>forecast_</code>，且将「只读查询」与「改权重 / 发布调度 / 切线上模型」彻底拆开，并在 MCP 协议的 <code>annotations</code>（<code>readOnlyHint</code> / <code>destructiveHint</code>）与 <code>meta.risk_level</code> / <code>meta.requires_confirmation</code> 中显式标注，方便客户端和网关做二次确认拦截。
+      </div>
+      <table>
+        <thead><tr><th>安全分级</th><th>协议标注</th><th>工具名清单（统一 <code>forecast_</code> 前缀）</th></tr></thead>
+        <tbody>
+          <tr>
+            <td><strong>[只读]</strong><br>9 个工具</td>
+            <td class="mono">readOnlyHint=true<br>destructiveHint=false<br>risk_level="read"</td>
+            <td><code>forecast_get_system_health</code>（三库健康与极地季相）、<code>forecast_list_points</code>（点位台账）、<code>forecast_get_overview</code>（全景总览）、<code>forecast_get_dispatch</code>（调度曲线与 <code>storage_reserve_kw</code>）、<code>forecast_get_realtime_monitor</code>（四线监视与误差矩阵）、<code>forecast_get_period_stats</code>（日/月/年统计）、<code>forecast_list_models_and_runs</code>（模型与滚动审计）、<code>forecast_compare_nwp_sources</code>（NWP 赛马与微气象对比）、<code>forecast_compare_models</code>（5 模型精度比武）</td>
+          </tr>
+          <tr>
+            <td><strong>[写库]</strong><br>1 个工具</td>
+            <td class="mono">readOnlyHint=false<br>destructiveHint=false<br>risk_level="write"</td>
+            <td><code>forecast_run_prediction</code>（按指定点位、业务域与尺度执行真实预测计算并持久化入分库）</td>
+          </tr>
+          <tr>
+            <td><strong>[高危写库]</strong><br>4 个工具</td>
+            <td class="mono">readOnlyHint=false<br>destructiveHint=true<br>requires_confirmation=true</td>
+            <td><code>forecast_optimize_nwp_weights</code>（覆盖线上 NWP 融合权重）、<code>forecast_publish_ensemble</code>（发布 5 模型加权集成曲线至调度库）、<code>forecast_train_model</code>（训练新模型并切换线上生效版本）、<code>forecast_run_rolling_update</code>（触发单点或全站跨季滚动重训，默认启用防退化守卫）</td>
+          </tr>
+        </tbody>
+      </table>
+      <p>
+        除工具外，服务端同时提供 5 个只读 <strong>Resources</strong>（<code>forecast://health</code>、<code>forecast://points</code>、<code>forecast://rolling-status</code>、<code>forecast://dispatch/{point_id}/{horizon}</code>、<code>forecast://models/{domain}</code>）和 3 套极地运维 <strong>Prompts</strong>（<code>forecast_daily_dispatch_briefing</code>、<code>forecast_accuracy_diagnosis_report</code>、<code>forecast_seasonal_rolling_audit</code>）。
+      </p>
+
       <!-- ==================== 第 10 章 ==================== -->
       <h2 id="ch10">10. 怎么启动、怎么测试、常见毛病怎么查</h2>
       <h3>10.1 常用命令</h3>
-<pre><code># 1. 启动 Web 服务（默认本机 18765 端口，启动时自动拉起后台定时调度线程）
+<pre><code># 1. 启动 Web 服务（默认 18765 端口，同时拉起后台定时调度与 Streamable HTTP /mcp、/api/mcp）
 python scripts/serve_web.py --host 127.0.0.1 --port 18765
 
-# 2. 跑一遍全量自动化测试（全部在临时目录隔离跑，绝对不碰生产三库）
+# 2. 如需单独运行 MCP 服务（默认 Streamable HTTP 18766 端口，也支持 --transport stdio）
+python scripts/run_mcp_server.py --transport streamable-http --host 127.0.0.1 --port 18766
+
+# 3. 跑一遍全量自动化测试（全部在临时目录隔离跑，绝对不碰生产三库）
 python -m pytest tests -v
 
-# 3. 以后改了说明书文字或换了截图，一行命令重新生成 HTML 和 PDF
+# 4. 以后改了说明书文字或换了截图，一行命令重新生成 HTML 和 PDF
 python scripts/build_manual.py</code></pre>
 
       <h3>10.2 常见毛病速查</h3>
@@ -1561,7 +1599,8 @@ python scripts/build_manual.py</code></pre>
         <li><strong>5 套算法（含 GBDT 梯度提升树）与跨季自适全面落地：</strong>除 4 套岭回归与物理增强策略外，正式引入含 27 维极昼/极夜跨季特征的 <code>gbdt_tree</code>（自动检测 LightGBM，无重依赖时无缝运行内置纯 NumPy 梯度提升回归树并明文 JSON 落盘）；彻底消除了气象同刻泄露与低温负荷双倍正偏，全 5 套算法严格遵守夜间光伏归零与装机容量封顶。</li>
         <li><strong>概率区间预测与定时滚动防退化一次配齐：</strong>验证残差共形校准输出 <code>P10/P50/P90</code> 概率置信带、80% 区间覆盖率与每步储能建议旋转备用裕度（<code>storage_reserve_kw</code>），并接入精度评价、实时监视图表与调度直出 API；后台排班支持按 24h/3d/7d 自动滚动重训，自带防退化守卫，新版本误差劣化超 5% 自动保旧并留痕审计。</li>
         <li><strong>高性能工程底座与安全加固：</strong>后端全面启用 SQLite 线程局部长连接复用、三库 6 张时序表标准化时间表达式索引、<code>query_daily_bundle()</code> 6 条 SQL 批量合并查库与静态资源 <code>ETag 304</code> 缓存；静态目录采用严格白名单阻断源码越权访问，后台自动/手动滚动重训加装 <code>_ROLLING_LOCK</code> 并发防重入锁。</li>
-        <li><strong>人机界面与测试兜底双保障：</strong>全站 10 个模块按高密度工控台打磨，支持 14 套主题零请求瞬切、中/英/俄三语切换、UTC/北京时间一键切换、URL 现场记忆、值班快捷键、曲线拖拽编辑与 A4 版图文说明书在线/离线双格式下载；配套 58 项全量自动化单元测试与端到端回归测试，每次改动跑一遍即可确保零回归。</li>
+        <li><strong>官方 MCP 智能体协议开箱即用：</strong>基于官方 MCP Python SDK（<code>FastMCP</code>）在主服务同端口直接提供 Streamable HTTP（<code>/mcp</code> 与 <code>/api/mcp</code>，兼容 <code>stdio</code>），暴露 14 个带 <code>forecast_</code> 前缀的标准工具（9 只读 / 1 写库 / 4 高危写库显式标注 <code>destructiveHint</code> 与 <code>requires_confirmation</code>）、5 个只读 Resources 与 3 套极地调度 Prompts。</li>
+        <li><strong>人机界面与测试兜底双保障：</strong>全站 10 个模块按高密度工控台打磨，支持 14 套主题零请求瞬切、中/英/俄三语切换、UTC/北京时间一键切换、URL 现场记忆、值班快捷键、曲线拖拽编辑与 A4 版图文说明书在线/离线双格式下载；配套 61 项全量自动化单元测试与端到端回归测试（含 MCP 协议级握手测试），每次改动跑一遍即可确保零回归。</li>
       </ul>
       <h3>11.2 现场上线最关键的前提与日常运维建议</h3>
       <ul>
@@ -1571,7 +1610,7 @@ python scripts/build_manual.py</code></pre>
       </ul>
 
       <footer class="doc-footer">
-        <span>南极考察站高比例新能源预测平台 · 软件使用与技术说明书（v3.4）</span>
+        <span>南极考察站高比例新能源预测平台 · 软件使用与技术说明书（v3.5）</span>
         <span>在线阅读：<code>/docs/manual</code> · 离线下载：<code>/api/manual/download?format=html|pdf</code></span>
       </footer>
     </main>
