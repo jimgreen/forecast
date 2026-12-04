@@ -17,12 +17,16 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import os
 import re
+import sqlite3
 import threading
 import time
+import weakref
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
@@ -32,11 +36,247 @@ import pandas as pd
 from .mcp_server import create_mcp_server
 
 AI_SETTINGS_KEY = "aiAssistantConfig"
+AI_HISTORY_PREFIX = "aiHistory."
+MAX_PERSISTED_HISTORY = 100
 DEFAULT_BASE_URL = "https://api.deepseek.com"
 DEFAULT_MODEL = "deepseek-chat"
 SUPPORTED_MODELS = ("deepseek-chat", "deepseek-reasoner")
-MAX_SESSIONS = 40
+# 支持 >=50 人（设计冗余至 512 并发会话 / 1024 审批单 / 128 长连接）独立并发交互零冲突
+MAX_SESSIONS = 512
 MAX_HISTORY_MESSAGES = 28
+MAX_PENDING_APPROVALS = 1024
+APPROVAL_TTL_SECONDS = 1800.0
+MAX_CLIENT_LOCKS = 1024
+CONFIG_CACHE_TTL_SECONDS = 2.0
+DEEPSEEK_MAX_CONNECTIONS = 128
+DEEPSEEK_MAX_KEEPALIVE = 64
+
+
+def _close_sqlite_pool(conns: set[sqlite3.Connection], lock: threading.Lock) -> None:
+    with lock:
+        items = list(conns)
+        conns.clear()
+    for conn in items:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+class AIHistoryStore:
+    """高并发独立 AI 历史持久化引擎（SQLite WAL 物理分库）。
+
+    将 50+ 用户的对话历史与主预测三库（renewgen/load/weather.db）物理隔离，
+    通过联合主键 `(client_id, task_id)` 与 `(client_id, created_ts DESC)` 索引实现 O(1) 精准读写，
+    配合线程局部连接池与写锁退避重试，确保 50~100+ 并发写入零阻塞、零串台。
+    """
+
+    def __init__(self, db_path: Path) -> None:
+        self.path = Path(db_path)
+        self._local = threading.local()
+        self._conns_lock = threading.Lock()
+        self._all_conns: set[sqlite3.Connection] = set()
+        self._write_lock = threading.Lock()
+        self._finalizer = weakref.finalize(self, _close_sqlite_pool, self._all_conns, self._conns_lock)
+        self._init_schema()
+
+    def _open_conn(self) -> sqlite3.Connection:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(self.path, timeout=60.0)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout = 60000")
+        conn.execute("PRAGMA temp_store = MEMORY")
+        with self._conns_lock:
+            self._all_conns.add(conn)
+        return conn
+
+    def _init_schema(self) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(self.path, timeout=60.0)
+        try:
+            conn.execute("PRAGMA busy_timeout = 60000")
+            conn.execute("PRAGMA journal_mode = WAL")
+            conn.execute("PRAGMA synchronous = NORMAL")
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS ai_user_history (
+                    client_id TEXT NOT NULL,
+                    task_id TEXT NOT NULL,
+                    created_ts INTEGER NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    PRIMARY KEY (client_id, task_id)
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_ai_user_history_client_ts
+                ON ai_user_history (client_id, created_ts DESC)
+                """
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    def _conn(self) -> sqlite3.Connection:
+        conn: sqlite3.Connection | None = getattr(self._local, "conn", None)
+        if conn is not None:
+            try:
+                conn.execute("SELECT 1")
+                return conn
+            except sqlite3.Error:
+                with self._conns_lock:
+                    self._all_conns.discard(conn)
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+        conn = self._open_conn()
+        self._local.conn = conn
+        return conn
+
+    def _exec_write_retry(self, fn) -> Any:
+        last_exc: Exception | None = None
+        for attempt in range(8):
+            try:
+                with self._write_lock:
+                    conn = self._conn()
+                    res = fn(conn)
+                    conn.commit()
+                    return res
+            except sqlite3.OperationalError as exc:
+                msg = str(exc).lower()
+                if ("locked" in msg or "busy" in msg) and attempt < 7:
+                    last_exc = exc
+                    time.sleep(0.015 * (attempt + 1))
+                    continue
+                raise
+        if last_exc is not None:
+            raise last_exc
+        return None
+
+    def upsert(self, client_id: str, entry: dict[str, Any], *, max_per_client: int = MAX_PERSISTED_HISTORY) -> None:
+        tid = str(entry.get("task_id") or "").strip()
+        if not tid:
+            return
+        created_ts = int(entry.get("created_ts") or int(time.time() * 1000))
+        payload_json = json.dumps(entry, ensure_ascii=False, default=str)
+
+        def _do(conn: sqlite3.Connection) -> None:
+            conn.execute(
+                """
+                INSERT INTO ai_user_history (client_id, task_id, created_ts, payload_json)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(client_id, task_id) DO UPDATE SET
+                    created_ts = excluded.created_ts,
+                    payload_json = excluded.payload_json
+                """,
+                (client_id, tid, created_ts, payload_json),
+            )
+            conn.execute(
+                """
+                DELETE FROM ai_user_history
+                WHERE client_id = ?
+                  AND task_id NOT IN (
+                      SELECT task_id FROM ai_user_history
+                      WHERE client_id = ?
+                      ORDER BY created_ts DESC
+                      LIMIT ?
+                  )
+                """,
+                (client_id, client_id, max_per_client),
+            )
+
+        self._exec_write_retry(_do)
+
+    def bulk_seed(self, client_id: str, entries: list[dict[str, Any]]) -> None:
+        if not entries:
+            return
+
+        def _do(conn: sqlite3.Connection) -> None:
+            rows = []
+            for item in entries[:MAX_PERSISTED_HISTORY]:
+                tid = str(item.get("task_id") or "").strip()
+                if not tid:
+                    continue
+                ts = int(item.get("created_ts") or int(time.time() * 1000))
+                rows.append((client_id, tid, ts, json.dumps(item, ensure_ascii=False, default=str)))
+            if rows:
+                conn.executemany(
+                    """
+                    INSERT OR IGNORE INTO ai_user_history (client_id, task_id, created_ts, payload_json)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    rows,
+                )
+
+        self._exec_write_retry(_do)
+
+    def list_items(self, client_id: str, *, limit: int = MAX_PERSISTED_HISTORY) -> list[dict[str, Any]]:
+        conn = self._conn()
+        rows = conn.execute(
+            """
+            SELECT payload_json FROM ai_user_history
+            WHERE client_id = ?
+            ORDER BY created_ts DESC
+            LIMIT ?
+            """,
+            (client_id, max(1, min(MAX_PERSISTED_HISTORY, int(limit or MAX_PERSISTED_HISTORY)))),
+        ).fetchall()
+        result: list[dict[str, Any]] = []
+        for row in rows:
+            try:
+                parsed = json.loads(row["payload_json"])
+                if isinstance(parsed, dict) and parsed.get("task_id"):
+                    result.append(parsed)
+            except Exception:
+                continue
+        return result
+
+    def delete_item(self, client_id: str, task_id: str) -> bool:
+        def _do(conn: sqlite3.Connection) -> bool:
+            cur = conn.execute(
+                "DELETE FROM ai_user_history WHERE client_id = ? AND task_id = ?",
+                (client_id, task_id),
+            )
+            return cur.rowcount > 0
+
+        return bool(self._exec_write_retry(_do))
+
+    def clear_client(self, client_id: str, keep_task_ids: set[str] | None = None) -> tuple[int, int]:
+        keep = [str(t) for t in (keep_task_ids or set()) if str(t)]
+
+        def _do(conn: sqlite3.Connection) -> tuple[int, int]:
+            if keep:
+                placeholders = ",".join("?" for _ in keep)
+                cur = conn.execute(
+                    f"DELETE FROM ai_user_history WHERE client_id = ? AND task_id NOT IN ({placeholders})",
+                    (client_id, *keep),
+                )
+            else:
+                cur = conn.execute("DELETE FROM ai_user_history WHERE client_id = ?", (client_id,))
+            kept_cnt = conn.execute(
+                "SELECT COUNT(*) FROM ai_user_history WHERE client_id = ?",
+                (client_id,),
+            ).fetchone()[0]
+            return int(cur.rowcount), int(kept_cnt)
+
+        return self._exec_write_retry(_do)
+
+    def count_clients(self) -> int:
+        conn = self._conn()
+        return int(conn.execute("SELECT COUNT(DISTINCT client_id) FROM ai_user_history").fetchone()[0])
+
+    def close(self) -> None:
+        _close_sqlite_pool(self._all_conns, self._conns_lock)
+        if hasattr(self._local, "conn"):
+            self._local.conn = None
+
+
+def _normalize_client_id(client_id: str | None) -> str:
+    """规整客户端唯一标识，用于多人并发会话/历史/审批硬隔离。"""
+    cleaned = re.sub(r"[^A-Za-z0-9_-]", "", str(client_id or "").strip())[:48]
+    return cleaned or "default"
 
 SYSTEM_PROMPT_TEMPLATE = """你是「南极秦岭站高比例新能源预测平台（15 分钟分辨率，96 点/天）」的现场值班调度与算法运维 AI 助手。
 
@@ -95,22 +335,112 @@ def _parse_mcp_call_result(raw: Any) -> Any:
 
 
 class ForecastAIHarness:
-    """DeepSeek + 14 个官方 MCP 工具的统一智能体运行引擎。"""
+    """DeepSeek + 14 个官方 MCP 工具的统一智能体运行引擎（支持 ≥50 人独立高并发交互）。"""
 
     def __init__(self, service: Any) -> None:
         self._svc = service
         self._mcp = create_mcp_server(service=service, log_level="WARNING")
         self._lock = threading.RLock()
+        self._client_locks: dict[str, threading.RLock] = {}
         self._sessions: dict[str, dict[str, Any]] = {}
         self._pending_approvals: dict[str, dict[str, Any]] = {}
+        self._active_tasks: dict[str, dict[str, Any]] = {}
         self._tools_cache: list[dict[str, Any]] | None = None
         self._tool_meta_map: dict[str, dict[str, Any]] = {}
+        self._cfg_cache: dict[str, Any] | None = None
+        self._cfg_cache_ts: float = 0.0
+        self._migrated_clients: set[str] = set()
+        # 共享长连接池：支撑 50~128 路 DeepSeek 并发调用不产生短连接端口风暴
+        self._http_client = httpx.Client(
+            timeout=httpx.Timeout(60.0, connect=15.0),
+            limits=httpx.Limits(
+                max_connections=DEEPSEEK_MAX_CONNECTIONS,
+                max_keepalive_connections=DEEPSEEK_MAX_KEEPALIVE,
+            ),
+        )
+        # 独立 SQLite WAL 历史分库：与业务三库（renewgen/load/weather.db）物理隔离，零锁冲突
+        db_obj = getattr(service, "DB", None)
+        base_dir = Path(getattr(db_obj, "renewgen_path", Path("ai_history.db"))).parent
+        self._history_store = AIHistoryStore(base_dir / "ai_history.db")
+
+    def close(self) -> None:
+        """优雅释放共享 HTTP 长连接池与独立历史分库连接。"""
+        try:
+            self._http_client.close()
+        except Exception:
+            pass
+        try:
+            self._history_store.close()
+        except Exception:
+            pass
+
+    def _client_lock(self, client_id: str) -> threading.RLock:
+        """按 client_id 返回细粒度锁，保证 50+ 不同用户并发零互锁、同用户串行防覆写。"""
+        with self._lock:
+            lk = self._client_locks.get(client_id)
+            if lk is None:
+                if len(self._client_locks) >= MAX_CLIENT_LOCKS:
+                    active_cids = {t.get("client_id") for t in self._active_tasks.values()}
+                    session_cids = {s.get("client_id") for s in self._sessions.values()}
+                    keep = active_cids | session_cids
+                    for old_cid in list(self._client_locks.keys()):
+                        if old_cid not in keep and len(self._client_locks) >= MAX_CLIENT_LOCKS // 2:
+                            self._client_locks.pop(old_cid, None)
+                lk = threading.RLock()
+                self._client_locks[client_id] = lk
+            return lk
+
+    def _prune_approvals_locked(self, now_ts: float | None = None) -> None:
+        """在持锁状态下清理过期或超限的待审卡片，防止长跑内存膨胀。"""
+        now_val = now_ts if now_ts is not None else time.time()
+        expired = [
+            k
+            for k, v in self._pending_approvals.items()
+            if (now_val - float(v.get("created_at") or 0.0)) > APPROVAL_TTL_SECONDS
+        ]
+        for k in expired:
+            self._pending_approvals.pop(k, None)
+        while len(self._pending_approvals) >= MAX_PENDING_APPROVALS:
+            oldest = min(self._pending_approvals.items(), key=lambda kv: float(kv[1].get("created_at") or 0.0))[0]
+            self._pending_approvals.pop(oldest, None)
+
+    def _register_pending_approval(self, approval_id: str, entry: dict[str, Any]) -> None:
+        with self._lock:
+            self._prune_approvals_locked()
+            self._pending_approvals[approval_id] = entry
+
+    def get_runtime_stats(self) -> dict[str, Any]:
+        """返回多用户高并发 AI 引擎的实时容量与健康指标。"""
+        with self._lock:
+            self._prune_approvals_locked()
+            active_tasks = len(self._active_tasks)
+            active_sessions = len(self._sessions)
+            active_clients = len(
+                {t.get("client_id") for t in self._active_tasks.values()}
+                | {s.get("client_id") for s in self._sessions.values()}
+            )
+            pending_approvals = len(self._pending_approvals)
+        return {
+            "max_sessions": MAX_SESSIONS,
+            "max_pending_approvals": MAX_PENDING_APPROVALS,
+            "max_http_connections": DEEPSEEK_MAX_CONNECTIONS,
+            "active_clients": active_clients,
+            "active_tasks": active_tasks,
+            "active_sessions": active_sessions,
+            "pending_approvals": pending_approvals,
+            "persisted_clients": self._history_store.count_clients(),
+            "history_store": "sqlite_wal_isolated",
+            "history_db_path": str(self._history_store.path),
+        }
 
     # ------------------------------------------------------------------
-    # 一、配置管理（数据库持久化 + 环境变量回退 + API Key 脱敏）
+    # 一、配置管理（数据库持久化 + 环境变量回退 + 2s TTL 内存缓存 + API Key 脱敏）
     # ------------------------------------------------------------------
 
-    def _raw_config(self) -> dict[str, Any]:
+    def _raw_config(self, *, bypass_cache: bool = False) -> dict[str, Any]:
+        now_mono = time.monotonic()
+        if not bypass_cache and self._cfg_cache is not None and (now_mono - self._cfg_cache_ts) < CONFIG_CACHE_TTL_SECONDS:
+            return dict(self._cfg_cache)
         saved = self._svc.DB.get_settings().get(AI_SETTINGS_KEY)
         cfg = dict(saved) if isinstance(saved, dict) else {}
         env_key = os.environ.get("DEEPSEEK_API_KEY", "").strip()
@@ -131,7 +461,7 @@ class ForecastAIHarness:
         except (TypeError, ValueError):
             temperature = 0.2
         require_approval = bool(cfg.get("require_approval_for_write", True))
-        return {
+        result = {
             "provider": "deepseek",
             "base_url": base_url,
             "model": model,
@@ -141,6 +471,9 @@ class ForecastAIHarness:
             "temperature": temperature,
             "require_approval_for_write": require_approval,
         }
+        self._cfg_cache = result
+        self._cfg_cache_ts = now_mono
+        return dict(result)
 
     def get_public_config(self) -> dict[str, Any]:
         """返回面向前端的安全配置（绝不回传明文 API Key）。"""
@@ -195,11 +528,13 @@ class ForecastAIHarness:
                 next_cfg["api_key"] = raw_key
 
         self._svc.DB.save_settings({AI_SETTINGS_KEY: next_cfg})
+        self._cfg_cache = None
+        self._cfg_cache_ts = 0.0
         return self.get_public_config()
 
     def test_connection(self, override: dict[str, Any] | None = None) -> dict[str, Any]:
         """实测 DeepSeek API 连通性与响应耗时。"""
-        cfg = self._raw_config()
+        cfg = self._raw_config(bypass_cache=True)
         if isinstance(override, dict):
             if override.get("base_url"):
                 cfg["base_url"] = str(override["base_url"]).strip().rstrip("/")
@@ -218,19 +553,19 @@ class ForecastAIHarness:
         url = self._chat_completions_url(cfg["base_url"])
         t0 = time.perf_counter()
         try:
-            with httpx.Client(timeout=15.0) as client:
-                resp = client.post(
-                    url,
-                    headers={
-                        "Authorization": f"Bearer {cfg['api_key']}",
-                        "Content-Type": "application/json",
-                    },
-                    json={
-                        "model": cfg["model"],
-                        "messages": [{"role": "user", "content": "ping"}],
-                        "max_tokens": 8,
-                    },
-                )
+            resp = self._http_client.post(
+                url,
+                timeout=15.0,
+                headers={
+                    "Authorization": f"Bearer {cfg['api_key']}",
+                    "Content-Type": "application/json",
+                },
+                json={
+                    "model": cfg["model"],
+                    "messages": [{"role": "user", "content": "ping"}],
+                    "max_tokens": 8,
+                },
+            )
             latency_ms = round((time.perf_counter() - t0) * 1000, 1)
             if resp.status_code == 200:
                 return {
@@ -321,48 +656,239 @@ class ForecastAIHarness:
         ]
 
     def _execute_tool(self, tool_name: str, arguments: dict[str, Any]) -> tuple[bool, Any, float]:
-        """执行单个官方 MCP 工具并返回 (ok, result_or_error, duration_ms)。"""
+        """执行单个官方 MCP 工具并返回 (ok, result_or_error, duration_ms)。
+
+        高并发优化：优先通过 FastMCP 工具管理器的参数校验器直接在当前工作线程同步调用非协程工具函数，
+        避免 50+ 并发线程反复创建/销毁 Windows ProactorEventLoop 造成句柄消耗与调度抖动；
+        若工具为协程函数或内部结构不可用，自动回落至 `asyncio.run(self._mcp.call_tool(...))`。
+        """
         self._ensure_tools_loaded()
         if tool_name not in self._tool_meta_map:
             return False, {"error": f"未知工具: {tool_name}"}, 0.0
         t0 = time.perf_counter()
+        args_dict = dict(arguments or {})
         try:
-            raw = asyncio.run(self._mcp.call_tool(tool_name, arguments or {}))
+            tm = getattr(self._mcp, "_tool_manager", None)
+            tool_obj = tm.get_tool(tool_name) if tm is not None and hasattr(tm, "get_tool") else None
+            fn = getattr(tool_obj, "fn", None)
+            if tool_obj is not None and callable(fn) and not inspect.iscoroutinefunction(fn):
+                fn_meta = getattr(tool_obj, "fn_metadata", None)
+                arg_model = getattr(fn_meta, "arg_model", None)
+                if arg_model is not None and hasattr(arg_model, "model_validate"):
+                    validated = arg_model.model_validate(args_dict)
+                    call_kwargs = {
+                        k: getattr(validated, k)
+                        for k in getattr(arg_model, "model_fields", {}).keys()
+                        if hasattr(validated, k)
+                    }
+                    res = fn(**call_kwargs)
+                else:
+                    res = fn(**args_dict)
+                return True, res, round((time.perf_counter() - t0) * 1000, 1)
+
+            raw = asyncio.run(self._mcp.call_tool(tool_name, args_dict))
             parsed = _parse_mcp_call_result(raw)
             return True, parsed, round((time.perf_counter() - t0) * 1000, 1)
         except Exception as exc:
             return False, {"error": str(exc)}, round((time.perf_counter() - t0) * 1000, 1)
 
     # ------------------------------------------------------------------
-    # 三、会话管理与上下文构建
+    # 三、多人隔离会话、运行态任务（Steer / Cancel）与独立 WAL 历史持久化
     # ------------------------------------------------------------------
 
-    def _get_or_create_session(self, session_id: str | None) -> tuple[str, dict[str, Any]]:
+    @staticmethod
+    def _history_key(client_id: str) -> str:
+        return f"{AI_HISTORY_PREFIX}{_normalize_client_id(client_id)}"
+
+    def _migrate_legacy_history_once(self, cid: str) -> None:
+        """若旧版 settings 中存在该用户的历史记录，按需一次性平滑迁入独立 ai_history.db。"""
         with self._lock:
-            sid = str(session_id or "").strip() or f"AI-{uuid4().hex[:10]}"
-            if sid not in self._sessions:
+            if cid in self._migrated_clients:
+                return
+            self._migrated_clients.add(cid)
+        try:
+            existing = self._history_store.list_items(cid, limit=1)
+            if existing:
+                return
+            legacy = self._svc.DB.get_settings().get(self._history_key(cid))
+            if isinstance(legacy, list) and legacy:
+                clean = [dict(it) for it in legacy if isinstance(it, dict) and it.get("task_id")]
+                if clean:
+                    self._history_store.bulk_seed(cid, clean)
+        except Exception:
+            pass
+
+    def _record_history(
+        self,
+        *,
+        client_id: str,
+        task_id: str,
+        session_id: str,
+        prompt: str,
+        reply: str,
+        status: str,
+        mode: str,
+        model: str,
+        context: dict[str, Any],
+        tool_trace: list[dict[str, Any]],
+        steers: list[str],
+        ui_actions: list[dict[str, Any]],
+        reasoning: str | None = None,
+        duration_ms: float = 0.0,
+    ) -> dict[str, Any]:
+        cid = _normalize_client_id(client_id)
+        entry = {
+            "client_id": cid,
+            "task_id": task_id,
+            "session_id": session_id,
+            "prompt": prompt,
+            "steers": list(steers),
+            "reply": reply,
+            "reasoning": reasoning,
+            "status": status,
+            "mode": mode,
+            "model": model,
+            "context": {
+                "route": context.get("route"),
+                "domain": context.get("domain"),
+                "point_id": context.get("point_id"),
+                "horizon": context.get("horizon"),
+                "date": context.get("date"),
+            },
+            "tool_trace": tool_trace,
+            "ui_actions": ui_actions,
+            "duration_ms": round(duration_ms, 1),
+            "created_at": datetime.now(timezone.utc).isoformat(),
+            "created_ts": int(time.time() * 1000),
+        }
+        with self._client_lock(cid):
+            self._history_store.upsert(cid, entry, max_per_client=MAX_PERSISTED_HISTORY)
+        return entry
+
+    def list_history(self, keyword: str = "", limit: int = 80, *, client_id: str | None = None) -> dict[str, Any]:
+        cid = _normalize_client_id(client_id)
+        kw = str(keyword or "").strip().lower()
+        lim = max(1, min(MAX_PERSISTED_HISTORY, int(limit or 80)))
+        self._migrate_legacy_history_once(cid)
+        items = self._history_store.list_items(cid, limit=MAX_PERSISTED_HISTORY)
+        with self._lock:
+            active_ids = [tid for tid, t in self._active_tasks.items() if t.get("client_id") == cid]
+        if kw:
+            items = [
+                it
+                for it in items
+                if kw in f"{it.get('prompt', '')} {' '.join(it.get('steers') or [])} {it.get('reply', '')}".lower()
+            ]
+        return {"client_id": cid, "items": items[:lim], "total": len(items), "active_task_ids": active_ids}
+
+    def delete_history(self, task_id: str, *, client_id: str | None = None) -> dict[str, Any]:
+        cid = _normalize_client_id(client_id)
+        tid = str(task_id or "").strip()
+        if not tid:
+            raise ValueError("task_id 不能为空")
+        with self._lock:
+            active = self._active_tasks.get(tid)
+            if active is not None and active.get("client_id") == cid:
+                raise ValueError("运行中的指令不允许删除")
+        with self._client_lock(cid):
+            deleted = self._history_store.delete_item(cid, tid)
+        return {"client_id": cid, "status": "deleted" if deleted else "not_found", "task_id": tid, "deleted": deleted}
+
+    def clear_history(self, *, client_id: str | None = None) -> dict[str, Any]:
+        cid = _normalize_client_id(client_id)
+        with self._lock:
+            active_set = {tid for tid, t in self._active_tasks.items() if t.get("client_id") == cid}
+        with self._client_lock(cid):
+            removed, kept = self._history_store.clear_client(cid, keep_task_ids=active_set)
+        return {"client_id": cid, "status": "cleared", "removed": removed, "kept": kept}
+
+    def steer_task(self, text: str, task_id: str | None = None, *, client_id: str | None = None) -> dict[str, Any]:
+        """仅向当前 client_id 自己正在运行的 AI 任务注入补充/修正指令，绝不干扰其他用户。"""
+        cid = _normalize_client_id(client_id)
+        clean = str(text or "").strip()
+        if not clean:
+            raise ValueError("补充指令不能为空")
+        with self._lock:
+            target = None
+            if task_id and task_id in self._active_tasks:
+                cand = self._active_tasks[task_id]
+                if cand.get("client_id") == cid:
+                    target = cand
+            else:
+                own = [t for t in self._active_tasks.values() if t.get("client_id") == cid]
+                if own:
+                    target = own[-1]
+            if target is None:
+                return {"client_id": cid, "injected": False, "task_id": task_id or "", "reason": "no_active_task"}
+            target["pending_steers"].append(clean)
+            target["all_steers"].append(clean)
+            return {
+                "client_id": cid,
+                "injected": True,
+                "task_id": target["task_id"],
+                "steers_count": len(target["all_steers"]),
+            }
+
+    def cancel_task(self, task_id: str | None = None, *, client_id: str | None = None) -> dict[str, Any]:
+        """仅中止当前 client_id 自己的运行中任务，绝不误杀其他在线用户的任务。"""
+        cid = _normalize_client_id(client_id)
+        cancelled: list[str] = []
+        with self._lock:
+            if task_id and task_id in self._active_tasks:
+                cand = self._active_tasks[task_id]
+                targets = [cand] if cand.get("client_id") == cid else []
+            else:
+                targets = [t for t in self._active_tasks.values() if t.get("client_id") == cid]
+            for item in targets:
+                item["cancel_event"].set()
+                cancelled.append(item["task_id"])
+        return {"client_id": cid, "status": "cancelling" if cancelled else "idle", "cancelled_task_ids": cancelled}
+
+    def _consume_task_steers(self, task_ctx: dict[str, Any], sess: dict[str, Any]) -> list[str]:
+        with self._lock:
+            if not task_ctx["pending_steers"]:
+                return []
+            steers = list(task_ctx["pending_steers"])
+            task_ctx["pending_steers"].clear()
+            for s in steers:
+                sess["messages"].append({"role": "user", "content": f"[值班员补充/修正指令] {s}"})
+            return steers
+
+    def _get_or_create_session(
+        self, session_id: str | None, *, client_id: str | None = None
+    ) -> tuple[str, dict[str, Any]]:
+        cid = _normalize_client_id(client_id)
+        with self._lock:
+            sid = str(session_id or "").strip() or f"AI-{cid[:8]}-{uuid4().hex[:8]}"
+            skey = f"{cid}::{sid}"
+            if skey not in self._sessions:
                 if len(self._sessions) >= MAX_SESSIONS:
                     oldest = min(self._sessions.items(), key=lambda kv: kv[1].get("updated_at", 0))[0]
                     self._sessions.pop(oldest, None)
-                self._sessions[sid] = {
+                self._sessions[skey] = {
+                    "client_id": cid,
+                    "session_id": sid,
                     "messages": [],
                     "updated_at": time.time(),
                     "last_context": {},
                 }
-            sess = self._sessions[sid]
+            sess = self._sessions[skey]
             sess["updated_at"] = time.time()
             return sid, sess
 
-    def reset_session(self, session_id: str | None) -> dict[str, Any]:
+    def reset_session(self, session_id: str | None, *, client_id: str | None = None) -> dict[str, Any]:
+        cid = _normalize_client_id(client_id)
         with self._lock:
-            if session_id and session_id in self._sessions:
-                self._sessions.pop(session_id, None)
-            # 清理该会话未处理的审批项
             if session_id:
-                stale = [k for k, v in self._pending_approvals.items() if v.get("session_id") == session_id]
+                self._sessions.pop(f"{cid}::{session_id}", None)
+                stale = [
+                    k
+                    for k, v in self._pending_approvals.items()
+                    if v.get("client_id") == cid and v.get("session_id") == session_id
+                ]
                 for k in stale:
                     self._pending_approvals.pop(k, None)
-        return {"status": "reset", "session_id": session_id or ""}
+        return {"client_id": cid, "status": "reset", "session_id": session_id or ""}
 
     def _build_system_prompt(self, context: dict[str, Any]) -> str:
         now_utc = datetime.now(timezone.utc)
@@ -407,17 +933,17 @@ class ForecastAIHarness:
         }
         if cfg["model"] != "deepseek-reasoner":
             body["temperature"] = cfg["temperature"]
-        with httpx.Client(timeout=45.0) as client:
-            resp = client.post(
-                url,
-                headers={
-                    "Authorization": f"Bearer {cfg['api_key']}",
-                    "Content-Type": "application/json",
-                },
-                json=body,
-            )
-            resp.raise_for_status()
-            return resp.json()
+        resp = self._http_client.post(
+            url,
+            timeout=45.0,
+            headers={
+                "Authorization": f"Bearer {cfg['api_key']}",
+                "Content-Type": "application/json",
+            },
+            json=body,
+        )
+        resp.raise_for_status()
+        return resp.json()
 
     # ------------------------------------------------------------------
     # 四、主入口：chat() 与 resolve_approval()
@@ -429,38 +955,83 @@ class ForecastAIHarness:
         *,
         session_id: str | None = None,
         context: dict[str, Any] | None = None,
+        task_id: str | None = None,
+        client_id: str | None = None,
     ) -> dict[str, Any]:
-        """接收用户消息与当前界面上下文，运行 DeepSeek + Harness 工具循环（或离线兜底）。"""
+        """接收用户消息与当前界面上下文，运行 DeepSeek + Harness 工具循环（按 client_id 多人并发硬隔离）。"""
         user_text = str(message or "").strip()
         if not user_text:
             raise ValueError("消息内容不能为空")
 
+        t0 = time.perf_counter()
+        cid = _normalize_client_id(client_id)
+        tid = str(task_id or "").strip() or f"T-{uuid4().hex[:10]}"
         ctx = dict(context or {})
-        sid, sess = self._get_or_create_session(session_id)
+        sid, sess = self._get_or_create_session(session_id, client_id=cid)
         sess["last_context"] = ctx
         cfg = self._raw_config()
         oai_tools = self._ensure_tools_loaded()
 
+        task_ctx = {
+            "client_id": cid,
+            "task_id": tid,
+            "session_id": sid,
+            "prompt": user_text,
+            "cancel_event": threading.Event(),
+            "pending_steers": [],
+            "all_steers": [],
+            "started_at": time.time(),
+        }
         with self._lock:
+            self._active_tasks[tid] = task_ctx
             sess["messages"].append({"role": "user", "content": user_text})
             if len(sess["messages"]) > MAX_HISTORY_MESSAGES:
                 sess["messages"] = sess["messages"][-MAX_HISTORY_MESSAGES:]
 
-        if not cfg["api_key"]:
-            return self._run_offline_harness(sid, sess, user_text, ctx, cfg, fallback_reason=None)
-
         try:
-            return self._run_deepseek_loop(sid, sess, ctx, cfg, oai_tools)
-        except Exception as exc:
-            # DeepSeek 网络或鉴权异常时自动降级到离线 Harness，不让值班员卡死
-            return self._run_offline_harness(
-                sid,
-                sess,
-                user_text,
-                ctx,
-                cfg,
-                fallback_reason=f"DeepSeek 调用异常，已自动切换离线 Harness：{exc}",
-            )
+            if not cfg["api_key"]:
+                res = self._run_offline_harness(sid, sess, user_text, ctx, cfg, fallback_reason=None, task_ctx=task_ctx)
+            else:
+                try:
+                    res = self._run_deepseek_loop(sid, sess, ctx, cfg, oai_tools, task_ctx=task_ctx)
+                except Exception as exc:
+                    res = self._run_offline_harness(
+                        sid,
+                        sess,
+                        user_text,
+                        ctx,
+                        cfg,
+                        fallback_reason=f"DeepSeek 调用异常，已自动切换离线 Harness：{exc}",
+                        task_ctx=task_ctx,
+                    )
+        finally:
+            with self._lock:
+                self._active_tasks.pop(tid, None)
+
+        dur_ms = round((time.perf_counter() - t0) * 1000, 1)
+        res["client_id"] = cid
+        res["task_id"] = tid
+        res["steers"] = list(task_ctx["all_steers"])
+        res["duration_ms"] = dur_ms
+        status_val = str(res.get("status") or ("cancelled" if task_ctx["cancel_event"].is_set() else "done"))
+        res["status"] = status_val
+        self._record_history(
+            client_id=cid,
+            task_id=tid,
+            session_id=sid,
+            prompt=user_text,
+            reply=str(res.get("reply") or ""),
+            status=status_val,
+            mode=str(res.get("mode") or "offline_harness"),
+            model=str(res.get("model") or "offline-harness"),
+            context=ctx,
+            tool_trace=list(res.get("tool_trace") or []),
+            steers=list(task_ctx["all_steers"]),
+            ui_actions=list(res.get("ui_actions") or []),
+            reasoning=res.get("reasoning"),
+            duration_ms=dur_ms,
+        )
+        return res
 
     def _run_deepseek_loop(
         self,
@@ -472,6 +1043,7 @@ class ForecastAIHarness:
         *,
         initial_trace: list[dict[str, Any]] | None = None,
         initial_actions: list[dict[str, Any]] | None = None,
+        task_ctx: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         system_prompt = self._build_system_prompt(ctx)
         tool_trace: list[dict[str, Any]] = list(initial_trace or [])
@@ -480,8 +1052,37 @@ class ForecastAIHarness:
         refresh_required = False
 
         for _step in range(cfg["max_steps"]):
+            if task_ctx is not None:
+                if task_ctx["cancel_event"].is_set():
+                    return {
+                        "session_id": sid,
+                        "status": "cancelled",
+                        "mode": "deepseek",
+                        "model": cfg["model"],
+                        "reply": "已按值班员指令中止当前任务。",
+                        "reasoning": "\n\n".join(reasoning_parts) if reasoning_parts else None,
+                        "tool_trace": tool_trace,
+                        "pending_approvals": [],
+                        "ui_actions": self._dedupe_actions(ui_actions),
+                        "refresh_required": refresh_required,
+                    }
+                self._consume_task_steers(task_ctx, sess)
+
             req_messages = [{"role": "system", "content": system_prompt}, *sess["messages"]]
             data = self._call_deepseek_api(cfg, req_messages, oai_tools)
+            if task_ctx is not None and task_ctx["cancel_event"].is_set():
+                return {
+                    "session_id": sid,
+                    "status": "cancelled",
+                    "mode": "deepseek",
+                    "model": cfg["model"],
+                    "reply": "已按值班员指令中止当前任务。",
+                    "reasoning": "\n\n".join(reasoning_parts) if reasoning_parts else None,
+                    "tool_trace": tool_trace,
+                    "pending_approvals": [],
+                    "ui_actions": self._dedupe_actions(ui_actions),
+                    "refresh_required": refresh_required,
+                }
             choice = (data.get("choices") or [{}])[0]
             msg = choice.get("message") or {}
             content = str(msg.get("content") or "").strip()
@@ -499,8 +1100,12 @@ class ForecastAIHarness:
             if not tool_calls:
                 with self._lock:
                     sess["messages"].append(assistant_record)
+                # 若收口前恰好有新插入的补充指令，再继续一轮响应
+                if task_ctx is not None and self._consume_task_steers(task_ctx, sess):
+                    continue
                 return {
                     "session_id": sid,
+                    "status": "done",
                     "mode": "deepseek",
                     "model": cfg["model"],
                     "reply": content or "已完成查询，请查看上方工具执行轨迹。",
@@ -544,9 +1149,11 @@ class ForecastAIHarness:
                         approval_id = f"APR-{uuid4().hex[:8].upper()}"
                         card = self._build_approval_card(approval_id, item["tool_name"], item["arguments"], item["meta"])
                         pending_cards.append(card)
-                        with self._lock:
-                            self._pending_approvals[approval_id] = {
+                        self._register_pending_approval(
+                            approval_id,
+                            {
                                 "approval_id": approval_id,
+                                "client_id": sess.get("client_id") or "default",
                                 "session_id": sid,
                                 "mode": "deepseek",
                                 "call_id": item["call_id"],
@@ -555,7 +1162,8 @@ class ForecastAIHarness:
                                 "meta": item["meta"],
                                 "context": ctx,
                                 "created_at": time.time(),
-                            }
+                            },
+                        )
                     else:
                         ok, res, dur = self._execute_tool(item["tool_name"], item["arguments"])
                         tool_trace.append(self._make_trace_item(item["tool_name"], item["arguments"], ok, res, dur))
@@ -621,15 +1229,25 @@ class ForecastAIHarness:
             "refresh_required": refresh_required,
         }
 
-    def resolve_approval(self, approval_id: str, approved: bool) -> dict[str, Any]:
-        """处理用户对写库/高危写库审批卡片的确认或拒绝决策。"""
+    def resolve_approval(
+        self, approval_id: str, approved: bool, *, client_id: str | None = None
+    ) -> dict[str, Any]:
+        """处理用户对写库/高危写库审批卡片的确认或拒绝决策（强制校验 client_id 归属防越权）。"""
+        req_cid = _normalize_client_id(client_id) if client_id is not None else None
+        aid = str(approval_id or "").strip()
         with self._lock:
-            entry = self._pending_approvals.pop(str(approval_id or "").strip(), None)
-        if entry is None:
-            raise ValueError(f"审批单不存在或已处理: {approval_id}")
+            self._prune_approvals_locked()
+            existing = self._pending_approvals.get(aid)
+            if existing is None:
+                raise ValueError(f"审批单不存在或已处理: {approval_id}")
+            owner_cid = existing.get("client_id") or "default"
+            if req_cid is not None and owner_cid != req_cid:
+                raise ValueError("无权操作其他终端的审批单")
+            entry = self._pending_approvals.pop(aid)
 
+        cid = entry.get("client_id") or "default"
         sid = entry["session_id"]
-        _, sess = self._get_or_create_session(sid)
+        _, sess = self._get_or_create_session(sid, client_id=cid)
         ctx = entry.get("context") or sess.get("last_context") or {}
         tool_name = entry["tool_name"]
         arguments = entry["arguments"]
@@ -735,8 +1353,21 @@ class ForecastAIHarness:
         cfg: dict[str, Any],
         *,
         fallback_reason: str | None,
+        task_ctx: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """离线确定性意图编排：直接调用真实 MCP 工具并严格遵守高危审批门禁。"""
+        if task_ctx is not None and task_ctx["cancel_event"].is_set():
+            return {
+                "session_id": sid,
+                "status": "cancelled",
+                "mode": "offline_harness",
+                "model": "offline-harness",
+                "reply": "已按值班员指令中止当前任务。",
+                "tool_trace": [],
+                "pending_approvals": [],
+                "ui_actions": [],
+                "refresh_required": False,
+            }
         self._ensure_tools_loaded()
         text_low = user_text.lower()
         point_match = re.search(r"\b(P0\d{2})\b", user_text, re.IGNORECASE)
@@ -806,9 +1437,11 @@ class ForecastAIHarness:
             if cfg["require_approval_for_write"]:
                 approval_id = f"APR-{uuid4().hex[:8].upper()}"
                 card = self._build_approval_card(approval_id, tname, targs, tmeta)
-                with self._lock:
-                    self._pending_approvals[approval_id] = {
+                self._register_pending_approval(
+                    approval_id,
+                    {
                         "approval_id": approval_id,
+                        "client_id": sess.get("client_id") or "default",
                         "session_id": sid,
                         "mode": "offline_harness",
                         "call_id": approval_id,
@@ -817,7 +1450,8 @@ class ForecastAIHarness:
                         "meta": tmeta,
                         "context": ctx,
                         "created_at": time.time(),
-                    }
+                    },
+                )
                 prefix = f"> {fallback_reason}\n\n" if fallback_reason else ""
                 reply = f"{prefix}已识别执行请求：**{tmeta['title']}**。该操作将写入数据库或变更线上配置，请核对下方参数后点击「确认执行」或「拒绝」。"
                 return {
@@ -909,7 +1543,9 @@ class ForecastAIHarness:
                 ens_met = ens.get("metrics") or {}
                 picp = ens_met.get("picp_80") or cmp_res.get("picp_80")
                 if picp is not None:
-                    lines.append(f"- **80% 置信带覆盖率 (PICP)**：`{float(picp)*100:.1f}%`")
+                    picp_val = float(picp)
+                    picp_pct = picp_val * 100.0 if picp_val <= 1.0 else picp_val
+                    lines.append(f"- **80% 置信带覆盖率 (PICP)**：`{picp_pct:.1f}%`")
             else:
                 lines.append(f"- 当前 `{point_id}`（{cmp_dom}）所选日期暂无完整对比实测，可在「精度评价」切至库内最新有实测日期。")
             if ok1 and isinstance(mon.get("metrics"), dict):

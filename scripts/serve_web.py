@@ -137,6 +137,16 @@ def get_ai_harness():
     return _AI_HARNESS
 
 
+def close_ai_harness() -> None:
+    """释放 AI Harness 共享 HTTP 连接池与独立历史分库连接。"""
+    global _AI_HARNESS
+    with _AI_HARNESS_LOCK:
+        inst = _AI_HARNESS
+        _AI_HARNESS = None
+    if inst is not None:
+        inst.close()
+
+
 def latest_dispatch_rows(
     point_id: str,
     horizon: str,
@@ -3284,9 +3294,23 @@ class Handler(BaseHTTPRequestHandler):
                     ai_copy = dict(safe_settings["aiAssistantConfig"])
                     ai_copy["has_api_key"] = bool(str(ai_copy.pop("api_key", "")).strip())
                     safe_settings["aiAssistantConfig"] = ai_copy
+                for k in list(safe_settings.keys()):
+                    if k.startswith("aiHistory."):
+                        safe_settings.pop(k, None)
                 self.json_response({"settings": safe_settings})
             elif parsed.path == "/api/ai/config":
                 self.json_response(get_ai_harness().get_public_config())
+            elif parsed.path == "/api/ai/stats":
+                self.json_response(get_ai_harness().get_runtime_stats())
+            elif parsed.path == "/api/ai/history":
+                cid = query.get("client_id", [None])[0] or self.headers.get("X-Client-Id")
+                self.json_response(
+                    get_ai_harness().list_history(
+                        keyword=query.get("keyword", [""])[0],
+                        limit=int(query.get("limit", [80])[0]),
+                        client_id=cid,
+                    )
+                )
             elif parsed.path == "/api/evaluations":
                 horizons = resolve_horizons(query.get("horizon", [None])[0], query.get("horizon_group", [None])[0])
                 kind = resolve_domain_kind(query.get("domain", [None])[0], query.get("kind", [None])[0])
@@ -3340,24 +3364,58 @@ class Handler(BaseHTTPRequestHandler):
                 self.json_response(get_ai_harness().test_connection(payload))
                 return
             elif parsed.path == "/api/ai/chat":
+                cid = str(payload.get("client_id") or self.headers.get("X-Client-Id") or "").strip() or None
                 self.json_response(
                     get_ai_harness().chat(
                         str(payload.get("message") or ""),
                         session_id=str(payload.get("session_id") or "") or None,
                         context=payload.get("context") if isinstance(payload.get("context"), dict) else None,
+                        task_id=str(payload.get("task_id") or "") or None,
+                        client_id=cid,
                     )
                 )
                 return
+            elif parsed.path == "/api/ai/steer":
+                cid = str(payload.get("client_id") or self.headers.get("X-Client-Id") or "").strip() or None
+                self.json_response(
+                    get_ai_harness().steer_task(
+                        str(payload.get("text") or payload.get("message") or ""),
+                        task_id=str(payload.get("task_id") or "") or None,
+                        client_id=cid,
+                    )
+                )
+                return
+            elif parsed.path == "/api/ai/cancel":
+                cid = str(payload.get("client_id") or self.headers.get("X-Client-Id") or "").strip() or None
+                self.json_response(
+                    get_ai_harness().cancel_task(
+                        task_id=str(payload.get("task_id") or "") or None,
+                        client_id=cid,
+                    )
+                )
+                return
+            elif parsed.path == "/api/ai/history/clear":
+                cid = str(payload.get("client_id") or self.headers.get("X-Client-Id") or "").strip() or None
+                self.json_response(get_ai_harness().clear_history(client_id=cid))
+                return
             elif parsed.path == "/api/ai/approve":
+                cid = str(payload.get("client_id") or self.headers.get("X-Client-Id") or "").strip() or None
                 self.json_response(
                     get_ai_harness().resolve_approval(
                         str(payload.get("approval_id") or ""),
                         approved=bool(payload.get("approved", False)),
+                        client_id=cid,
                     )
                 )
                 return
             elif parsed.path == "/api/ai/session/reset":
-                self.json_response(get_ai_harness().reset_session(str(payload.get("session_id") or "") or None))
+                cid = str(payload.get("client_id") or self.headers.get("X-Client-Id") or "").strip() or None
+                self.json_response(
+                    get_ai_harness().reset_session(
+                        str(payload.get("session_id") or "") or None,
+                        client_id=cid,
+                    )
+                )
                 return
             elif parsed.path == "/api/rolling-update/run":
                 point_ids = payload.get("point_ids") if isinstance(payload.get("point_ids"), list) else None
@@ -3686,6 +3744,13 @@ class Handler(BaseHTTPRequestHandler):
             return
         try:
             _HOT_CACHE.invalidate()
+            if parsed.path.startswith("/api/ai/history/"):
+                tid = urllib.parse.unquote(parsed.path.removeprefix("/api/ai/history/")).strip("/")
+                query = urllib.parse.parse_qs(parsed.query)
+                cid = query.get("client_id", [None])[0] or self.headers.get("X-Client-Id")
+                res = get_ai_harness().delete_history(tid, client_id=cid)
+                self.json_response(res)
+                return
             if parsed.path.startswith("/api/points/"):
                 pid = urllib.parse.unquote(parsed.path.removeprefix("/api/points/")).strip("/")
                 if not DB.delete_point(pid):
@@ -3717,6 +3782,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.json_response({"status": "deleted", "model_id": mid})
             else:
                 self.json_response({"error": "not found"}, 404)
+        except (ValueError, KeyError) as exc:
+            self.json_response({"error": str(exc)}, 400)
         except Exception as exc:
             self.json_response({"error": str(exc)}, 500)
 
@@ -3801,10 +3868,19 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
 
+class HighConcurrencyHTTPServer(ThreadingHTTPServer):
+    """高并发多线程 HTTP 服务：扩大 TCP 监听积压队列以稳定支撑 ≥50 人独立并发交互。"""
+
+    request_queue_size = 256
+    allow_reuse_address = True
+    daemon_threads = True
+    block_on_close = False
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Run the local Forecast HMI")
     parser.add_argument("--host", default="127.0.0.1"); parser.add_argument("--port", type=int, default=18765)
-    args = parser.parse_args(); server = ThreadingHTTPServer((args.host, args.port), Handler); scheduler = SchedulerThread(); scheduler.start()
+    args = parser.parse_args(); server = HighConcurrencyHTTPServer((args.host, args.port), Handler); scheduler = SchedulerThread(); scheduler.start()
     print(f"Forecast HMI: http://{args.host}:{args.port}/")
     print(f"Forecast MCP (Streamable HTTP): http://{args.host}:{args.port}/mcp (alias: /api/mcp)")
     try:
@@ -3812,6 +3888,7 @@ def main() -> None:
     except KeyboardInterrupt:
         print("\nStopping Forecast HMI")
     finally:
+        close_ai_harness()
         close_mcp_bridge()
         scheduler.stop_event.set(); server.server_close()
 
