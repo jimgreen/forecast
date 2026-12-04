@@ -16,13 +16,18 @@ __all__ = [
     "create_mcp_server",
     "build_streamable_http_app",
     "StreamableHTTPBridge",
+    "ForecastAIHarness",
 ]
 
 
 def __getattr__(name: str) -> Any:
-    """惰性导出 MCP Server 相关接口，避免轻量环境强依赖 mcp。"""
+    """惰性导出 MCP Server 与 AI Harness 接口，避免轻量环境强依赖 mcp。"""
     if name in {"create_mcp_server", "build_streamable_http_app", "StreamableHTTPBridge"}:
         from . import mcp_server
 
         return getattr(mcp_server, name)
+    if name == "ForecastAIHarness":
+        from .ai_harness import ForecastAIHarness
+
+        return ForecastAIHarness
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

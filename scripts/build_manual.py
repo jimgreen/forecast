@@ -170,7 +170,7 @@ ARCH_SVG = """
 def build_html() -> str:
     today_str = datetime.now().strftime("%Y-%m-%d")
 
-    # 第 5 章：12 张全站模块实景截图
+    # 第 5 章：13 张全站模块实景截图
     fig_screen = _embed_img("manual_01_screen.png", "图 5-1", "全景大屏（/screen）：一屏看全站风光发了多少、负荷用了多少、三个库各自存了多少数据。")
     fig_home = _embed_img("manual_02_home.png", "图 5-2", "预测总览（/home）：切到气象域后，单看秦岭主站 P008 今日的风速、气温、辐射变化曲线。")
     fig_pts_map = _embed_img("manual_03_points_wx_map.png", "图 5-3", "点位定义（/points · 气象域）：左边选站，右上表直接切换「微气象校准（启用/关闭）」，下面看恩克斯堡岛站位地图。")
@@ -183,6 +183,7 @@ def build_html() -> str:
     fig_eval = _embed_img("manual_10_evaluation.png", "图 5-10", "精度评价（/evaluation）：5 套算法（含 GBDT 梯度提升树）同场比误差，主图支持一键显隐 P10–P90 概率置信带并显示 80% 区间覆盖率，新能源支持切「光伏 / 风电」，气象支持切「校准开关 + 三要素」，调好权重直接「★ 发布集成」。")
     fig_settings = _embed_img("manual_11_settings.png", "图 5-11", "数据仓与设置（/settings）：集中改全站默认参数，下面直接看各气象站 1/RMSE² 自动定权结果和本地测站清单，右边盯紧三个库的数据条数。")
     fig_logs = _embed_img("manual_12_logs.png", "图 5-12", "运行日志（/logs）：上面三张图看成功率和跑得最多的点位，下面按域、点位、状态一键筛查每次预测用了哪个模型文件。")
+    fig_ai = _embed_img("manual_13_ai_assistant.png", "图 5-13", "AI 调度助手弹窗（DeepSeek + Agent Harness）：右上角按钮或 Alt+A 一键呼出，支持 DeepSeek 在线配置/连通测试、极地离线 Harness 兜底、可折叠工具轨迹与写库/高危操作人工审批确认。")
 
     # 第 6 章：6 大实战示例教学（21 个步骤，每一步都配专属高清截图）
     tut1_steps = "".join([
@@ -1054,6 +1055,7 @@ def build_html() -> str:
             <li><a href="#sec5-8">5.8 精度评价 (/evaluation)</a></li>
             <li><a href="#sec5-9">5.9 数据仓与设置 (/settings)</a></li>
             <li><a href="#sec5-10">5.10 运行日志 (/logs)</a></li>
+            <li><a href="#sec5-11">5.11 AI 调度助手弹窗 (DeepSeek)</a></li>
           </ul>
         </li>
         <li><a href="#ch6">6. 手把手实战示例教学（一步一图）</a>
@@ -1084,10 +1086,10 @@ def build_html() -> str:
           </p>
           <div class="doc-cover-divider"></div>
           <div class="doc-meta-grid">
-            <div class="doc-meta-card"><span>软件版本</span><strong>v3.5 (Schema v9)</strong></div>
+            <div class="doc-meta-card"><span>软件版本</span><strong>v3.6 (Schema v9)</strong></div>
             <div class="doc-meta-card"><span>标准版式</span><strong>ISO A4 纵向 (210×297mm)</strong></div>
             <div class="doc-meta-card"><span>时间分辨率</span><strong>15 分钟 (96 点/天)</strong></div>
-            <div class="doc-meta-card"><span>高清图解</span><strong>33 幅实景操作截图</strong></div>
+            <div class="doc-meta-card"><span>高清图解</span><strong>34 幅实景操作截图</strong></div>
             <div class="doc-meta-card"><span>数据库架构</span><strong>SQLite3 三库 + RTDB</strong></div>
             <div class="doc-meta-card"><span>编制日期</span><strong>{today_str}</strong></div>
           </div>
@@ -1140,7 +1142,7 @@ def build_html() -> str:
               <li><a href="#sec5-3">5.3 点位定义（地图 / NWP 赛马 / 设备与 SAMP）</a></li>
               <li><a href="#sec5-4">5.4 模型训练 · 5.5 算法启动</a></li>
               <li><a href="#sec5-6">5.6 预测监视 · 5.7 周期统计 · 5.8 精度评价</a></li>
-              <li><a href="#sec5-9">5.9 数据仓与设置 · 5.10 运行日志</a></li>
+              <li><a href="#sec5-9">5.9 数据仓与设置 · 5.10 运行日志 · 5.11 AI 助手</a></li>
             </ul>
           </div>
           <div class="ptoc-group">
@@ -1339,7 +1341,7 @@ def build_html() -> str:
 
       <h3 id="sec5-0">5.0 顶栏、侧边栏与高频快捷键</h3>
       <ul>
-        <li><strong>顶栏右边：</strong>带了<strong>「说明书」</strong>下拉按钮（在线看、下 HTML、下 PDF）、刷新按钮、<strong>14 套主题零请求瞬切 + 中/英/俄三语</strong>切换、全屏和电子钟。<strong>点击电子钟可一键切换 <code>UTC</code> / <code>北京时间 (UTC+8)</code></strong>，全站曲线横轴与数据表时刻同步转换，消除 8 小时错位。</li>
+        <li><strong>顶栏右边：</strong>带了<strong>「AI 助手」</strong>按钮（按 <code>Alt+A</code> 随时呼出/收起 DeepSeek + Harness 弹窗）、<strong>「说明书」</strong>下拉按钮（在线看、下 HTML、下 PDF）、刷新按钮、<strong>14 套主题零请求瞬切 + 中/英/俄三语</strong>切换、全屏和电子钟。<strong>点击电子钟可一键切换 <code>UTC</code> / <code>北京时间 (UTC+8)</code></strong>，全站曲线横轴与数据表时刻同步转换，消除 8 小时错位。</li>
         <li><strong>左侧导航栏：</strong>按键盘 <code>B</code> 一键藏起或拉出；点 <code>«</code> 缩成窄图标条把屏幕全让给图表；拖侧栏右边缘自由调宽（双击还原默认宽度）；选「悬浮」模式后点完自动收起。</li>
         <li><strong>URL 现场记忆与高频快捷键：</strong>切换业务域、点位、日期和尺度会自动写入浏览器地址栏（<code>domain/point/date/horizon</code>），刷新或复制链接分享都不丢现场；日常值班可直接用键盘 <code>/</code> 聚焦搜索、<code>R</code> 刷新当前页、<code>Alt+1/2/3</code> 切气象/新能源/负荷三域、<code>[</code> / <code>]</code> 翻前一日或后一日。</li>
         <li><strong>主区最上面一行：</strong>左边永远是<strong>「气象预测 / 新能源预测 / 负荷预测」</strong>三个业务域切换，点哪个域，下面的点位、模型、曲线和分库就全部切成哪个域，绝不混在一起。</li>
@@ -1390,6 +1392,15 @@ def build_html() -> str:
       <h3 id="sec5-10">5.10 运行日志（<code>/logs</code>）</h3>
       <p>出问题查账、做运维审计的地方。上面三张小图一眼看成功率、周前/日前/日内各自跑了多少次、哪些点跑得最勤；下面分「预测运行」「模型训练」「滚动修正」「弃电事件」4 个标签，工具栏一行塞进了「域 / 点位 / 状态 / 导出 CSV」四个控件。「预测运行」可直查每次调用的磁盘模型，「滚动修正」清晰标出每次自动/手动重训的算法、季相、守卫结果（<code>已切新版</code> 或 <code>防退化保旧</code>）以及新旧版本 MAE 对比。</p>
       {fig_logs}
+
+      <h3 id="sec5-11">5.11 AI 调度助手弹窗（DeepSeek + Agent Harness）</h3>
+      <p>面向一线值班员与调度员的实用化交互助手。点击顶栏<strong><code>AI 助手</code></strong>、右下角轻浮按钮或按键盘<strong><code>Alt+A</code></strong>即可随时呼出（支持标题栏拖拽、宽/窄切换与 <code>Esc</code> 收起），并自动感知当前页面的业务域、点位、预测尺度、日期与当前南极季相。</p>
+      <ul>
+        <li><strong>DeepSeek 在线 + 极地离线 Harness 双模式：</strong>点弹窗右上角<strong><code>⚙</code></strong>可配置 <code>DeepSeek API Key</code>（支持环境变量 <code>DEEPSEEK_API_KEY</code>，数据库脱敏存储永不回传明文）、切换 <code>deepseek-chat</code> / <code>deepseek-reasoner</code>（含折叠思考链）、设置最大工具步数并一键<strong>「测试连通」</strong>；在南极孤网无外网或未填 Key 时，自动平滑进入<strong>「离线 Harness」</strong>模式，照样调用真实三库完成调度简报、五模型精度诊断与 NWP 赛马分析。</li>
+        <li><strong>直接复用 14 个 MCP 工具 + 写库/高危人工审批门禁：</strong>9 个只读工具自动静默执行并在回复上方以可折叠<strong>「工具轨迹」</strong>展示耗时与结果摘要；涉及触发预测、训练切模型、批量滚动、发布集成或改 NWP 权重时，强制暂停并弹出带参数预览的审批卡片（默认聚焦「取消」安全项），人工点击<strong>「确认执行」</strong>后才落库执行并自动刷新主界面。</li>
+        <li><strong>快捷指令与界面直达联动：</strong>内置「调度与储能备用」「五模型精度诊断」「NWP 赛马分析」「触发日前预测」4 个快捷芯片，回答下方自动附带「全景大屏」「预测总览」「精度评价」「滚动审计日志」等直达按钮，实现“边聊边控台”。</li>
+      </ul>
+      {fig_ai}
 
       <!-- ==================== 第 6 章 ==================== -->
       <h2 id="ch6">6. 手把手实战示例教学（每一步都有截图）</h2>
@@ -1542,6 +1553,7 @@ def build_html() -> str:
           <tr><td>启动预测与供调度</td><td class="mono">POST /api/run<br>POST /api/run/retry<br>GET /api/dispatch-input</td><td>手动/API 触发预测（支持指定 <code>model_id</code> 与 <code>domain</code>）；EMS 拉取含 <code>P10/P50/P90</code> 与 <code>storage_reserve_kw</code> 的 JSON/CSV 调度曲线</td></tr>
           <tr><td>监视统计与评价</td><td class="mono">GET /api/realtime-monitor<br>GET /api/period-stats<br>POST /api/ensemble/compare<br>POST /api/evaluate-pending</td><td>四线监视、日/月/年统计、多模型对比定权发布集成、批量补评历史运行</td></tr>
           <tr><td>官方 MCP 协议入口</td><td class="mono">POST|GET|DELETE /mcp<br>POST|GET|DELETE /api/mcp</td><td>官方 MCP Python SDK Streamable HTTP 端点，支持 <code>initialize</code> / <code>tools/*</code> / <code>resources/*</code> / <code>prompts/*</code></td></tr>
+          <tr><td>AI 调度助手 (Harness)</td><td class="mono">GET|POST /api/ai/config<br>POST /api/ai/test<br>POST /api/ai/chat<br>POST /api/ai/approve</td><td>读写 DeepSeek + Harness 配置（Key 脱敏）、测试连通、多步工具对话、人工审批确认/拒绝写库操作及会话重置</td></tr>
           <tr><td>说明书在线与下载</td><td class="mono">GET /docs/manual<br>GET /api/manual/download?format=html|pdf</td><td>在线阅读本手册，或以附件方式下载离线 HTML / 印刷版 PDF</td></tr>
         </tbody>
       </table>
@@ -1616,8 +1628,8 @@ python scripts/build_manual.py</code></pre>
         <li><strong>5 套算法（含 GBDT 梯度提升树）与跨季自适全面落地：</strong>除 4 套岭回归与物理增强策略外，正式引入含 27 维极昼/极夜跨季特征的 <code>gbdt_tree</code>（自动检测 LightGBM，无重依赖时无缝运行内置纯 NumPy 梯度提升回归树并明文 JSON 落盘）；彻底消除了气象同刻泄露与低温负荷双倍正偏，全 5 套算法严格遵守夜间光伏归零与装机容量封顶。</li>
         <li><strong>概率区间预测与定时滚动防退化一次配齐：</strong>验证残差共形校准输出 <code>P10/P50/P90</code> 概率置信带、80% 区间覆盖率与每步储能建议旋转备用裕度（<code>storage_reserve_kw</code>），并接入精度评价、实时监视图表与调度直出 API；后台排班支持按 24h/3d/7d 自动滚动重训，自带防退化守卫，新版本误差劣化超 5% 自动保旧并留痕审计。</li>
         <li><strong>高性能工程底座与安全加固：</strong>后端全面启用 SQLite 线程局部长连接复用、三库 6 张时序表标准化时间表达式索引、<code>query_daily_bundle()</code> 6 条 SQL 批量合并查库与静态资源 <code>ETag 304</code> 缓存；静态目录采用严格白名单阻断源码越权访问，后台自动/手动滚动重训加装 <code>_ROLLING_LOCK</code> 并发防重入锁。</li>
-        <li><strong>官方 MCP 智能体协议开箱即用：</strong>基于官方 MCP Python SDK（<code>FastMCP</code>）在主服务同端口直接提供 Streamable HTTP（<code>/mcp</code> 与 <code>/api/mcp</code>，兼容 <code>stdio</code>），暴露 14 个带 <code>forecast_</code> 前缀的标准工具（9 只读 / 1 写库 / 4 高危写库显式标注 <code>destructiveHint</code> 与 <code>requires_confirmation</code>）、5 个只读 Resources 与 3 套极地调度 Prompts。</li>
-        <li><strong>人机界面与测试兜底双保障：</strong>全站 10 个模块按高密度工控台打磨，支持 14 套主题零请求瞬切、中/英/俄三语切换、UTC/北京时间一键切换、URL 现场记忆、值班快捷键、曲线拖拽编辑与 A4 版图文说明书在线/离线双格式下载；配套 61 项全量自动化单元测试与端到端回归测试（含 MCP 协议级握手测试），每次改动跑一遍即可确保零回归。</li>
+        <li><strong>官方 MCP 智能体协议与 DeepSeek + Harness AI 助手双闭环：</strong>基于官方 MCP Python SDK（<code>FastMCP</code>，Python 3.11+ 基线）在主服务同端口直接提供 Streamable HTTP（<code>/mcp</code> 与 <code>/api/mcp</code>，兼容 <code>stdio</code>），暴露 14 个带 <code>forecast_</code> 前缀的标准工具（9 只读 / 1 写库 / 4 高危写库显式标注 <code>destructiveHint</code> 与 <code>requires_confirmation</code>）、5 个只读 Resources 与 3 套极地调度 Prompts；Web 端配套内置可拖拽、三语自适应的 DeepSeek + Agent Harness AI 助手弹窗（<code>Alt+A</code> 呼出），支持在线多步推理、孤网离线编排、可折叠工具轨迹、高危写库人工确认卡片及界面联动跳转。</li>
+        <li><strong>人机界面与测试兜底双保障：</strong>全站 10 个模块按高密度工控台打磨，支持 14 套主题零请求瞬切、中/英/俄三语切换、UTC/北京时间一键切换、URL 现场记忆、值班快捷键、曲线拖拽编辑与 A4 版图文说明书在线/离线双格式下载；配套 64 项全量自动化单元测试与端到端回归测试（含 MCP 协议握手与 AI Harness 审批闭环测试），每次改动跑一遍即可确保零回归。</li>
       </ul>
       <h3>11.2 现场上线最关键的前提与日常运维建议</h3>
       <ul>
@@ -1627,7 +1639,7 @@ python scripts/build_manual.py</code></pre>
       </ul>
 
       <footer class="doc-footer">
-        <span>南极考察站高比例新能源预测平台 · 软件使用与技术说明书（v3.5）</span>
+        <span>南极考察站高比例新能源预测平台 · 软件使用与技术说明书（v3.6）</span>
         <span>在线阅读：<code>/docs/manual</code> · 离线下载：<code>/api/manual/download?format=html|pdf</code></span>
       </footer>
     </main>

@@ -22,6 +22,7 @@
   <script defer src="/web/views/stats.js"></script>
   <script defer src="/web/views/eval-admin.js"></script>
   <script defer src="/web/portal/app.js"></script>
+  <script defer src="/web/shared/ai-assistant.js"></script>
 </head>
 <body class="workbench view-home" data-domain="renewable">
   <a class="workbench-skip" href="#workbenchContent">跳到页面内容</a>
@@ -64,6 +65,10 @@
 
     <div class="header-tools">
       <span id="polarBadge" class="polar-badge" title="南极秦岭站 · 罗斯海恩克斯堡岛">74°56'S</span>
+      <button type="button" class="ai-trigger-btn" id="aiAssistantBtn" aria-expanded="false" aria-controls="aiAssistantDialog" title="AI 调度助手 · DeepSeek + Harness (Alt+A)">
+        <svg class="ui-nav-icon" viewBox="0 0 24 24"><path d="M12 3l1.9 4.6L18.5 9.5l-4.6 1.9L12 16l-1.9-4.6L5.5 9.5l4.6-1.9L12 3z"/><path d="M19 15l.9 2.1L22 18l-2.1.9L19 21l-.9-2.1L16 18l2.1-.9L19 15z"/></svg>
+        <span data-i18n="ai.btn">AI 助手</span>
+      </button>
       <div class="manual-menu-wrap">
         <button type="button" class="manual-menu-btn" id="manualMenuBtn" aria-expanded="false" aria-controls="manualPopover" title="软件说明书（在线阅读 / 下载 HTML / 下载 PDF）">
           <svg class="ui-nav-icon" viewBox="0 0 24 24"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>
@@ -179,6 +184,13 @@
 
   <!-- 折叠图标轨浮出式菜单（挂载于 body 顶层，避免被侧栏 overflow:hidden 裁切） -->
   <div class="sidebar-flyout" id="sidebarFlyout" role="menu" hidden></div>
+
+  <!-- DeepSeek + Agent Harness AI 调度助手浮窗与轻浮唤醒钮 -->
+  <button type="button" class="ai-fab-btn" id="aiFabBtn" title="打开 AI 调度助手 (Alt+A)" aria-label="打开 AI 调度助手">
+    <svg class="ui-nav-icon" viewBox="0 0 24 24"><path d="M12 3l1.9 4.6L18.5 9.5l-4.6 1.9L12 16l-1.9-4.6L5.5 9.5l4.6-1.9L12 3z"/><path d="M19 15l.9 2.1L22 18l-2.1.9L19 21l-.9-2.1L16 18l2.1-.9L19 15z"/></svg>
+    <span data-i18n="ai.btn">AI 助手</span>
+  </button>
+  <section class="ai-dialog" id="aiAssistantDialog" role="dialog" aria-label="AI 调度助手" hidden></section>
 
   <div class="toast-region" id="toastRegion" aria-live="polite"></div>
 </body>

@@ -120,6 +120,23 @@ def close_mcp_bridge() -> None:
         bridge.close()
 
 
+_AI_HARNESS = None
+_AI_HARNESS_LOCK = threading.Lock()
+
+
+def get_ai_harness():
+    """懒初始化 DeepSeek + Agent Harness 实例，与当前 Web 服务共享数据库与 MCP 工具集。"""
+    global _AI_HARNESS
+    if _AI_HARNESS is not None:
+        return _AI_HARNESS
+    with _AI_HARNESS_LOCK:
+        if _AI_HARNESS is None:
+            from forecast_pipeline.ai_harness import ForecastAIHarness
+
+            _AI_HARNESS = ForecastAIHarness(service=_RuntimeProxy(globals()))
+    return _AI_HARNESS
+
+
 def latest_dispatch_rows(
     point_id: str,
     horizon: str,
@@ -3263,7 +3280,13 @@ class Handler(BaseHTTPRequestHandler):
                 if isinstance(safe_settings.get("nwpApiKeys"), dict):
                     safe_settings["nwpApiKeyStatus"] = {k: bool(str(v).strip()) for k, v in safe_settings["nwpApiKeys"].items()}
                     safe_settings.pop("nwpApiKeys", None)
+                if isinstance(safe_settings.get("aiAssistantConfig"), dict):
+                    ai_copy = dict(safe_settings["aiAssistantConfig"])
+                    ai_copy["has_api_key"] = bool(str(ai_copy.pop("api_key", "")).strip())
+                    safe_settings["aiAssistantConfig"] = ai_copy
                 self.json_response({"settings": safe_settings})
+            elif parsed.path == "/api/ai/config":
+                self.json_response(get_ai_harness().get_public_config())
             elif parsed.path == "/api/evaluations":
                 horizons = resolve_horizons(query.get("horizon", [None])[0], query.get("horizon_group", [None])[0])
                 kind = resolve_domain_kind(query.get("domain", [None])[0], query.get("kind", [None])[0])
@@ -3310,7 +3333,33 @@ class Handler(BaseHTTPRequestHandler):
         payload = self.read_json()
         if payload is None: return
         try:
-            if parsed.path == "/api/rolling-update/run":
+            if parsed.path == "/api/ai/config":
+                self.json_response(get_ai_harness().save_config(payload))
+                return
+            elif parsed.path == "/api/ai/test":
+                self.json_response(get_ai_harness().test_connection(payload))
+                return
+            elif parsed.path == "/api/ai/chat":
+                self.json_response(
+                    get_ai_harness().chat(
+                        str(payload.get("message") or ""),
+                        session_id=str(payload.get("session_id") or "") or None,
+                        context=payload.get("context") if isinstance(payload.get("context"), dict) else None,
+                    )
+                )
+                return
+            elif parsed.path == "/api/ai/approve":
+                self.json_response(
+                    get_ai_harness().resolve_approval(
+                        str(payload.get("approval_id") or ""),
+                        approved=bool(payload.get("approved", False)),
+                    )
+                )
+                return
+            elif parsed.path == "/api/ai/session/reset":
+                self.json_response(get_ai_harness().reset_session(str(payload.get("session_id") or "") or None))
+                return
+            elif parsed.path == "/api/rolling-update/run":
                 point_ids = payload.get("point_ids") if isinstance(payload.get("point_ids"), list) else None
                 if not point_ids and payload.get("point_id"):
                     point_ids = [str(payload["point_id"])]
