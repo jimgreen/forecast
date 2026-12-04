@@ -1574,8 +1574,11 @@ curl -X POST "http://127.0.0.1:18765/api/run" -H "Content-Type: application/json
 
       <!-- ==================== 第 10 章 ==================== -->
       <h2 id="ch10">10. 怎么启动、怎么测试、常见毛病怎么查</h2>
-      <h3>10.1 常用命令</h3>
-<pre><code># 1. 启动 Web 服务（默认 18765 端口，同时拉起后台定时调度与 Streamable HTTP /mcp、/api/mcp）
+      <h3>10.1 运行环境与常用命令（Python 3.11+）</h3>
+<pre><code># 0. 安装运行与测试依赖（基线要求 Python 3.11+，含 numpy / pandas / 官方 mcp SDK）
+python -m pip install -e ".[dev]"
+
+# 1. 启动 Web 服务（默认 18765 端口，同时拉起后台定时调度、Streamable HTTP /mcp 与 AI 助手 /api/ai/*）
 python scripts/serve_web.py --host 127.0.0.1 --port 18765
 
 # 2. 如需单独运行 MCP 服务（默认 Streamable HTTP 18766 端口，也支持 --transport stdio）
@@ -1596,6 +1599,7 @@ python scripts/build_manual.py</code></pre>
           <tr><td>本地气象站坏了，怕把预报带偏</td><td>风杯结冰或探头离线传回异常实测</td><td>去「点位定义」气象摘要表点一下该站的 <code>启用 → 关闭</code>，立刻切回纯公开多源 NWP</td></tr>
           <tr><td>某家天气源接口突然报错或出怪数</td><td>海外网络波动或第三方接口抽风</td><td>≥3 个源在线时后台自动踢掉离群源；必要时在 NWP「编辑」态手动修一下曲线保存</td></tr>
           <tr><td>执行记录显示「在线兜底」没用磁盘模型</td><td>该点位在当前域、当前周期还没训过模型，或者临时开关了与旧模型相反的校准模式</td><td>去「模型训练」对应域和周期点一次 <code>▶ 训练并落盘</code>，立刻生成并激活新模型</td></tr>
+          <tr><td>AI 助手显示「离线 Harness」模式</td><td>尚未配置 <code>DeepSeek API Key</code> 或当前处于南极无外网环境</td><td>离线模式仍可直接用 4 个快捷指令查真库与审批执行；有外网时点弹窗右上角 <code>⚙</code> 填入 API Key 并点「测试连通」即可切入 DeepSeek 在线多轮推理</td></tr>
         </tbody>
       </table>
 
