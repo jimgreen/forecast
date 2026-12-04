@@ -38,7 +38,7 @@ def _embed_img(filename: str, fig_no: str, caption: str) -> str:
     uri = _img_data_uri(filename)
     return (
         f'<figure class="shot-fig">'
-        f'  <img src="{uri}" alt="{html.escape(caption)}" loading="lazy">'
+        f'  <img src="{uri}" alt="{html.escape(caption)}" decoding="sync">'
         f'  <figcaption><strong>{html.escape(fig_no)}</strong> {html.escape(caption)}</figcaption>'
         f'</figure>'
     )
@@ -54,7 +54,7 @@ def _step_card(step_no: str, title: str, desc_html: str, filename: str, fig_no: 
       </div>
       <div class="step-desc">{desc_html}</div>
       <figure class="shot-fig step-fig">
-        <img src="{uri}" alt="{html.escape(caption)}" loading="lazy">
+        <img src="{uri}" alt="{html.escape(caption)}" decoding="sync">
         <figcaption><strong>{html.escape(fig_no)}</strong> {html.escape(caption)}</figcaption>
       </figure>
     </div>
@@ -170,20 +170,27 @@ ARCH_SVG = """
 def build_html() -> str:
     today_str = datetime.now().strftime("%Y-%m-%d")
 
-    # 第 5 章：13 张全站模块实景截图
+    # 第 5 章：19 张全站模块实景截图（含顶栏定制、备用曲线、负荷点位、气象 SAMP、滚动审计、弃电事件与 AI 控制台）
+    fig_topbar = _embed_img("manual_00_topbar_prefs.png", "图 5-0", "顶栏通用操作与主题/三语弹层：支持 14 套深浅主题瞬切、中/英/俄三语切换、电子钟 UTC/北京时间一键切换、AI 助手与说明书下载入口。")
     fig_screen = _embed_img("manual_01_screen.png", "图 5-1", "全景大屏（/screen）：一屏看全站风光发了多少、负荷用了多少、三个库各自存了多少数据。")
+    fig_screen_res = _embed_img("manual_01b_screen_reserve.png", "图 5-1b", "全景大屏 · 备用视角 + P10-P90 置信带：点选「备用」与「P10-90」即可直看每 15 分钟建议储能旋转备用裕度（storage_reserve_kw）曲线。")
     fig_home = _embed_img("manual_02_home.png", "图 5-2", "预测总览（/home）：切到气象域后，单看秦岭主站 P008 今日的风速、气温、辐射变化曲线。")
     fig_pts_map = _embed_img("manual_03_points_wx_map.png", "图 5-3", "点位定义（/points · 气象域）：左边选站，右上表直接切换「微气象校准（启用/关闭）」，下面看恩克斯堡岛站位地图。")
     fig_pts_nwp = _embed_img("manual_04_points_wx_nwp.png", "图 5-4", "点位定义 · NWP 赛马页：5 个公开天气源加上「★ 多源 NWP 加权融合」同图对比，点「★ 自动定权」直接算最优权重。")
     fig_pts_ren = _embed_img("manual_05_points_ren_dev.png", "图 5-5", "点位定义（/points · 新能源域）：勾选站区风机和光伏设备，点「同步装机」自动算总容量，右边配好三个周期的默认模型。")
+    fig_pts_load = _embed_img("manual_05b_points_load_cfg.png", "图 5-5b", "点位定义（/points · 负荷域）：勾选交流/直流/氢能负荷支路，点「同步负荷」汇总额定负荷并配置三尺度默认模型。")
+    fig_pts_wx_samp = _embed_img("manual_05c_points_wx_samp.png", "图 5-5c", "点位定义（/points · 气象域 SAMP 历史实测）：支持风速/气温/辐射分项切换、拖拽曲线微调与 15 分钟二维矩阵直填入库。")
     fig_training = _embed_img("manual_06_training.png", "图 5-6", "模型训练（/training）：选好算法和天数点「▶ 训练并落盘」，左表看每个版本是「微气象校准」还是「纯 NWP」，随时切换生效版本。")
     fig_launch = _embed_img("manual_07_launch.png", "图 5-7", "算法启动（/launch）：左边勾点位，上面选周前/日前/日内点「▶ 启动预测」；下面管定时计划，也能行内直接点「执行」马上跑一次。")
     fig_monitor = _embed_img("manual_08_monitor.png", "图 5-8", "预测监视（/realtime-monitor）：把实时值和日内、日前、周前三条预测线画在一张图上，右下角直接看三尺度误差有没有越来越小。")
     fig_stats = _embed_img("manual_09_stats.png", "图 5-9", "周期统计（/stats）：按日、按月、按年汇总发电量、用电量和平均偏差，方便写运行月报。")
     fig_eval = _embed_img("manual_10_evaluation.png", "图 5-10", "精度评价（/evaluation）：5 套算法（含 GBDT 梯度提升树）同场比误差，主图支持一键显隐 P10–P90 概率置信带并显示 80% 区间覆盖率，新能源支持切「光伏 / 风电」，气象支持切「校准开关 + 三要素」，调好权重直接「★ 发布集成」。")
-    fig_settings = _embed_img("manual_11_settings.png", "图 5-11", "数据仓与设置（/settings）：集中改全站默认参数，下面直接看各气象站 1/RMSE² 自动定权结果和本地测站清单，右边盯紧三个库的数据条数。")
+    fig_settings = _embed_img("manual_11_settings.png", "图 5-11", "数据仓与设置（/settings）：集中改全站默认参数与定时自动滚动更新（24h/3d/7d、防退化守卫），下面直接看各气象站 1/RMSE² 自动定权结果和本地测站清单，右边盯紧三个库的数据条数。")
     fig_logs = _embed_img("manual_12_logs.png", "图 5-12", "运行日志（/logs）：上面三张图看成功率和跑得最多的点位，下面按域、点位、状态一键筛查每次预测用了哪个模型文件。")
+    fig_logs_rolling = _embed_img("manual_12b_logs_rolling.png", "图 5-12b", "运行日志 · 滚动修正（防退化守卫审计）：完整记录每次自动/手动重训的策略、南极季相、新旧 MAE 对比及守卫判定（已切新版 / 防退化保旧）。")
+    fig_logs_curtail = _embed_img("manual_12c_logs_curtailment.png", "图 5-12c", "运行日志 · 弃电事件台账：按业务域、点位与状态筛选已确认限电事件，支持一键导出 CSV 归档。")
     fig_ai = _embed_img("manual_13_ai_assistant.png", "图 5-13", "AI 调度控制台浮窗（DeepSeek + Agent Harness）：8 向自由缩放与风格跟随主画面，左侧历史指令栏支持筛选与二次确认删除，右侧支持「日志 / 结果 / 分屏」三态切换，底部集成等候序列排队、实时插入与高危写库审批门禁。")
+    fig_mcp_stats = _embed_img("manual_14_ai_stats_mcp.png", "图 9-1", "50+ 高并发 AI 运行态势与官方 MCP 实测响应：展示 GET /api/ai/stats（512 会话池、1024 审批池、128 长连接池、独立 ai_history.db WAL 分库）、GET /api/health 与 14 个 MCP 工具安全分级。")
 
     # 第 6 章：6 大实战示例教学（21 个步骤，每一步都配专属高清截图）
     tut1_steps = "".join([
@@ -379,6 +386,119 @@ def build_html() -> str:
         ),
     ])
 
+    tut7_steps = "".join([
+        _step_card(
+            "步骤 1 / 6",
+            "呼出 AI 控制台并打开 ⚙ 配置 DeepSeek 参数与连通测试",
+            "<p>点击顶栏<strong><code>AI 助手</code></strong>或按快捷键 <code>Alt+A</code> 打开 AI 控制台浮窗（可拖拽四边/四角自由调尺寸，或点右上角最大化）。点击右上角<strong><code>⚙</code></strong>展开参数配置区：可选 <code>deepseek-chat</code> / <code>deepseek-reasoner</code>、设最大工具步数、填入 <code>DeepSeek API Key</code>（保存后数据库脱敏不回传明文），勾选<strong>「写库与高危操作需人工确认」</strong>后点<strong><code>测试连通</code></strong>与<strong><code>保存配置</code></strong>；无外网时留空即可直接使用「离线 Harness」。</p>",
+            "tut_7_1_ai_config.png",
+            "图 6-22",
+            "AI 控制台 DeepSeek 配置面板：模型、步数、密钥脱敏、审批护栏开关与连通测试一站式配置。",
+        ),
+        _step_card(
+            "步骤 2 / 6",
+            "发送只读诊断指令，在左侧历史栏筛选并切「结果」页全幅浏览",
+            "<p>依次发送「生成 P001 调度简报与储能备用建议」与「做 P001 五模型精度诊断」后，左侧<strong>历史指令栏</strong>会自动归档本终端所有指令，支持关键字/时间/状态三联筛选。点击顶部<strong><code>结果</code></strong>页签进入独立全幅结果页：清晰查看五模型 MAE/RMSE/R² 表格、<code>80% 置信带覆盖率 (PICP)</code> 与工具耗时轨迹，右上角可直接点<strong><code>‹ / ›</code></strong>切换上下份、打印、导出同主题 HTML 或全屏查看。</p>",
+            "tut_7_2_ai_result_page.png",
+            "图 6-23",
+            "AI 控制台独立「结果」页：完整呈现五模型精度诊断表格、PICP 覆盖率、业务跳转与工具轨迹表。",
+        ),
+        _step_card(
+            "步骤 3 / 6",
+            "切换宽窗「分屏」并切换主画面浅色主题，验证风格 100% 同步跟随",
+            "<p>点击顶部<strong><code>分屏</code></strong>页签即可同屏左看对话日志流、右看独立结构化结果页（中缝分隔条支持鼠标左右拖拽调比例）。在主页面顶栏将主题切换为浅色<strong>「极地冰蓝」</strong>后，AI 控制台浮窗、历史栏、表格、按钮与徽标会 100% 实时跟随转为浅色工程风格，深浅 14 套主题零割裂。</p>",
+            "tut_7_3_ai_split_light.png",
+            "图 6-24",
+            "宽窗分屏 + 浅色「极地冰蓝」主题实景：左侧历史、中间日志流与右侧独立结果页无缝跟随主画面配色。",
+        ),
+        _step_card(
+            "步骤 4 / 6",
+            "任务执行期间连续发指令，使用底部「等候序列」排队、插入与删除",
+            "<p>当一条诊断指令正在执行时，继续在输入框提交多条指令不会阻塞或丢失，而是自动进入底部<strong>「等候序列」</strong>托盘。队列内支持点击<strong><code>↑ / ↓</code></strong>或鼠标拖拽调整顺序、点击<strong><code>↳ 插入当前</code></strong>将补充要求实时注入当前推理步骤（<code>POST /api/ai/steer</code>）、点击<strong><code>✎</code></strong>撤回输入框修改、点击<strong><code>×</code></strong>移除队列项，或点底部红色<strong><code>中止</code></strong>按钮立即终止当前运行任务。</p>",
+            "tut_7_4_ai_queue_steer.png",
+            "图 6-25",
+            "AI 控制台底部「等候序列」排队托盘：清晰展示排队序号、上下移、插入当前、撤回编辑、删除与运行中止。",
+        ),
+        _step_card(
+            "步骤 5 / 6",
+            "发起写库/高危指令时，核对人工审批卡片参数再决定执行或取消",
+            "<p>点击快捷芯片<strong><code>触发日前预测</code></strong>（或要求训练新模型、发布集成、改 NWP 权重），Agent Harness 会在写库前强制暂停并弹出琥珀色<strong>「写库操作确认」</strong>卡片，完整列出将要写入的 <code>point_id</code>、<code>domain</code>、<code>horizon</code> 参数与影响范围。确认无误点<strong><code>确认执行</code></strong>才真实落库并刷新主画面；如需放弃直接点<strong><code>取消</code></strong>，数据库零改动。</p>",
+            "tut_7_5_ai_approval_card.png",
+            "图 6-26",
+            "高危/写库人工审批门禁卡片：未人工确认前绝不落库，且按终端 client_id 严格隔离防止跨人越权审批。",
+        ),
+        _step_card(
+            "步骤 6 / 6",
+            "删除单条或清空历史指令，经模态二次确认防止误删",
+            "<p>在左侧历史指令栏点击某条记录右上角的<strong><code>×</code></strong>（或点历史栏顶部清空按钮），系统强制弹出模态二次确认框并默认聚焦安全的<strong><code>取消</code></strong>按钮（按 <code>Esc</code> 也可直接关闭）；确认删除仅清理本终端在独立 <code>ai_history.db</code> 中的记录，绝不影响其他 50+ 在线值班员的历史与运行任务。</p>",
+            "tut_7_6_ai_delete_confirm.png",
+            "图 6-27",
+            "历史指令删除模态二次确认弹层：标示目标指令名称，默认聚焦安全「取消」项防误操作。",
+        ),
+    ])
+
+    tut8_steps = "".join([
+        _step_card(
+            "步骤 1 / 4",
+            "打开顶栏偏好弹层，一键切换 14 套深浅主题与英文界面",
+            "<p>点击顶栏右上角语言/主题胶囊按钮（如<strong><code>● 中</code></strong>），展开偏好设置弹层：上方三态按钮支持在<strong>中文 / English / Русский</strong>之间零刷新瞬切，下方 14 套深色/浅色工控主题色卡（含 8 套暗色科幻与 6 套浅色工程）点击即生效并自动记忆。</p>",
+            "tut_8_1_theme_light_i18n_en.png",
+            "图 6-28",
+            "浅色「Arctic Frost（极地冰蓝）」+ 英文界面实景：顶部偏好弹层清晰陈列 14 套主题色卡与三语开关。",
+        ),
+        _step_card(
+            "步骤 2 / 4",
+            "切换俄文界面并点击顶栏电子钟一键切换 UTC / 北京时间 (UTC+8)",
+            "<p>在偏好弹层切换<strong><code>Русский</code></strong>可体验完整俄语工控界面（零按钮溢出）；点击最右上角<strong>电子钟</strong>即可在 <code>UTC 协调世界时</code> 与 <code>北京时间 (UTC+8)</code> 之间一键切换，右下角弹出确认提示，全站曲线横轴与表格时间基准实时联动转换。</p>",
+            "tut_8_2_i18n_ru_clock.png",
+            "图 6-29",
+            "俄语界面 + 点击电子钟切换至「北京时间 (UTC+8)」实景：右上角显示 UTC+8，右下角即时反馈提示。",
+        ),
+        _step_card(
+            "步骤 3 / 4",
+            "展开顶栏「说明书」下拉菜单，在线阅读或下载离线 HTML / PDF",
+            "<p>点击顶栏<strong><code>说明书</code></strong>按钮展开下载菜单：提供<strong>「在线阅读说明书 (HTML)」</strong>、<strong>「下载 HTML 离线版」</strong>与<strong>「下载 PDF 印刷版」</strong>三个一键入口，断网拷贝至值班平板或直接 A4 双面打印装订均可清晰呈现。</p>",
+            "tut_8_3_manual_dropdown.png",
+            "图 6-30",
+            "顶栏「说明书」下拉菜单：支持浏览器直读、单文件离线 HTML 下载与原生矢量 A4 PDF 下载。",
+        ),
+        _step_card(
+            "步骤 4 / 4",
+            "在「全景大屏」切换「备用」视角并开启 P10-P90 置信带",
+            "<p>切回简体中文与深空青蓝主题，进入左侧<strong>「全景大屏」</strong>。在主图右上角点击<strong><code>备用</code></strong>视角并保持<strong><code>P10-90</code></strong>开启，画面立刻同图绘制建议储能旋转备用裕度（<code>storage_reserve_kw</code>）、净负荷、新能源预测与 <code>P10–P90</code> 半透明不确定性区间，为值班员提前安排储能充放电提供直观依据。</p>",
+            "tut_8_4_screen_reserve_p1090.png",
+            "图 6-31",
+            "全景大屏「备用」视角 + P10-P90 置信带：每 15 分钟储能备用需求与三库调度流水一屏全览。",
+        ),
+    ])
+
+    tut9_steps = "".join([
+        _step_card(
+            "步骤 1 / 3",
+            "在「模型训练」选择梯度提升树 (GBDT) 查看 27 维跨季模型与覆盖率",
+            "<p>进入<strong>「模型训练」</strong>，选中目标点位（如 <code>P001</code>），在策略下拉选择<strong><code>梯度提升树 (GBDT)</code></strong>与 <code>30 天</code>训练窗；顶部状态条同步展示当前自动滚动配置（如 <code>每 24h · 防退化</code>），下方台账明确标示每个模型的算法、南极季相（极昼/极夜/过渡季）、MAE 与<strong><code>80%覆盖</code></strong>指标，并可随时点<strong><code>↻ 一键滚动更新</code></strong>。</p>",
+            "tut_9_1_train_gbdt.png",
+            "图 6-32",
+            "模型训练页 GBDT 策略与 80% 覆盖率台账：支持一键离线训练落盘或触发单点防退化滚动重训。",
+        ),
+        _step_card(
+            "步骤 2 / 3",
+            "在「数据仓与设置」配置定时自动滚动周期、训练窗与防退化守卫",
+            "<p>进入<strong>「数据仓与设置」</strong>，在顶部策略卡设置<strong>自动滚动更新 = 启用</strong>、滚动更新周期（<code>每 24 小时 / 3 天 / 7 天</code>）、滚动训练窗口（<code>14 / 30 / 90 天</code>）与<strong>防退化守卫 = 开启（劣化自动保旧）</strong>后点击<strong><code>保存配置</code></strong>。右上角可直接点<strong><code>↻ 立即全站滚动</code></strong>或点<strong><code>滚动审计 →</code></strong>直达审计台账。</p>",
+            "tut_9_2_settings_rolling.png",
+            "图 6-33",
+            "数据仓与设置页自动滚动策略配置：集中管理跨季滚动更新周期、防退化守卫、NWP 定权概况与三库条数。",
+        ),
+        _step_card(
+            "步骤 3 / 3",
+            "进入「运行日志 → 滚动修正」核查防退化守卫审计结论",
+            "<p>进入<strong>「运行日志」</strong>并点击<strong><code>滚动修正</code></strong>页签，可逐条追溯全站每次自动或手动滚动重训的算法策略、南极季相、样本量以及<strong>守卫结果</strong>：绿色<strong><code>已切新版</code></strong>表示新模型精度更优已自动上线，琥珀色<strong><code>防退化保旧</code></strong>（如 <code>0.001→0.002</code>）表示新版本误差劣化已被守卫自动拦截，确保线上模型绝不倒退。</p>",
+            "tut_9_3_logs_rolling_audit.png",
+            "图 6-34",
+            "运行日志 · 滚动修正审计台账：清晰对比重训前后 MAE 变化，绿色切新与琥珀色防退化保旧一目了然。",
+        ),
+    ])
+
     return f"""<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -520,6 +640,7 @@ def build_html() -> str:
     /* 标准 A4 纸张版面（210mm 宽，屏幕端所见即所得，与实际打印保持 1:1 比例一致） */
     .doc-paper {{
       width: 210mm;
+      max-width: 210mm;
       min-height: 297mm;
       background: var(--paper);
       border: 1px solid #cbd5e1;
@@ -527,6 +648,7 @@ def build_html() -> str:
       padding: 16mm 15mm 18mm 18mm;
       box-shadow: 0 6px 26px rgba(15, 23, 42, 0.10);
       min-width: 0;
+      overflow-x: hidden;
       font-size: 13px;
       line-height: 1.62;
     }}
@@ -737,6 +859,9 @@ def build_html() -> str:
       border-radius: 12px;
       overflow: hidden;
       background: #fff;
+      width: 100%;
+      max-width: 100%;
+      min-width: 0;
     }}
     .tutorial-head {{
       background: linear-gradient(90deg, #0f172a, #1e3a5f);
@@ -775,6 +900,9 @@ def build_html() -> str:
       display: flex;
       flex-direction: column;
       gap: 16px;
+      width: 100%;
+      max-width: 100%;
+      min-width: 0;
     }}
     .step-card {{
       border: 1px solid var(--border);
@@ -782,6 +910,10 @@ def build_html() -> str:
       padding: 12px 14px 10px;
       background: #ffffff;
       break-inside: avoid;
+      width: 100%;
+      max-width: 100%;
+      min-width: 0;
+      overflow: hidden;
     }}
     .step-head {{
       display: flex;
@@ -845,8 +977,11 @@ def build_html() -> str:
       border-radius: 8px;
       background: #fff;
       break-inside: avoid;
+      width: 100%;
+      max-width: 100%;
+      overflow: hidden;
     }}
-    .arch-svg {{ width: 100%; height: auto; display: block; }}
+    .arch-svg {{ width: 100%; max-width: 100%; height: auto; display: block; }}
     .shot-fig {{
       margin: 9px 0 13px;
       padding: 7px;
@@ -855,14 +990,21 @@ def build_html() -> str:
       background: #f8fafc;
       break-inside: avoid;
       page-break-inside: avoid;
+      width: 100%;
+      max-width: 100%;
+      min-width: 0;
+      overflow: hidden;
+      box-sizing: border-box;
     }}
     .shot-fig img {{
-      width: auto;
+      width: 100%;
       max-width: 100%;
-      max-height: 90mm;
+      max-height: 92mm;
       height: auto;
+      object-fit: contain;
       margin: 0 auto;
       display: block;
+      box-sizing: border-box;
       border-radius: 4px;
       border: 1px solid #cbd5e1;
       box-shadow: 0 2px 8px rgba(15, 23, 42, 0.10);
@@ -923,7 +1065,7 @@ def build_html() -> str:
           margin-bottom: 4mm;
         }}
         @top-right {{
-          content: "v3.7 · A4 标准印刷版";
+          content: "v3.8 · A4 标准印刷版";
           font-family: "Consolas", "Microsoft YaHei", monospace;
           font-size: 8.5pt;
           color: #64748b;
@@ -959,7 +1101,8 @@ def build_html() -> str:
       .doc-topbar, .doc-toc {{ display: none !important; }}
       .doc-layout {{ display: block; max-width: none; padding: 0; margin: 0; }}
       .doc-paper {{
-        width: auto;
+        width: 100%;
+        max-width: 100%;
         min-height: 0;
         border: 0;
         box-shadow: none;
@@ -990,17 +1133,18 @@ def build_html() -> str:
       }}
       h2 {{ page-break-after: avoid; break-after: avoid; margin: 16px 0 9px; font-size: 13.5pt; }}
       h3 {{ page-break-after: avoid; break-after: avoid; margin: 12px 0 6px; font-size: 11pt; }}
-      .step-card {{ padding: 8px 10px 7px; }}
-      .tutorial-steps-wrap {{ gap: 10px; padding: 10px 12px; }}
-      .shot-fig {{ margin: 6px 0 9px; padding: 5px; }}
-      .shot-fig img {{ max-height: 82mm; box-shadow: none; }}
+      .step-card {{ padding: 8px 10px 7px; width: 100%; max-width: 100%; min-width: 0; }}
+      .tutorial-steps-wrap {{ gap: 10px; padding: 10px 12px; width: 100%; max-width: 100%; }}
+      .shot-fig {{ margin: 6px 0 9px; padding: 5px; width: 100%; max-width: 100%; overflow: hidden; }}
+      .shot-fig img {{ width: 100%; max-width: 100%; height: auto; max-height: 80mm; object-fit: contain; box-shadow: none; }}
       .shot-fig, .arch-wrap, .step-card, .feature-card, .callout, .tutorial-result, pre {{
         break-inside: avoid;
         page-break-inside: avoid;
+        max-width: 100%;
       }}
-      .tutorial-section {{ break-inside: auto; margin: 14px 0 18px; }}
-      table {{ font-size: 8.6pt; margin: 6px 0 10px; }}
-      th, td {{ padding: 4px 6px; }}
+      .tutorial-section {{ break-inside: auto; margin: 14px 0 18px; width: 100%; max-width: 100%; }}
+      table {{ font-size: 8.6pt; margin: 6px 0 10px; width: 100%; max-width: 100%; table-layout: auto; }}
+      th, td {{ padding: 4px 6px; overflow-wrap: anywhere; }}
       pre {{ white-space: pre-wrap; word-break: break-all; font-size: 8.2pt; padding: 8px 10px; }}
       a {{ color: var(--ink); text-decoration: none; }}
     }}
@@ -1066,6 +1210,9 @@ def build_html() -> str:
             <li><a href="#tut4">示例 4：混合站分域独立训练</a></li>
             <li><a href="#tut5">示例 5：三尺度启动与四线收敛监视</a></li>
             <li><a href="#tut6">示例 6：调权发布集成与日志/API 追溯</a></li>
+            <li><a href="#tut7">示例 7：AI 控制台全流程实战（6 步 6 图）</a></li>
+            <li><a href="#tut8">示例 8：主题/三语/时钟/说明书与备用曲线</a></li>
+            <li><a href="#tut9">示例 9：GBDT 训练与防退化滚动审计</a></li>
           </ul>
         </li>
         <li><a href="#ch7">7. 怎么判断预测准不准（指标说明）</a></li>
@@ -1082,15 +1229,15 @@ def build_html() -> str:
           <span class="doc-cover-kicker">FORECAST · A4 标准印刷版 (210 × 297 mm)</span>
           <h1>南极考察站高比例新能源预测平台<br>软件使用与技术说明书</h1>
           <p class="doc-cover-sub">
-            面向南极秦岭站（罗斯海恩克斯堡岛 74°56'S, 163°42'E）孤网微电网的一线值班员、调度员与运维开发人员：讲清项目背景、算法规矩、每个页面怎么用，以及 6 套一步一图的实战教学，打开网页即可直读，也可直接按 A4 纸双面装订打印。
+            面向南极秦岭站（罗斯海恩克斯堡岛 74°56'S, 163°42'E）孤网微电网的一线值班员、调度员与运维开发人员：讲清项目背景、算法规矩、每个页面怎么用，以及 9 套一步一图的全操作实战教学（54 幅实景操作截图，每项操作均有图可查），打开网页即可直读，也可直接按 A4 纸双面装订打印。
           </p>
           <div class="doc-cover-divider"></div>
           <div class="doc-meta-grid">
-            <div class="doc-meta-card"><span>软件版本</span><strong>v3.7 (Schema v9)</strong></div>
+            <div class="doc-meta-card"><span>软件版本</span><strong>v3.8 (Schema v9)</strong></div>
             <div class="doc-meta-card"><span>标准版式</span><strong>ISO A4 纵向 (210×297mm)</strong></div>
             <div class="doc-meta-card"><span>时间分辨率</span><strong>15 分钟 (96 点/天)</strong></div>
-            <div class="doc-meta-card"><span>高清图解</span><strong>34 幅实景操作截图</strong></div>
-            <div class="doc-meta-card"><span>数据库架构</span><strong>SQLite3 三库 + RTDB</strong></div>
+            <div class="doc-meta-card"><span>高清图解</span><strong>54 幅实景操作截图</strong></div>
+            <div class="doc-meta-card"><span>数据库架构</span><strong>SQLite3 三库 + AI分库</strong></div>
             <div class="doc-meta-card"><span>编制日期</span><strong>{today_str}</strong></div>
           </div>
         </div>
@@ -1154,6 +1301,9 @@ def build_html() -> str:
               <li><a href="#tut4">示例 4：混合站 P001 分域独立训练（3 步 3 图）</a></li>
               <li><a href="#tut5">示例 5：三尺度启动与四线收敛监视（3 步 3 图）</a></li>
               <li><a href="#tut6">示例 6：调权发布集成、日志追溯与 API 对接（4 步 4 图）</a></li>
+              <li><a href="#tut7">示例 7：AI 调度控制台全流程实战（6 步 6 图）</a></li>
+              <li><a href="#tut8">示例 8：多主题/三语/时钟/说明书与备用曲线（4 步 4 图）</a></li>
+              <li><a href="#tut9">示例 9：GBDT 跨季训练、自动滚动与防退化审计（3 步 3 图）</a></li>
             </ul>
           </div>
           <div class="ptoc-group">
@@ -1346,10 +1496,12 @@ def build_html() -> str:
         <li><strong>URL 现场记忆与高频快捷键：</strong>切换业务域、点位、日期和尺度会自动写入浏览器地址栏（<code>domain/point/date/horizon</code>），刷新或复制链接分享都不丢现场；日常值班可直接用键盘 <code>/</code> 聚焦搜索、<code>R</code> 刷新当前页、<code>Alt+1/2/3</code> 切气象/新能源/负荷三域、<code>[</code> / <code>]</code> 翻前一日或后一日。</li>
         <li><strong>主区最上面一行：</strong>左边永远是<strong>「气象预测 / 新能源预测 / 负荷预测」</strong>三个业务域切换，点哪个域，下面的点位、模型、曲线和分库就全部切成哪个域，绝不混在一起。</li>
       </ul>
+      {fig_topbar}
 
       <h3 id="sec5-1">5.1 全景大屏（<code>/screen</code>）</h3>
       <p>值班室大屏幕常驻页。顶栏一屏汇总全站装机、当日发电/负荷峰值、<strong>储能备用(峰)</strong>与三尺度合格率；主图头部带当前<strong>南极季相胶囊</strong>与<strong><code>P10-90</code></strong>置信带开关，并支持<strong><code>源荷 / 风光 / 备用 / 气象</code></strong>四个视角一键切换（切到「备用」可直接查看每 15 分钟建议储能旋转备用裕度曲线 <code>storage_reserve_kw</code>）；下方同步展示三尺度合格率仪表盘与三个数据库里最新的调度运行流水，点任意卡片均可直达对应明细页。</p>
       {fig_screen}
+      {fig_screen_res}
 
       <h3 id="sec5-2">5.2 预测总览（<code>/home</code>）</h3>
       <p>单域驾驶舱，专门看当前选中业务域（气象、新能源或负荷）今天和明天的 15 分钟预测曲线。顶栏实时显示当前日期的南极季相（<code>极昼 / 极夜 / 过渡季</code>）与<strong><code>调度 CSV</code></strong>直出入口；三域主图均带<strong><code>P10-P90</code></strong>置信带一键开关；新能源与负荷域摘要卡同步给出建议储能旋转备用裕度（峰/均 kW）与 80% 区间覆盖率。</p>
@@ -1363,7 +1515,9 @@ def build_html() -> str:
       </ul>
       {fig_pts_map}
       {fig_pts_nwp}
+      {fig_pts_wx_samp}
       {fig_pts_ren}
+      {fig_pts_load}
 
       <h3 id="sec5-4">5.4 模型训练（<code>/training</code>）</h3>
       <p>左边选点位，上面挑算法策略（5 选 1，含 <strong>梯度提升树 GBDT</strong>）和训练窗天数（14 / 30 / 90 天，按每天 96 个 15 分钟点准确换算），气象域还能单次覆写微气象校准开关，点<strong><code>▶ 训练并落盘</code></strong>即可；旁边提供<strong><code>↻ 一键滚动更新</code></strong>，按全局滚动窗口和防退化守卫直接重训当前点位生效模型（训练和滚动等慢操作自带旋转加载态防重复点击）。顶栏实时显示当前自动滚动状态，台账头部可一键直达「滚动策略」或「滚动审计 →」查看防退化保旧记录；左表直接列出每个落盘 JSON 模型的特性徽标（含 <code>GBDT</code> 与 <code>极昼/极夜/过渡季</code> 季相）、MAE、<strong><code>80%覆盖</code></strong>列与生效状态；右表记录每次训练的域、模型和样本数。</p>
@@ -1392,6 +1546,8 @@ def build_html() -> str:
       <h3 id="sec5-10">5.10 运行日志（<code>/logs</code>）</h3>
       <p>出问题查账、做运维审计的地方。上面三张小图一眼看成功率、周前/日前/日内各自跑了多少次、哪些点跑得最勤；下面分「预测运行」「模型训练」「滚动修正」「弃电事件」4 个标签，工具栏一行塞进了「域 / 点位 / 状态 / 导出 CSV」四个控件。「预测运行」可直查每次调用的磁盘模型，「滚动修正」清晰标出每次自动/手动重训的算法、季相、守卫结果（<code>已切新版</code> 或 <code>防退化保旧</code>）以及新旧版本 MAE 对比。</p>
       {fig_logs}
+      {fig_logs_rolling}
+      {fig_logs_curtail}
 
       <h3 id="sec5-11">5.11 AI 调度控制台浮窗（DeepSeek + Agent Harness · 50+ 并发隔离）</h3>
       <p>面向一线值班员、调度员与多终端协同运维的实用化 AI 控制台。点击顶栏<strong><code>AI 助手</code></strong>、右下角轻浮按钮或按键盘<strong><code>Alt+A</code></strong>即可随时呼出（支持 8 向边缘/四角拖拽调节窗口大小、标题栏拖拽移动、双击标题栏最大化/还原、双击右下角复位默认尺寸与 <code>Esc</code> 收起，并自动钳制在视口内记忆尺寸位置），100% 跟随主画面 14 套深浅主题与中/英/俄三语切换，并自动感知当前页面的业务域、点位、预测尺度、日期、南极季相与当前终端隔离 ID。</p>
@@ -1407,7 +1563,7 @@ def build_html() -> str:
       <!-- ==================== 第 6 章 ==================== -->
       <h2 id="ch6">6. 手把手实战示例教学（每一步都有截图）</h2>
       <p>
-        光看按钮介绍不如跟着走几遍真实任务。下面准备了 <strong>6 个现场最常干的完整操作示例（共 21 步）</strong>，每一步都配了对应的真实系统截图，照着一步步点，10 分钟就能把整套平台玩透。
+        光看按钮介绍不如跟着走几遍真实任务。下面准备了 <strong>9 个现场全场景完整操作示例（共 34 步，无图无真相，每一步均配专属高清实景截图且严格适配 A4 宽度）</strong>，涵盖点位建模、NWP 赛马、微气象校准、三尺度预测、集成发布、AI 控制台全功能、主题三语/时区/说明书与 GBDT 自动滚动防退化审计。
       </p>
 
       <section class="tutorial-section" id="tut1">
@@ -1491,6 +1647,48 @@ def build_html() -> str:
         <div class="tutorial-steps-wrap">{tut6_steps}</div>
         <div class="tutorial-result">
           <strong>做完怎么算成功：</strong>发布集成后生成 <code>ENS-*</code> 记录并自动完成评价；日志页能按域和点位查到具体模型编号；<code>curl</code> 拉取 <code>/api/dispatch-input</code> 立即拿到 96 行标准调度曲线。
+        </div>
+      </section>
+
+      <section class="tutorial-section" id="tut7">
+        <div class="tutorial-head">
+          <h3>示例 7：AI 调度控制台全流程实战（配置 / 独立结果 / 分屏跟随 / 排队插入 / 审批 / 删除确认）</h3>
+          <span class="tutorial-tag">6 步 · AI 控制台全交互</span>
+        </div>
+        <div class="tutorial-intro">
+          <strong>什么场景会用到：</strong>一线值班员与多终端协同运维（支持 ≥50 人同时独立使用不冲突）通过 AI 控制台查询真实调度简报与五模型精度、多指令排队并实时插入补充要求、在独立结果页导出或打印报告，并通过人工审批安全执行写库任务。
+        </div>
+        <div class="tutorial-steps-wrap">{tut7_steps}</div>
+        <div class="tutorial-result">
+          <strong>做完怎么算成功：</strong>AI 控制台可自由 8 向缩放并 100% 跟随主画面深浅主题；历史栏支持筛选与二次确认删除；结果页与分屏视图清晰无溢出；排队、插入与中止流畅响应；高危写库未经人工确认绝不修改三库。
+        </div>
+      </section>
+
+      <section class="tutorial-section" id="tut8">
+        <div class="tutorial-head">
+          <h3>示例 8：切换 14 套深浅主题、中/英/俄三语、UTC/北京时间、说明书下载与大屏储能备用</h3>
+          <span class="tutorial-tag">4 步 · 全局定制与大屏视角</span>
+        </div>
+        <div class="tutorial-intro">
+          <strong>什么场景会用到：</strong>国际科考站多语种协同值班、白天/极夜值班室光线切换浅色/深色风格、统一切换北京时间对齐报表、下载离线说明书，以及在全景大屏直接盯紧每 15 分钟储能旋转备用需求。
+        </div>
+        <div class="tutorial-steps-wrap">{tut8_steps}</div>
+        <div class="tutorial-result">
+          <strong>做完怎么算成功：</strong>中/英/俄三语与 14 套主题零请求瞬切且不溢出；电子钟一键在 <code>UTC</code> 与 <code>北京时间 (UTC+8)</code> 间切换；说明书支持在线阅读与离线 HTML/PDF 下载；大屏「备用」视角清晰绘出 <code>storage_reserve_kw</code> 与 <code>P10–P90</code> 置信带。
+        </div>
+      </section>
+
+      <section class="tutorial-section" id="tut9">
+        <div class="tutorial-head">
+          <h3>示例 9：使用梯度提升树 (GBDT) 建模、开启定时自动滚动更新与核查防退化守卫审计</h3>
+          <span class="tutorial-tag">3 步 · 跨季自适与防退化</span>
+        </div>
+        <div class="tutorial-intro">
+          <strong>什么场景会用到：</strong>南极极昼与极夜交替期间，希望系统使用 27 维极地特征的 GBDT 模型自动跟进最新实测，并在遇到脏数据或误差劣化时由防退化守卫自动拦截保旧，同时留下可核查审计台账。
+        </div>
+        <div class="tutorial-steps-wrap">{tut9_steps}</div>
+        <div class="tutorial-result">
+          <strong>做完怎么算成功：</strong>模型训练页清晰展示 GBDT 策略、季相与 <code>80%覆盖</code>；设置页开启自动滚动与防退化守卫；运行日志「滚动修正」标签准确记录每次 <code>已切新版</code> 或 <code>防退化保旧</code> 及新旧 MAE 对比。
         </div>
       </section>
 
@@ -1595,6 +1793,7 @@ def build_html() -> str:
         <strong>≥50 人高并发独立 AI 交互架构保障（实测 60 路齐发零冲突）：</strong><br>
         Web 服务端采用 <code>HighConcurrencyHTTPServer</code>（TCP 监听队列 <code>request_queue_size=256</code>）；AI 历史采用独立 SQLite WAL 物理分库（<code>ai_history.db</code>，联合主键 <code>(client_id, task_id)</code> 与 <code>(client_id, created_ts DESC)</code> 索引 + 60s <code>busy_timeout</code> + 写冲突退避重试），与核心预测三库彻底解耦；工具调用在工作线程同步直通执行消除 Windows EventLoop 抖动，上游 DeepSeek 复用 128 路共享长连接池，内存会话池容量 <code>512</code>、待审批池容量 <code>1024</code>（30 分钟 TTL 自动清理），并严格按 <code>client_id</code> 校验审批/插入/中止归属，杜绝跨用户越权与串台。
       </div>
+      {fig_mcp_stats}
 
       <!-- ==================== 第 10 章 ==================== -->
       <h2 id="ch10">10. 怎么启动、怎么测试、常见毛病怎么查</h2>
@@ -1649,7 +1848,7 @@ python scripts/build_manual.py</code></pre>
       </ul>
 
       <footer class="doc-footer">
-        <span>南极考察站高比例新能源预测平台 · 软件使用与技术说明书（v3.7）</span>
+        <span>南极考察站高比例新能源预测平台 · 软件使用与技术说明书（v3.8）</span>
         <span>在线阅读：<code>/docs/manual</code> · 离线下载：<code>/api/manual/download?format=html|pdf</code></span>
       </footer>
     </main>
