@@ -356,3 +356,79 @@ def test_mcp_real_stdio_client_session_e2e(tmp_path: Path) -> None:
                 assert any(p["id"] == "P008" for p in _parse_tool_result(pts_resp)["points"])
 
     anyio.run(_run_stdio)
+
+
+def test_mcp_streamable_http_nonblocking_and_compact_cache(tmp_path: Path, monkeypatch) -> None:
+    """验证 MCP 异步线程池卸载不阻塞快请求、只读工具热缓存生效且默认返回包体紧凑。"""
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    svc = _load_isolated_serve_web(tmp_path, monkeypatch, "serve_web_mcp_perf")
+    httpd = svc.HighConcurrencyHTTPServer(("127.0.0.1", 0), svc.Handler)
+    port = httpd.server_address[1]
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+
+    try:
+        base = f"http://127.0.0.1:{port}/mcp"
+        hdr = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}
+
+        # 给 compare_and_ensemble_models 注入 0.6s 模拟耗时，检验慢工具绝不阻塞其他并发 MCP 请求
+        orig_cmp = svc.compare_and_ensemble_models
+        call_counter = {"n": 0}
+
+        def _slow_cmp(*args, **kwargs):
+            call_counter["n"] += 1
+            time.sleep(0.6)
+            return orig_cmp(*args, **kwargs)
+
+        monkeypatch.setattr(svc, "compare_and_ensemble_models", _slow_cmp)
+
+        # 预热一次 bridge
+        with httpx.Client(timeout=30.0) as client:
+            r_init = client.post(
+                base,
+                headers=hdr,
+                json={"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "perf", "version": "1"}}},
+            )
+            assert r_init.status_code == 200
+
+        def _post(method: str, params: dict, delay: float = 0.0) -> tuple[int, float, int]:
+            if delay:
+                time.sleep(delay)
+            t0 = time.perf_counter()
+            with httpx.Client(timeout=30.0) as c:
+                r = c.post(base, headers=hdr, json={"jsonrpc": "2.0", "id": 2, "method": method, "params": params})
+            return r.status_code, (time.perf_counter() - t0), len(r.content)
+
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            f_slow = pool.submit(_post, "tools/call", {"name": "forecast_compare_models", "arguments": {"point_id": "P001", "horizon": "day_ahead", "domain": "renewable"}}, 0.0)
+            f_list = pool.submit(_post, "tools/list", {}, 0.08)
+            f_pts = pool.submit(_post, "tools/call", {"name": "forecast_list_points", "arguments": {"domain": "all"}}, 0.10)
+            st_slow, dt_slow, sz_slow = f_slow.result()
+            st_list, dt_list, _ = f_list.result()
+            st_pts, dt_pts, _ = f_pts.result()
+
+        assert st_slow == 200 and st_list == 200 and st_pts == 200
+        # 慢工具至少耗时 0.6s，但并发快工具必须在 < 0.35s 内独立完成（证明事件循环未被堵死）
+        assert dt_slow >= 0.55
+        assert dt_list < 0.35, f"tools/list was blocked by slow tool: {dt_list:.3f}s"
+        assert dt_pts < 0.35, f"forecast_list_points was blocked by slow tool: {dt_pts:.3f}s"
+        assert sz_slow < 35_000, f"compare_models payload too large: {sz_slow} bytes"
+
+        # 紧接着第 2 次调用相同参数的 compare_models 应直接命中热缓存（不重复触发 _slow_cmp）
+        st_hit, dt_hit, _ = _post("tools/call", {"name": "forecast_compare_models", "arguments": {"point_id": "P001", "horizon": "day_ahead", "domain": "renewable"}})
+        assert st_hit == 200
+        assert call_counter["n"] == 1, f"expected hot cache hit, actual calls={call_counter['n']}"
+        assert dt_hit < 0.15, f"cached compare_models still slow: {dt_hit:.3f}s"
+
+        # 验证 overview 与 nwp_compare 默认返回紧凑包体（< 35 KB）
+        st_ov, _, sz_ov = _post("tools/call", {"name": "forecast_get_overview", "arguments": {"point_id": "P001"}})
+        st_nwp, _, sz_nwp = _post("tools/call", {"name": "forecast_compare_nwp_sources", "arguments": {"point_id": "P008", "horizon": "day_ahead"}})
+        assert st_ov == 200 and sz_ov < 35_000, f"overview payload too large: {sz_ov}"
+        assert st_nwp == 200 and sz_nwp < 35_000, f"nwp payload too large: {sz_nwp}"
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        svc.close_mcp_bridge()
+        svc.DB.close()

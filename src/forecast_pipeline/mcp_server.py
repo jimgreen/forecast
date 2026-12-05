@@ -19,15 +19,17 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import functools
 import importlib.util
 import json
 import logging
 import math
 import sys
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Callable, Literal, TypeVar
 
 import pandas as pd
 import uvicorn
@@ -139,7 +141,22 @@ def _domain_to_kind(domain: str) -> str:
 
 
 def _json_dumps(data: Any) -> str:
-    return json.dumps(_to_json_safe(data), ensure_ascii=False, indent=2)
+    return json.dumps(_to_json_safe(data), ensure_ascii=False, separators=(",", ":"))
+
+
+_T = TypeVar("_T")
+
+
+def _strip_heavy_keys(obj: dict[str, Any], heavy_keys: tuple[str, ...]) -> dict[str, Any]:
+    """裁剪大数组明细字段并保留条数计数，显著降低 MCP 响应体积与大模型解析耗时。"""
+    out: dict[str, Any] = {}
+    for k, v in obj.items():
+        if k in heavy_keys:
+            if isinstance(v, list):
+                out[f"{k}_count"] = len(v)
+            continue
+        out[k] = v
+    return out
 
 
 def create_mcp_server(
@@ -165,6 +182,34 @@ def create_mcp_server(
     def svc() -> Any:
         return service if service is not None else _load_default_service()
 
+    # 独立高并发线程池：将所有阻塞型数据库查询/模型计算从 asyncio 事件循环卸载，
+    # 彻底消除慢工具堵死 initialize / tools/list / 其他并发 MCP 请求的问题。
+    tool_executor = ThreadPoolExecutor(max_workers=64, thread_name_prefix="forecast-mcp-worker")
+
+    def _cached_read(cache_key: str, loader: Callable[[], _T]) -> _T:
+        """复用 serve_web 的强一致三库文件签名热缓存（写库或外部 RTDB 变更自动失效）。"""
+        s = svc()
+        hot = getattr(s, "_HOT_CACHE", None)
+        if hot is not None:
+            hit = hot.get(cache_key)
+            if hit is not None:
+                return hit
+        val = loader()
+        if hot is not None:
+            hot.set(cache_key, val)
+        return val
+
+    def _offload(fn: Callable[..., _T]) -> Callable[..., Any]:
+        """将同步工具/资源函数包装为非阻塞协程（保留原始签名供 FastMCP 生成 Schema，并暴露 _sync_fn 供内部直调）。"""
+
+        @functools.wraps(fn)
+        async def _async_wrapper(*args: Any, **kwargs: Any) -> _T:
+            loop = asyncio.get_running_loop()
+            return await loop.run_in_executor(tool_executor, functools.partial(fn, *args, **kwargs))
+
+        setattr(_async_wrapper, "_sync_fn", fn)
+        return _async_wrapper
+
     mcp = FastMCP(
         name="antarctic-forecast-platform",
         instructions=SERVER_INSTRUCTIONS,
@@ -175,6 +220,7 @@ def create_mcp_server(
         stateless_http=stateless_http,
         json_response=json_response,
     )
+    setattr(mcp, "_forecast_executor", tool_executor)
 
     # =========================================================================
     # 一、只读查询类 MCP Tools（9 个，统一前缀 forecast_，readOnlyHint=True）
@@ -192,26 +238,31 @@ def create_mcp_server(
         ),
         meta=_tool_meta("read", "system"),
     )
+    @_offload
     def forecast_get_system_health() -> dict[str, Any]:
         """[只读] 获取三库（renewgen/load/weather）健康状态、Schema 版本、各表行数、当前南极季相与自动滚动配置。"""
-        s = svc()
-        health = s.DB.health()
-        rolling_cfg = s.get_auto_rolling_config()
-        now_utc = datetime.now(timezone.utc)
-        season_phase = s.polar_season_phase(pd.DatetimeIndex([now_utc]))
-        active_models = [m for m in s.DB.list_models(limit=200) if m.get("status") == "active"]
-        schedules = [sc for sc in s.DB.list_schedules() if sc.get("enabled")]
-        return _to_json_safe(
-            {
-                "status": "ok",
-                "utc_now": now_utc.isoformat(),
-                "polar_season_phase": season_phase,
-                "active_model_count": len(active_models),
-                "enabled_schedule_count": len(schedules),
-                "rolling_update_config": rolling_cfg,
-                "database": health,
-            }
-        )
+
+        def _load() -> dict[str, Any]:
+            s = svc()
+            health = s.DB.health()
+            rolling_cfg = s.get_auto_rolling_config()
+            now_utc = datetime.now(timezone.utc)
+            season_phase = s.polar_season_phase(pd.DatetimeIndex([now_utc]))
+            active_models = [m for m in s.DB.list_models(limit=200) if m.get("status") == "active"]
+            schedules = [sc for sc in s.DB.list_schedules() if sc.get("enabled")]
+            return _to_json_safe(
+                {
+                    "status": "ok",
+                    "utc_now": now_utc.isoformat(),
+                    "polar_season_phase": season_phase,
+                    "active_model_count": len(active_models),
+                    "enabled_schedule_count": len(schedules),
+                    "rolling_update_config": rolling_cfg,
+                    "database": health,
+                }
+            )
+
+        return _cached_read("mcp:health", _load)
 
     @mcp.tool(
         name=f"{TOOL_MODULE_PREFIX}list_points",
@@ -225,6 +276,7 @@ def create_mcp_server(
         ),
         meta=_tool_meta("read", "points"),
     )
+    @_offload
     def forecast_list_points(
         domain: DomainLiteral = "all",
         enabled_only: bool = False,
@@ -235,22 +287,26 @@ def create_mcp_server(
             domain: 业务域过滤：weather（气象）、renewable（新能源）、load（负荷）或 all（全部）。
             enabled_only: 是否仅返回启用状态的点位。
         """
-        s = svc()
-        points = s.DB.list_points()
         d = str(domain).strip().lower()
-        filtered: list[dict[str, Any]] = []
-        for p in points:
-            if enabled_only and not p.get("enabled"):
-                continue
-            p_dom = str(p.get("domain") or "mixed").lower()
-            if d == "weather" and p_dom != "weather":
-                continue
-            if d == "renewable" and p_dom not in {"renewable", "mixed"}:
-                continue
-            if d == "load" and p_dom not in {"load", "mixed"}:
-                continue
-            filtered.append(p)
-        return _to_json_safe({"domain": d, "count": len(filtered), "points": filtered})
+
+        def _load() -> dict[str, Any]:
+            s = svc()
+            points = s.DB.list_points()
+            filtered: list[dict[str, Any]] = []
+            for p in points:
+                if enabled_only and not p.get("enabled"):
+                    continue
+                p_dom = str(p.get("domain") or "mixed").lower()
+                if d == "weather" and p_dom != "weather":
+                    continue
+                if d == "renewable" and p_dom not in {"renewable", "mixed"}:
+                    continue
+                if d == "load" and p_dom not in {"load", "mixed"}:
+                    continue
+                filtered.append(p)
+            return _to_json_safe({"domain": d, "count": len(filtered), "points": filtered})
+
+        return _cached_read(f"mcp:points:{d}:{int(bool(enabled_only))}", _load)
 
     @mcp.tool(
         name=f"{TOOL_MODULE_PREFIX}get_overview",
@@ -264,22 +320,47 @@ def create_mcp_server(
         ),
         meta=_tool_meta("read", "dashboard"),
     )
+    @_offload
     def forecast_get_overview(
         domain: DomainLiteral = "all",
         point_id: str | None = None,
+        include_series: bool = False,
     ) -> dict[str, Any]:
         """[只读] 获取全景大屏核心摘要，含装机容量、风光/负荷峰值、建议储能旋转备用峰值、三尺度合格率及近期流水。
 
         Args:
             domain: 视角域（all / weather / renewable / load）。
             point_id: 可选指定点位编号（如 P001）。
+            include_series: 是否返回完整逐点曲线数组（默认 False，保持高响应速度与紧凑包体）。
         """
-        s = svc()
-        payload = s.build_overview_payload(scope="system", domain=domain, point_id=point_id)
-        compact = dict(payload)
-        if isinstance(compact.get("recent_runs"), list) and len(compact["recent_runs"]) > 12:
-            compact["recent_runs"] = compact["recent_runs"][:12]
-        return _to_json_safe(compact)
+
+        def _load() -> dict[str, Any]:
+            s = svc()
+            payload = s.build_overview_payload(scope="system", domain=domain, point_id=point_id)
+            compact = dict(payload)
+            if not include_series:
+                if isinstance(compact.get("series"), list):
+                    compact["series_count"] = len(compact["series"])
+                    compact.pop("series", None)
+                if isinstance(compact.get("recent_runs"), list):
+                    compact["recent_runs"] = compact["recent_runs"][:8]
+                if isinstance(compact.get("recent_evaluations"), list):
+                    slim_evals = []
+                    for ev in compact["recent_evaluations"][:6]:
+                        if isinstance(ev, dict):
+                            slim_evals.append(
+                                {
+                                    k: ev.get(k)
+                                    for k in ("evaluation_id", "run_id", "point_id", "horizon", "status", "mae", "rmse", "bias", "nmae", "coverage", "evaluated_at")
+                                    if k in ev
+                                }
+                            )
+                    compact["recent_evaluations"] = slim_evals
+            elif isinstance(compact.get("recent_runs"), list) and len(compact["recent_runs"]) > 12:
+                compact["recent_runs"] = compact["recent_runs"][:12]
+            return _to_json_safe(compact)
+
+        return _cached_read(f"mcp:overview:{domain}:{point_id or ''}:{int(bool(include_series))}", _load)
 
     @mcp.tool(
         name=f"{TOOL_MODULE_PREFIX}get_dispatch",
@@ -293,6 +374,7 @@ def create_mcp_server(
         ),
         meta=_tool_meta("read", "dispatch"),
     )
+    @_offload
     def forecast_get_dispatch(
         point_id: str = "P001",
         horizon: HorizonLiteral = "day_ahead",
@@ -307,25 +389,29 @@ def create_mcp_server(
             domain: 业务域：all / renewable / load / weather。
             max_rows: 返回明细行数上限（默认 96，上限 672；传 0 可仅看汇总指标）。
         """
-        s = svc()
-        kind = None if domain == "all" else _domain_to_kind(domain)
-        run_id, rows = s.latest_dispatch_rows(point_id, horizon, kind=kind)
-        qmap = s._load_point_quantile_map(point_id, horizon)
-        enriched = s.enrich_dispatch_rows(rows, quantile_map=qmap) if rows else []
-        summary = s.summarize_dispatch_series(enriched) if enriched else {}
         limit_n = max(0, min(672, int(max_rows)))
-        return _to_json_safe(
-            {
-                "point_id": point_id,
-                "horizon": horizon,
-                "domain": domain,
-                "run_id": run_id,
-                "total_rows": len(enriched),
-                "returned_rows": min(len(enriched), limit_n),
-                "summary": summary,
-                "rows": enriched[:limit_n],
-            }
-        )
+
+        def _load() -> dict[str, Any]:
+            s = svc()
+            kind = None if domain == "all" else _domain_to_kind(domain)
+            run_id, rows = s.latest_dispatch_rows(point_id, horizon, kind=kind)
+            qmap = s._load_point_quantile_map(point_id, horizon)
+            enriched = s.enrich_dispatch_rows(rows, quantile_map=qmap) if rows else []
+            summary = s.summarize_dispatch_series(enriched) if enriched else {}
+            return _to_json_safe(
+                {
+                    "point_id": point_id,
+                    "horizon": horizon,
+                    "domain": domain,
+                    "run_id": run_id,
+                    "total_rows": len(enriched),
+                    "returned_rows": min(len(enriched), limit_n),
+                    "summary": summary,
+                    "rows": enriched[:limit_n],
+                }
+            )
+
+        return _cached_read(f"mcp:dispatch:{point_id}:{horizon}:{domain}:{limit_n}", _load)
 
     @mcp.tool(
         name=f"{TOOL_MODULE_PREFIX}get_realtime_monitor",
@@ -339,6 +425,7 @@ def create_mcp_server(
         ),
         meta=_tool_meta("read", "monitor"),
     )
+    @_offload
     def forecast_get_realtime_monitor(
         point_id: str = "P001",
         metric: str | None = None,
@@ -355,20 +442,27 @@ def create_mcp_server(
             target_value: 指定日期或月份（如 2026-01-15 或 2026-01）；留空自动定位。
             include_series: 是否附带完整时间序列明细点（默认 False）。
         """
-        s = svc()
-        payload = s.build_realtime_monitor_payload(
-            point_id=point_id,
-            metric=metric,
-            window_mode=window_mode,
-            target_value=target_value,
+
+        def _load() -> dict[str, Any]:
+            s = svc()
+            payload = s.build_realtime_monitor_payload(
+                point_id=point_id,
+                metric=metric,
+                window_mode=window_mode,
+                target_value=target_value,
+            )
+            out = dict(payload)
+            if not include_series:
+                for key in ("series", "points", "timestamps"):
+                    if isinstance(out.get(key), list):
+                        out[f"{key}_count"] = len(out[key])
+                        out[key] = out[key][:16]
+            return _to_json_safe(out)
+
+        return _cached_read(
+            f"mcp:mon:{point_id}:{metric or ''}:{window_mode}:{target_value or ''}:{int(bool(include_series))}",
+            _load,
         )
-        out = dict(payload)
-        if not include_series:
-            for key in ("series", "points", "timestamps"):
-                if isinstance(out.get(key), list):
-                    out[f"{key}_count"] = len(out[key])
-                    out[key] = out[key][:24]
-        return _to_json_safe(out)
 
     @mcp.tool(
         name=f"{TOOL_MODULE_PREFIX}get_period_stats",
@@ -382,6 +476,7 @@ def create_mcp_server(
         ),
         meta=_tool_meta("read", "stats"),
     )
+    @_offload
     def forecast_get_period_stats(
         point_id: str = "P001",
         granularity: GranularityLiteral = "day",
@@ -398,15 +493,19 @@ def create_mcp_server(
             metric: 指标列名（如 renewable_power_kw / pv_power_kw / wind_power_kw / load_kw / wind_speed_mps）。
             horizon: 预测尺度（week_ahead / day_ahead / ultrashort）。
         """
-        s = svc()
-        payload = s.build_period_stats_payload(
-            point_id=point_id,
-            granularity=granularity,
-            target=target,
-            metric=metric,
-            horizon=horizon,
-        )
-        return _to_json_safe(payload)
+
+        def _load() -> dict[str, Any]:
+            s = svc()
+            payload = s.build_period_stats_payload(
+                point_id=point_id,
+                granularity=granularity,
+                target=target,
+                metric=metric,
+                horizon=horizon,
+            )
+            return _to_json_safe(payload)
+
+        return _cached_read(f"mcp:stats:{point_id}:{granularity}:{target or ''}:{metric}:{horizon}", _load)
 
     @mcp.tool(
         name=f"{TOOL_MODULE_PREFIX}list_models_and_runs",
@@ -420,6 +519,7 @@ def create_mcp_server(
         ),
         meta=_tool_meta("read", "audit"),
     )
+    @_offload
     def forecast_list_models_and_runs(
         point_id: str | None = None,
         domain: DomainLiteral = "all",
@@ -432,24 +532,35 @@ def create_mcp_server(
             domain: 可选按业务域过滤（all / weather / renewable / load）。
             limit: 每类台账返回上限（1~100，默认 20）。
         """
-        s = svc()
         lim = max(1, min(100, int(limit)))
-        models = s.DB.list_models(point_id=point_id, limit=lim * 2)
-        if domain != "all":
-            models = [m for m in models if str(m.get("domain") or "").lower() == domain]
-        runs = s.DB.list_runs(limit=lim, point_id=point_id)
-        updates = s.DB.list_model_updates(limit=lim)
-        if point_id:
-            updates = [u for u in updates if u.get("point_id") == point_id]
-        return _to_json_safe(
-            {
-                "point_id": point_id,
-                "domain": domain,
-                "models": models[:lim],
-                "recent_runs": runs[:lim],
-                "rolling_updates": updates[:lim],
-            }
-        )
+
+        def _load() -> dict[str, Any]:
+            s = svc()
+            models = s.DB.list_models(point_id=point_id, limit=lim * 2)
+            if domain != "all":
+                models = [m for m in models if str(m.get("domain") or "").lower() == domain]
+            slim_models = []
+            for m in models[:lim]:
+                item = dict(m)
+                hp = item.get("hyperparams")
+                if isinstance(hp, dict) and len(hp) > 8:
+                    item["hyperparams"] = {k: hp[k] for k in ("strategy", "window_size", "season_phase", "forecaster_type") if k in hp}
+                slim_models.append(item)
+            runs = s.DB.list_runs(limit=lim, point_id=point_id)
+            updates = s.DB.list_model_updates(limit=lim)
+            if point_id:
+                updates = [u for u in updates if u.get("point_id") == point_id]
+            return _to_json_safe(
+                {
+                    "point_id": point_id,
+                    "domain": domain,
+                    "models": slim_models,
+                    "recent_runs": runs[:lim],
+                    "rolling_updates": updates[:lim],
+                }
+            )
+
+        return _cached_read(f"mcp:models_runs:{point_id or ''}:{domain}:{lim}", _load)
 
     @mcp.tool(
         name=f"{TOOL_MODULE_PREFIX}compare_nwp_sources",
@@ -463,10 +574,12 @@ def create_mcp_server(
         ),
         meta=_tool_meta("read", "weather"),
     )
+    @_offload
     def forecast_compare_nwp_sources(
         point_id: str = "P008",
         horizon: HorizonLiteral = "day_ahead",
         metric: Literal["wind_speed_mps", "temperature_c", "solar_radiation_wm2"] = "wind_speed_mps",
+        include_series: bool = False,
     ) -> dict[str, Any]:
         """[只读] 查询气象站 5 路公开 NWP 赛马精度排名、当前加权融合效果及本地微气象校准对比（不改写数据库权重）。
 
@@ -474,21 +587,50 @@ def create_mcp_server(
             point_id: 气象站编号（如 P008 秦岭站自动气象站、P009 恩克斯堡岛北坡测风塔）。
             horizon: 预测尺度（week_ahead / day_ahead / ultrashort）。
             metric: 气象要素：wind_speed_mps（风速）、temperature_c（气温）、solar_radiation_wm2（太阳辐射）。
+            include_series: 是否附带逐点曲线明细（默认 False，保持响应紧凑极速）。
         """
-        s = svc()
-        nwp_cmp = s.build_nwp_compare_payload(point_id=point_id, horizon=horizon, metric=metric)
-        micro = s.build_micro_weather_payload(point_id=point_id, horizon=horizon, metric=metric)
-        nwp_compact = {k: v for k, v in nwp_cmp.items() if k not in {"series", "timestamps"}}
-        micro_compact = {k: v for k, v in micro.items() if k not in {"series", "timestamps"}}
-        return _to_json_safe(
-            {
-                "point_id": point_id,
-                "horizon": horizon,
-                "metric": metric,
-                "nwp_compare": nwp_compact,
-                "micro_weather": micro_compact,
-            }
-        )
+
+        def _load() -> dict[str, Any]:
+            s = svc()
+            nwp_cmp = s.build_nwp_compare_payload(point_id=point_id, horizon=horizon, metric=metric)
+            micro = s.build_micro_weather_payload(point_id=point_id, horizon=horizon, metric=metric)
+            if include_series:
+                nwp_compact = dict(nwp_cmp)
+                micro_compact = dict(micro)
+            else:
+                heavy = (
+                    "series",
+                    "timestamps",
+                    "rows",
+                    "points",
+                    "observations",
+                    "compare_series",
+                    "models",
+                    "actual_series",
+                    "baseline_series",
+                    "calibrated_series",
+                    "chart",
+                )
+                nwp_compact = _strip_heavy_keys(dict(nwp_cmp), heavy)
+                micro_compact = _strip_heavy_keys(dict(micro), heavy)
+                # 若 micro_weather 下嵌套了 compare / data 大数组一并精简
+                for nested_k in ("compare", "comparison", "hourly_matrix"):
+                    if isinstance(micro_compact.get(nested_k), dict):
+                        micro_compact[nested_k] = _strip_heavy_keys(dict(micro_compact[nested_k]), heavy)
+                    elif isinstance(micro_compact.get(nested_k), list) and len(micro_compact[nested_k]) > 12:
+                        micro_compact[f"{nested_k}_count"] = len(micro_compact[nested_k])
+                        micro_compact.pop(nested_k, None)
+            return _to_json_safe(
+                {
+                    "point_id": point_id,
+                    "horizon": horizon,
+                    "metric": metric,
+                    "nwp_compare": nwp_compact,
+                    "micro_weather": micro_compact,
+                }
+            )
+
+        return _cached_read(f"mcp:nwp:{point_id}:{horizon}:{metric}:{int(bool(include_series))}", _load)
 
     @mcp.tool(
         name=f"{TOOL_MODULE_PREFIX}compare_models",
@@ -502,6 +644,7 @@ def create_mcp_server(
         ),
         meta=_tool_meta("read", "evaluation"),
     )
+    @_offload
     def forecast_compare_models(
         point_id: str = "P001",
         horizon: HorizonLiteral = "day_ahead",
@@ -520,36 +663,46 @@ def create_mcp_server(
             target_date: 可选指定评价日期 YYYY-MM-DD；留空自动选择库内最新有实测日期。
             strategies: 可选指定参与比武的策略列表；留空默认全 5 套算法。
             use_local_weather: 可选覆盖微气象校准开关。
-            include_series: 是否返回完整逐点曲线数组（默认 False）。
+            include_series: 是否返回完整逐点曲线与散点数组（默认 False）。
         """
-        s = svc()
-        result = s.compare_and_ensemble_models(
-            point_id=point_id,
-            horizon=horizon,
-            domain=domain,
-            object_id=None,
-            strategies=list(strategies) if strategies else None,
-            custom_weights=None,
-            target_date=target_date,
-            use_local_weather=use_local_weather,
+        strat_key = ",".join(strategies) if strategies else "all"
+
+        def _load() -> dict[str, Any]:
+            s = svc()
+            result = s.compare_and_ensemble_models(
+                point_id=point_id,
+                horizon=horizon,
+                domain=domain,
+                object_id=None,
+                strategies=list(strategies) if strategies else None,
+                custom_weights=None,
+                target_date=target_date,
+                use_local_weather=use_local_weather,
+            )
+            out = dict(result)
+            if not include_series:
+                for heavy_k in ("validation_scatter", "validation_scatter_by_target", "residuals", "timestamps", "actual_series"):
+                    if heavy_k in out:
+                        if isinstance(out[heavy_k], list):
+                            out[f"{heavy_k}_count"] = len(out[heavy_k])
+                        out.pop(heavy_k, None)
+                if isinstance(out.get("models"), list):
+                    out["models"] = [
+                        {k: v for k, v in m.items() if k not in {"series", "predictions", "residuals"}} if isinstance(m, dict) else m
+                        for m in out["models"]
+                    ]
+                if isinstance(out.get("ensemble"), dict):
+                    ens = dict(out["ensemble"])
+                    if isinstance(ens.get("series"), list):
+                        ens["series_count"] = len(ens["series"])
+                        ens.pop("series", None)
+                    out["ensemble"] = ens
+            return _to_json_safe(out)
+
+        return _cached_read(
+            f"mcp:cmp:{point_id}:{horizon}:{domain}:{target_date or ''}:{strat_key}:{use_local_weather}:{int(bool(include_series))}",
+            _load,
         )
-        out = dict(result)
-        if not include_series:
-            if isinstance(out.get("models"), list):
-                out["models"] = [
-                    {k: v for k, v in m.items() if k != "series"} if isinstance(m, dict) else m
-                    for m in out["models"]
-                ]
-            if isinstance(out.get("ensemble"), dict):
-                ens = dict(out["ensemble"])
-                if isinstance(ens.get("series"), list):
-                    ens["series_count"] = len(ens["series"])
-                    ens.pop("series", None)
-                out["ensemble"] = ens
-            if isinstance(out.get("actual_series"), list):
-                out["actual_series_count"] = len(out["actual_series"])
-                out.pop("actual_series", None)
-        return _to_json_safe(out)
 
     # =========================================================================
     # 二、普通写库类 MCP Tool（1 个，显式标注 [写库]）
@@ -567,6 +720,7 @@ def create_mcp_server(
         ),
         meta=_tool_meta("write", "forecast_run"),
     )
+    @_offload
     def forecast_run_prediction(
         point_id: str = "P001",
         domain: RunDomainLiteral = "renewable",
@@ -631,6 +785,7 @@ def create_mcp_server(
         ),
         meta=_tool_meta("high_risk_write", "weather_config"),
     )
+    @_offload
     def forecast_optimize_nwp_weights(
         point_id: str = "P008",
         horizon: HorizonLiteral = "day_ahead",
@@ -665,6 +820,7 @@ def create_mcp_server(
         ),
         meta=_tool_meta("high_risk_write", "dispatch_publish"),
     )
+    @_offload
     def forecast_publish_ensemble(
         point_id: str = "P001",
         horizon: HorizonLiteral = "day_ahead",
@@ -731,6 +887,7 @@ def create_mcp_server(
         ),
         meta=_tool_meta("high_risk_write", "model_lifecycle"),
     )
+    @_offload
     def forecast_train_model(
         point_id: str = "P001",
         domain: RunDomainLiteral = "renewable",
@@ -783,6 +940,7 @@ def create_mcp_server(
         ),
         meta=_tool_meta("high_risk_write", "model_lifecycle"),
     )
+    @_offload
     def forecast_run_rolling_update(
         point_ids: list[str] | None = None,
         domain: RunDomainLiteral | None = None,
@@ -820,8 +978,9 @@ def create_mcp_server(
         description="返回 renewgen.db / load.db / weather.db 三库路径、Schema 版本、表行数、极地季相及自动滚动配置。",
         mime_type="application/json",
     )
+    @_offload
     def resource_health() -> str:
-        return _json_dumps(forecast_get_system_health())
+        return _json_dumps(forecast_get_system_health._sync_fn())
 
     @mcp.resource(
         "forecast://points",
@@ -830,8 +989,9 @@ def create_mcp_server(
         description="返回气象、新能源、负荷全部预测点位的装机、额定负荷、经纬度与启用状态。",
         mime_type="application/json",
     )
+    @_offload
     def resource_points() -> str:
-        return _json_dumps(forecast_list_points(domain="all", enabled_only=False))
+        return _json_dumps(forecast_list_points._sync_fn(domain="all", enabled_only=False))
 
     @mcp.resource(
         "forecast://rolling-status",
@@ -840,14 +1000,18 @@ def create_mcp_server(
         description="返回定时自动滚动更新配置（周期/窗口/防退化守卫）及最近 15 条滚动审计记录。",
         mime_type="application/json",
     )
+    @_offload
     def resource_rolling_status() -> str:
-        s = svc()
-        return _json_dumps(
-            {
-                "config": s.get_auto_rolling_config(),
-                "recent_updates": s.DB.list_model_updates(15),
-            }
-        )
+        def _load() -> str:
+            s = svc()
+            return _json_dumps(
+                {
+                    "config": s.get_auto_rolling_config(),
+                    "recent_updates": s.DB.list_model_updates(15),
+                }
+            )
+
+        return _cached_read("mcp:res:rolling", _load)
 
     @mcp.resource(
         "forecast://dispatch/{point_id}/{horizon}",
@@ -856,9 +1020,10 @@ def create_mcp_server(
         description="读取指定点位（如 P001）与尺度（week_ahead/day_ahead/ultrashort）的最新 15 分钟调度预测与储能备用摘要。",
         mime_type="application/json",
     )
+    @_offload
     def resource_dispatch(point_id: str, horizon: str) -> str:
         h: HorizonLiteral = horizon if horizon in {"week_ahead", "day_ahead", "ultrashort"} else "day_ahead"
-        return _json_dumps(forecast_get_dispatch(point_id=point_id, horizon=h, domain="all", max_rows=96))
+        return _json_dumps(forecast_get_dispatch._sync_fn(point_id=point_id, horizon=h, domain="all", max_rows=96))
 
     @mcp.resource(
         "forecast://models/{domain}",
@@ -867,9 +1032,10 @@ def create_mcp_server(
         description="读取指定业务域（weather / renewable / load / all）的模型台账与近期滚动记录。",
         mime_type="application/json",
     )
+    @_offload
     def resource_models(domain: str) -> str:
         d: DomainLiteral = domain if domain in {"weather", "renewable", "load", "all"} else "all"
-        return _json_dumps(forecast_list_models_and_runs(point_id=None, domain=d, limit=30))
+        return _json_dumps(forecast_list_models_and_runs._sync_fn(point_id=None, domain=d, limit=30))
 
     # =========================================================================
     # 五、MCP Prompts（内置极地调度与运维提示词模板）
@@ -1073,6 +1239,12 @@ class StreamableHTTPBridge:
             loop.call_soon_threadsafe(stop_future.set_result, None)
         if thread is not None and thread.is_alive():
             thread.join(timeout=5.0)
+        ex = getattr(self.mcp, "_forecast_executor", None)
+        if ex is not None:
+            try:
+                ex.shutdown(wait=False)
+            except Exception:
+                pass
 
 
 def main(argv: list[str] | None = None) -> None:

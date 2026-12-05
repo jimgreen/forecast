@@ -1395,7 +1395,7 @@ class _HotResponseCache:
             self._db_sig = ()
 
 
-_HOT_CACHE = _HotResponseCache(ttl_seconds=15.0, maxsize=64)
+_HOT_CACHE = _HotResponseCache(ttl_seconds=30.0, maxsize=192)
 
 
 def cached_pipeline(history, targets, capacity_limits, cache_scope, forecaster_type: str = "ridge"):
@@ -2932,19 +2932,36 @@ class Handler(BaseHTTPRequestHandler):
             return
         self.send_response(status)
         has_content_type = False
+        content_type_val = ""
+        has_encoding = False
         for k, v in resp_headers:
             kl = k.lower()
             if kl in {"content-length", "transfer-encoding", "connection"}:
                 continue
             if kl == "content-type":
                 has_content_type = True
+                content_type_val = v.lower()
+            if kl == "content-encoding":
+                has_encoding = True
             self.send_header(k, v)
         if not has_content_type and resp_body:
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(resp_body)))
+            content_type_val = "application/json; charset=utf-8"
+            self.send_header("Content-Type", content_type_val)
+        use_gzip = (
+            bool(resp_body)
+            and len(resp_body) >= 1024
+            and not has_encoding
+            and "text/event-stream" not in content_type_val
+            and "gzip" in (self.headers.get("Accept-Encoding") or "").lower()
+        )
+        wire_body = gzip.compress(resp_body, compresslevel=5) if use_gzip else resp_body
+        if use_gzip:
+            self.send_header("Content-Encoding", "gzip")
+            self.send_header("Vary", "Accept-Encoding")
+        self.send_header("Content-Length", str(len(wire_body)))
         self.end_headers()
-        if resp_body:
-            self.wfile.write(resp_body)
+        if wire_body:
+            self.wfile.write(wire_body)
 
     def do_OPTIONS(self) -> None:  # noqa: N802
         parsed = urllib.parse.urlparse(self.path)
@@ -3881,6 +3898,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Run the local Forecast HMI")
     parser.add_argument("--host", default="127.0.0.1"); parser.add_argument("--port", type=int, default=18765)
     args = parser.parse_args(); server = HighConcurrencyHTTPServer((args.host, args.port), Handler); scheduler = SchedulerThread(); scheduler.start()
+    # 启动即预热官方 MCP Streamable HTTP 桥接器，消除首个 MCP 请求冷启动延迟
+    threading.Thread(target=get_mcp_bridge, name="forecast-mcp-warmup", daemon=True).start()
     print(f"Forecast HMI: http://{args.host}:{args.port}/")
     print(f"Forecast MCP (Streamable HTTP): http://{args.host}:{args.port}/mcp (alias: /api/mcp)")
     try:

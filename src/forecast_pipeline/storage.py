@@ -305,6 +305,7 @@ CREATE INDEX IF NOT EXISTS idx_renewgen_meas_norm_ts ON renewgen_measurements(po
 CREATE INDEX IF NOT EXISTS idx_renewgen_fc_point_target ON renewgen_forecasts(point_id, target_time_utc);
 CREATE INDEX IF NOT EXISTS idx_renewgen_fc_norm_ts ON renewgen_forecasts(point_id, horizon, substr(replace(target_time_utc, ' ', 'T'), 1, 19));
 CREATE INDEX IF NOT EXISTS idx_runs_point_started ON forecast_runs(point_id, started_at DESC);
+CREATE INDEX IF NOT EXISTS idx_runs_lookup_latest ON forecast_runs(point_id, horizon, status, finished_at DESC, started_at DESC);
 CREATE INDEX IF NOT EXISTS idx_runs_object_started ON forecast_runs(object_id, started_at DESC);
 CREATE INDEX IF NOT EXISTS idx_models_point_horizon ON model_registry(point_id, horizon, updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_models_object_horizon ON model_registry(object_id, horizon, updated_at DESC);
@@ -1715,39 +1716,101 @@ class ForecastDB:
         return len(rows)
 
     def get_forecast_rows(self, point_id: str, horizon: str, limit: int, run_id: str | None = None, object_id: str | None = None, kind: str | None = None) -> list[dict[str, object]]:
+        """按运行批次主键 (run_id, target_time_utc) 精准点查并合并三库预测行，避免物化大视图。"""
+        max_rows = min(max(int(limit), 1), 2000)
         with self.connection() as conn:
-            rows = conn.execute(
-                """WITH latest AS (
-                    SELECT run_id, object_id
-                    FROM forecast_runs WHERE point_id=? AND horizon=? AND status='success'
-                    AND (? IS NULL OR object_id=?)
-                    AND (? IS NULL OR forecast_kind=? OR forecast_kind='combined')
-                    AND (? IS NULL OR run_id=?)
-                    ORDER BY COALESCE(finished_at,started_at) DESC,started_at DESC LIMIT 1
-                )
-                SELECT timestamp,wind_speed_mps,temperature_c,solar_radiation_wm2,
-                pv_power_kw,wind_power_kw,load_kw,source FROM (
-                    SELECT w.target_time_utc AS timestamp,
-                    w.wind_speed_mps,w.temperature_c,w.solar_radiation_wm2,
-                    e.pv_power_kw,e.wind_power_kw,e.load_kw,
-                    COALESCE(w.source,'calculated') AS source
-                    FROM weather_db.weather_forecasts w LEFT JOIN energy_forecasts e
-                    ON w.run_id=e.run_id AND w.target_time_utc=e.target_time_utc
-                    JOIN latest l ON l.run_id=w.run_id
-                    WHERE w.point_id=? AND w.horizon=?
-                    UNION ALL
-                    SELECT e.target_time_utc AS timestamp,
-                    w.wind_speed_mps,w.temperature_c,w.solar_radiation_wm2,
-                    e.pv_power_kw,e.wind_power_kw,e.load_kw,
-                    'calculated' AS source
-                    FROM energy_forecasts e LEFT JOIN weather_db.weather_forecasts w
-                    ON w.run_id=e.run_id AND w.target_time_utc=e.target_time_utc
-                    JOIN latest l ON l.run_id=e.run_id
-                    WHERE e.point_id=? AND e.horizon=? AND w.run_id IS NULL
-                ) ORDER BY timestamp LIMIT ?""",
-                (point_id, horizon, object_id, object_id, kind, kind, run_id, run_id, point_id, horizon, point_id, horizon, min(max(int(limit), 1), 2000)),
+            latest = conn.execute(
+                """SELECT run_id
+                   FROM forecast_runs
+                   WHERE point_id=? AND horizon=? AND status='success'
+                     AND (? IS NULL OR object_id=?)
+                     AND (? IS NULL OR forecast_kind=? OR forecast_kind='combined')
+                     AND (? IS NULL OR run_id=?)
+                   ORDER BY COALESCE(finished_at,started_at) DESC,started_at DESC
+                   LIMIT 1""",
+                (point_id, horizon, object_id, object_id, kind, kind, run_id, run_id),
+            ).fetchone()
+            if latest is None:
+                return []
+            target_run_id = str(latest["run_id"])
+
+            # 仅按 PRIMARY KEY (run_id, target_time_utc) 范围检索，避免优化器回退到 (point_id, horizon) 扫数万历史行
+            w_rows = conn.execute(
+                """SELECT target_time_utc, point_id, horizon, wind_speed_mps, temperature_c, solar_radiation_wm2,
+                          COALESCE(source,'calculated') AS source
+                   FROM weather_db.weather_forecasts
+                   WHERE run_id=?
+                   ORDER BY target_time_utc""",
+                (target_run_id,),
             ).fetchall()
-        return [dict(r) for r in rows]
+            r_rows = conn.execute(
+                """SELECT target_time_utc, point_id, horizon, pv_power_kw, wind_power_kw
+                   FROM main.renewgen_forecasts
+                   WHERE run_id=?
+                   ORDER BY target_time_utc""",
+                (target_run_id,),
+            ).fetchall()
+            l_rows = conn.execute(
+                """SELECT target_time_utc, point_id, horizon, load_kw
+                   FROM load_db.load_forecasts
+                   WHERE run_id=?
+                   ORDER BY target_time_utc""",
+                (target_run_id,),
+            ).fetchall()
+
+        merged: dict[str, dict[str, object]] = {}
+        for row in w_rows:
+            if row["point_id"] != point_id or row["horizon"] != horizon:
+                continue
+            ts = str(row["target_time_utc"])
+            merged[ts] = {
+                "timestamp": ts,
+                "wind_speed_mps": row["wind_speed_mps"],
+                "temperature_c": row["temperature_c"],
+                "solar_radiation_wm2": row["solar_radiation_wm2"],
+                "pv_power_kw": None,
+                "wind_power_kw": None,
+                "load_kw": None,
+                "source": row["source"],
+            }
+        for row in r_rows:
+            if row["point_id"] != point_id or row["horizon"] != horizon:
+                continue
+            ts = str(row["target_time_utc"])
+            entry = merged.get(ts)
+            if entry is None:
+                entry = {
+                    "timestamp": ts,
+                    "wind_speed_mps": None,
+                    "temperature_c": None,
+                    "solar_radiation_wm2": None,
+                    "pv_power_kw": None,
+                    "wind_power_kw": None,
+                    "load_kw": None,
+                    "source": "calculated",
+                }
+                merged[ts] = entry
+            entry["pv_power_kw"] = row["pv_power_kw"]
+            entry["wind_power_kw"] = row["wind_power_kw"]
+        for row in l_rows:
+            if row["point_id"] != point_id or row["horizon"] != horizon:
+                continue
+            ts = str(row["target_time_utc"])
+            entry = merged.get(ts)
+            if entry is None:
+                entry = {
+                    "timestamp": ts,
+                    "wind_speed_mps": None,
+                    "temperature_c": None,
+                    "solar_radiation_wm2": None,
+                    "pv_power_kw": None,
+                    "wind_power_kw": None,
+                    "load_kw": None,
+                    "source": "calculated",
+                }
+                merged[ts] = entry
+            entry["load_kw"] = row["load_kw"]
+        return [merged[ts] for ts in sorted(merged.keys())[:max_rows]]
 
     def health(self) -> dict[str, object]:
         with self.connection() as conn:
@@ -1762,8 +1825,6 @@ class ForecastDB:
                 "load_forecasts": "load_db.load_forecasts",
                 "weather_observations": "weather_db.weather_observations",
                 "weather_forecasts": "weather_db.weather_forecasts",
-                "energy_measurements": "energy_measurements",
-                "energy_forecasts": "energy_forecasts",
                 "nwp_sources": "weather_db.nwp_sources",
                 "nwp_forecasts": "weather_db.nwp_forecasts",
                 "forecast_tasks": "main.forecast_tasks",
@@ -1776,6 +1837,27 @@ class ForecastDB:
             }
             for alias, target in table_queries.items():
                 tables[alias] = int(conn.execute(f"SELECT COUNT(*) FROM {target}").fetchone()[0])
+            # 使用主键索引反查补集，避免对 10 万行 energy_forecasts / energy_measurements 复合视图做全表物化
+            extra_meas = int(
+                conn.execute(
+                    """SELECT COUNT(*) FROM load_db.load_measurements l
+                       WHERE NOT EXISTS (
+                           SELECT 1 FROM main.renewgen_measurements r
+                           WHERE r.point_id=l.point_id AND r.timestamp_utc=l.timestamp_utc AND r.source=l.source
+                       )"""
+                ).fetchone()[0]
+            )
+            extra_fc = int(
+                conn.execute(
+                    """SELECT COUNT(*) FROM load_db.load_forecasts l
+                       WHERE NOT EXISTS (
+                           SELECT 1 FROM main.renewgen_forecasts r
+                           WHERE r.run_id=l.run_id AND r.target_time_utc=l.target_time_utc
+                       )"""
+                ).fetchone()[0]
+            )
+            tables["energy_measurements"] = tables["renewgen_measurements"] + extra_meas
+            tables["energy_forecasts"] = tables["renewgen_forecasts"] + extra_fc
         return {
             "status": "ok",
             "path": str(self.renewgen_path),

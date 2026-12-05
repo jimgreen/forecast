@@ -373,6 +373,12 @@ class ForecastAIHarness:
             self._history_store.close()
         except Exception:
             pass
+        ex = getattr(self._mcp, "_forecast_executor", None)
+        if ex is not None:
+            try:
+                ex.shutdown(wait=False)
+            except Exception:
+                pass
 
     def _client_lock(self, client_id: str) -> threading.RLock:
         """按 client_id 返回细粒度锁，保证 50+ 不同用户并发零互锁、同用户串行防覆写。"""
@@ -671,7 +677,10 @@ class ForecastAIHarness:
             tm = getattr(self._mcp, "_tool_manager", None)
             tool_obj = tm.get_tool(tool_name) if tm is not None and hasattr(tm, "get_tool") else None
             fn = getattr(tool_obj, "fn", None)
-            if tool_obj is not None and callable(fn) and not inspect.iscoroutinefunction(fn):
+            sync_fn = getattr(fn, "_sync_fn", None)
+            if sync_fn is None and callable(fn) and not inspect.iscoroutinefunction(fn):
+                sync_fn = fn
+            if tool_obj is not None and callable(sync_fn):
                 fn_meta = getattr(tool_obj, "fn_metadata", None)
                 arg_model = getattr(fn_meta, "arg_model", None)
                 if arg_model is not None and hasattr(arg_model, "model_validate"):
@@ -681,9 +690,9 @@ class ForecastAIHarness:
                         for k in getattr(arg_model, "model_fields", {}).keys()
                         if hasattr(validated, k)
                     }
-                    res = fn(**call_kwargs)
+                    res = sync_fn(**call_kwargs)
                 else:
-                    res = fn(**args_dict)
+                    res = sync_fn(**args_dict)
                 return True, res, round((time.perf_counter() - t0) * 1000, 1)
 
             raw = asyncio.run(self._mcp.call_tool(tool_name, args_dict))
