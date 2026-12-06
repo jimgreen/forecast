@@ -33,6 +33,7 @@ DATA = ROOT / "demo_week_ahead_forecast.csv"
 MODEL_DIR = Path(os.environ.get("FORECAST_MODEL_DIR", str(ROOT / "data" / "models")))
 sys.path.insert(0, str(ROOT / "src"))
 
+from forecast_pipeline import config as app_config  # noqa: E402
 from forecast_pipeline.cache import PipelineCache  # noqa: E402
 from forecast_pipeline.model import polar_season_phase  # noqa: E402
 from forecast_pipeline.pipeline import IntegratedForecastPipeline  # noqa: E402
@@ -64,11 +65,22 @@ from forecast_pipeline.analytics import (  # noqa: E402
     summarize_dispatch_series,
 )
 
-DB = ForecastDB()
-DB.initialize()
-DB.seed_defaults()
-seed_from_demo_csv(DB, DATA)
-seed_multi_source_nwp_forecasts(DB, DATA)
+DB: ForecastDB | None = None
+
+
+def init_database(db: ForecastDB | None = None) -> ForecastDB:
+    """按当前运行配置初始化三库仓储并装载默认种子数据。"""
+    global DB
+    close_ai_harness()
+    close_mcp_bridge()
+    if DB is not None and DB is not db:
+        DB.close()
+    DB = db if db is not None else ForecastDB()
+    DB.initialize()
+    DB.seed_defaults()
+    seed_from_demo_csv(DB, DATA)
+    seed_multi_source_nwp_forecasts(DB, DATA)
+    return DB
 
 TRIGGERS = {"manual", "scheduled", "api", "seed"}
 SPA_PREFIXES = ("/screen", "/dashboard", "/home", "/system", "/data-sources", "/points", "/training", "/launch", "/realtime-monitor", "/stats", "/evaluation", "/settings", "/logs", "/week-ahead", "/day-ahead", "/intraday")
@@ -2994,9 +3006,12 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError("unsupported manual format: expected html or pdf")
                 self.serve_manual_file(fmt, download=True)
             elif parsed.path == "/api/health":
+                cfg = app_config.get_config()
                 self.json_response(
                     {
                         **DB.health(),
+                        "workspace": str(cfg.workspace),
+                        "scene": cfg.scene,
                         "time": now_iso(),
                         "scheduler": "enabled",
                         "mcp": {
@@ -3894,12 +3909,20 @@ class HighConcurrencyHTTPServer(ThreadingHTTPServer):
     block_on_close = False
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="Run the local Forecast HMI")
-    parser.add_argument("--host", default="127.0.0.1"); parser.add_argument("--port", type=int, default=18765)
-    args = parser.parse_args(); server = HighConcurrencyHTTPServer((args.host, args.port), Handler); scheduler = SchedulerThread(); scheduler.start()
+    app_config.add_config_arguments(parser)
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=18765)
+    args = parser.parse_args(argv)
+    cfg = app_config.apply_cli_config(args)
+    init_database()
+    server = HighConcurrencyHTTPServer((args.host, args.port), Handler)
+    scheduler = SchedulerThread()
+    scheduler.start()
     # 启动即预热官方 MCP Streamable HTTP 桥接器，消除首个 MCP 请求冷启动延迟
     threading.Thread(target=get_mcp_bridge, name="forecast-mcp-warmup", daemon=True).start()
+    print(f"Forecast Workspace: {cfg.workspace} | Scene: {cfg.scene}")
     print(f"Forecast HMI: http://{args.host}:{args.port}/")
     print(f"Forecast MCP (Streamable HTTP): http://{args.host}:{args.port}/mcp (alias: /api/mcp)")
     try:
@@ -3911,6 +3934,10 @@ def main() -> None:
         close_mcp_bridge()
         scheduler.stop_event.set(); server.server_close()
 
+
+if __name__ != "__main__":
+    # 被外部模块（如 MCP Server、train_model 或单元测试）导入时按当前生效配置自动初始化三库
+    init_database()
 
 if __name__ == "__main__":
     main()

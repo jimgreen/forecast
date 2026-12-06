@@ -1,9 +1,10 @@
 """南极考察站新能源预测平台 · 三库物理分仓 SQLite3 持久化与 RTDB Native 适配层。
 
-按三大专业域物理拆分存储并原生支持 RTDB（storage_format='native'）读写：
-- 新能源预测数据库：D:\\codex\\workspace\\realtime\\qinling\\sqldb\\forecast\\renewgen.db
-- 负荷预测数据库  ：D:\\codex\\workspace\\realtime\\qinling\\sqldb\\forecast\\load.db
-- 气象预测数据库  ：D:\\codex\\workspace\\realtime\\qinling\\sqldb\\forecast\\weather.db
+按三大专业域物理拆分存储并原生支持 RTDB（storage_format='native'）读写，路径统一由
+``forecast_pipeline.config`` 按 ``<workspace>/<scene>/sqldb/forecast/`` 推导：
+- 新能源预测数据库：``renewgen.db``
+- 负荷预测数据库  ：``load.db``
+- 气象预测数据库  ：``weather.db``
 
 运行时通过 SQLite ATTACH DATABASE + 非持久化 TEMP VIEW 保持跨库查询一致，
 外部通过 RTDB 直接修改任一分库物理表后，预测后端与 Web 界面即可零延迟实时读取。
@@ -21,6 +22,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable, Iterator, Mapping, Sequence
 
+from . import config as app_config
 from .rtdb_catalog import (
     ensure_rtdb_catalog,
     read_rtdb_catalog,
@@ -32,12 +34,49 @@ from .rtdb_catalog import (
 SCHEMA_VERSION = 9
 UTC_FORMAT = "%Y-%m-%dT%H:%M:%S.%fZ"
 
-DEFAULT_DB_DIR = Path(os.environ.get("FORECAST_DB_DIR", r"D:\codex\workspace\realtime\qinling\sqldb\forecast"))
-DEFAULT_RENEWGEN_DB_PATH = Path(os.environ.get("FORECAST_RENEWGEN_DB_PATH", str(DEFAULT_DB_DIR / "renewgen.db")))
-DEFAULT_LOAD_DB_PATH = Path(os.environ.get("FORECAST_LOAD_DB_PATH", str(DEFAULT_DB_DIR / "load.db")))
-DEFAULT_WEATHER_DB_PATH = Path(os.environ.get("FORECAST_WEATHER_DB_PATH", str(DEFAULT_DB_DIR / "weather.db")))
+
+def _resolve_default_paths(
+    cfg: app_config.RuntimeConfig | None = None,
+) -> tuple[Path, Path, Path, Path, Path]:
+    """根据当前运行配置（未显式覆盖时兼容环境变量）解析三库默认路径。"""
+    active = cfg if cfg is not None else app_config.get_config()
+    if active.overridden:
+        db_dir = active.forecast_db_dir
+        renewgen = active.renewgen_db_path
+        load = active.load_db_path
+        weather = active.weather_db_path
+        default_db = renewgen
+    else:
+        db_dir = Path(os.environ.get("FORECAST_DB_DIR", str(active.forecast_db_dir)))
+        renewgen = Path(os.environ.get("FORECAST_RENEWGEN_DB_PATH", str(db_dir / "renewgen.db")))
+        load = Path(os.environ.get("FORECAST_LOAD_DB_PATH", str(db_dir / "load.db")))
+        weather = Path(os.environ.get("FORECAST_WEATHER_DB_PATH", str(db_dir / "weather.db")))
+        default_db = Path(os.environ.get("FORECAST_DB_PATH", str(renewgen)))
+    return db_dir, renewgen, load, weather, default_db
+
+
+DEFAULT_DB_DIR: Path
+DEFAULT_RENEWGEN_DB_PATH: Path
+DEFAULT_LOAD_DB_PATH: Path
+DEFAULT_WEATHER_DB_PATH: Path
 # 向后兼容单路径配置与测试 monkeypatch（默认与 renewgen.db 一致）
-DEFAULT_DB_PATH = Path(os.environ.get("FORECAST_DB_PATH", str(DEFAULT_RENEWGEN_DB_PATH)))
+DEFAULT_DB_PATH: Path
+
+
+def _sync_default_paths(cfg: app_config.RuntimeConfig | None = None) -> None:
+    """在运行时工作区或场景配置更新时同步模块级默认三库路径。"""
+    global DEFAULT_DB_DIR, DEFAULT_RENEWGEN_DB_PATH, DEFAULT_LOAD_DB_PATH, DEFAULT_WEATHER_DB_PATH, DEFAULT_DB_PATH
+    (
+        DEFAULT_DB_DIR,
+        DEFAULT_RENEWGEN_DB_PATH,
+        DEFAULT_LOAD_DB_PATH,
+        DEFAULT_WEATHER_DB_PATH,
+        DEFAULT_DB_PATH,
+    ) = _resolve_default_paths(cfg)
+
+
+_sync_default_paths()
+app_config.register_config_listener(_sync_default_paths)
 
 
 def utc_now() -> str:

@@ -38,6 +38,8 @@ from mcp.types import ToolAnnotations
 from starlette.applications import Starlette
 from starlette.routing import Route
 
+from . import config as app_config
+
 ROOT = Path(__file__).resolve().parents[2]
 SERVE_WEB_PATH = ROOT / "scripts" / "serve_web.py"
 
@@ -1249,7 +1251,9 @@ class StreamableHTTPBridge:
 
 def main(argv: list[str] | None = None) -> None:
     """命令行启动官方 MCP Server（默认推荐 Streamable HTTP，同时支持 /mcp 与 /api/mcp）。"""
+    global _DEFAULT_SERVICE
     parser = argparse.ArgumentParser(description="南极考察站高比例新能源预测平台 · 官方 MCP Server")
+    app_config.add_config_arguments(parser)
     parser.add_argument(
         "--transport",
         choices=("streamable-http", "stdio", "sse"),
@@ -1275,6 +1279,8 @@ def main(argv: list[str] | None = None) -> None:
         help="服务端日志级别（默认 WARNING）",
     )
     args = parser.parse_args(argv)
+    app_config.apply_cli_config(args)
+    _DEFAULT_SERVICE = None
 
     logging.basicConfig(
         stream=sys.stderr,

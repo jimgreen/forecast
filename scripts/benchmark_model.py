@@ -14,17 +14,20 @@ import pandas as pd
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'src'))
 sys.path.insert(0, str(ROOT))
+from forecast_pipeline import config as app_config
 from forecast_pipeline.model import Ridge15MinForecaster
 from forecast_pipeline.schema import WEATHER_COLUMNS, TARGET_COLUMNS
 from scripts.demo import make_demo_data
 
 
-def main():
+def main(argv: list[str] | None = None):
     parser = argparse.ArgumentParser(description=__doc__)
+    app_config.add_config_arguments(parser)
     parser.add_argument('--baseline', default='2d59c8b')
     parser.add_argument('--rounds', type=int, default=3)
     parser.add_argument('--combined', action='store_true')
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    app_config.apply_cli_config(args)
     if args.rounds < 1:
         parser.error('--rounds must be positive')
     revision = args.baseline

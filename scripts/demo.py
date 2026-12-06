@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import argparse
 import sys
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 
-sys.path.insert(0, str(Path(__file__).parents[1] / "src"))
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(ROOT / "src"))
 from forecast_pipeline import IntegratedForecastPipeline  # noqa: E402
+from forecast_pipeline import config as app_config  # noqa: E402
 
 
 def make_demo_data() -> pd.DataFrame:
@@ -32,7 +36,13 @@ def make_demo_data() -> pd.DataFrame:
     })
 
 
-if __name__ == "__main__":
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description="Run an offline smoke test for 15-minute forecasts")
+    app_config.add_config_arguments(parser)
+    parser.add_argument("--output", default=str(ROOT / "demo_week_ahead_forecast.csv"), help="输出预测 CSV 文件路径")
+    args = parser.parse_args(argv)
+    cfg = app_config.apply_cli_config(args)
+
     observations = make_demo_data()
     pipeline = IntegratedForecastPipeline().fit(observations)
     last_weather = observations.tail(1).set_index("timestamp")[list(("wind_speed_mps", "temperature_c", "solar_radiation_wm2"))]
@@ -41,6 +51,10 @@ if __name__ == "__main__":
     for column in last_weather.columns:
         future_weather[column] = float(last_weather.iloc[0][column])
     result = pipeline.predict("week_ahead", future_weather=future_weather)
-    output = Path(__file__).parents[1] / "demo_week_ahead_forecast.csv"
+    output = Path(args.output)
     result.to_csv(output)
-    print(f"wrote {len(result)} 15-minute rows to {output}")
+    print(f"[workspace={cfg.workspace} scene={cfg.scene}] wrote {len(result)} 15-minute rows to {output}")
+
+
+if __name__ == "__main__":
+    main()

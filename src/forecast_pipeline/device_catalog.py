@@ -9,17 +9,33 @@ import os
 import sqlite3
 from pathlib import Path
 
-DEFAULT_DEVICES_DB_PATH = Path(
-    os.environ.get(
-        "FORECAST_DEVICES_DB_PATH",
-        r"D:\codex\workspace\realtime\qinling\sqldb\model\devices.db",
-    )
-)
+from . import config as app_config
 
-DEFAULT_SAMP_DEFINE_CANDIDATES: tuple[Path, ...] = (
-    Path(r"D:\codex\workspace\realtime\qinling\sqldb\samp\samp_define.db"),
-    Path(r"D:\codex\workspace\samp\samp_define.db"),
-)
+
+def _resolve_default_paths(
+    cfg: app_config.RuntimeConfig | None = None,
+) -> tuple[Path, tuple[Path, ...]]:
+    """根据当前运行配置（未显式覆盖时兼容环境变量）解析设备库与 SAMP 候选路径。"""
+    active = cfg if cfg is not None else app_config.get_config()
+    if active.overridden:
+        devices_db = active.devices_db_path
+    else:
+        devices_db = Path(os.environ.get("FORECAST_DEVICES_DB_PATH", str(active.devices_db_path)))
+    return devices_db, active.samp_define_candidates
+
+
+DEFAULT_DEVICES_DB_PATH: Path
+DEFAULT_SAMP_DEFINE_CANDIDATES: tuple[Path, ...]
+
+
+def _sync_default_paths(cfg: app_config.RuntimeConfig | None = None) -> None:
+    """在运行时工作区或场景配置更新时同步设备库与 SAMP 默认路径。"""
+    global DEFAULT_DEVICES_DB_PATH, DEFAULT_SAMP_DEFINE_CANDIDATES
+    DEFAULT_DEVICES_DB_PATH, DEFAULT_SAMP_DEFINE_CANDIDATES = _resolve_default_paths(cfg)
+
+
+_sync_default_paths()
+app_config.register_config_listener(_sync_default_paths)
 
 
 def _read_rtdb_table(conn: sqlite3.Connection, table_name: str) -> list[dict[str, object]]:
@@ -73,7 +89,7 @@ def load_model_devices(
         return {
             "status": "missing",
             "db_path": str(target_path),
-            "model_name": "qinling",
+            "model_name": app_config.get_config().scene,
             "domain": domain or "all",
             "groups": [],
             "devices": [],
@@ -251,7 +267,7 @@ def load_model_devices(
     return {
         "status": "ok",
         "db_path": str(target_path),
-        "model_name": str(model_meta.get("name") or "qinling"),
+        "model_name": str(model_meta.get("name") or app_config.get_config().scene),
         "domain": domain or "all",
         "groups": groups,
         "devices": devices,
@@ -259,15 +275,16 @@ def load_model_devices(
 
 
 def resolve_samp_define_db_path(db_path: str | Path | None = None) -> Path | None:
-    """定位 SAMP 定义库（samp_define.db），优先环境变量与工作区标准路径。"""
+    """定位 SAMP 定义库（samp_define.db），优先显式路径、未覆盖时的环境变量及工作区候选路径。"""
     if db_path is not None:
         p = Path(db_path)
         return p if p.is_file() else None
-    env_path = os.environ.get("FORECAST_SAMP_DEFINE_DB")
-    if env_path:
-        p = Path(env_path)
-        if p.is_file():
-            return p
+    if not app_config.get_config().overridden:
+        env_path = os.environ.get("FORECAST_SAMP_DEFINE_DB")
+        if env_path:
+            p = Path(env_path)
+            if p.is_file():
+                return p
     for cand in DEFAULT_SAMP_DEFINE_CANDIDATES:
         if cand.is_file():
             return cand
@@ -308,9 +325,10 @@ def load_samp_points(db_path: str | Path | None = None) -> dict[str, object]:
                     })
         finally:
             conn.close()
+    fallback_path = DEFAULT_SAMP_DEFINE_CANDIDATES[0] if DEFAULT_SAMP_DEFINE_CANDIDATES else app_config.get_config().sqldb_dir / "samp" / "samp_define.db"
     return {
         "status": status,
-        "db_path": str(target) if target else str(DEFAULT_SAMP_DEFINE_CANDIDATES[1]),
+        "db_path": str(target) if target else str(fallback_path),
         "points": items,
     }
 

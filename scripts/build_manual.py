@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import argparse
 import base64
 import html
 import shutil
@@ -17,6 +18,11 @@ from datetime import datetime
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(ROOT / "src"))
+
+from forecast_pipeline import config as app_config  # noqa: E402
+
 DOCS_DIR = ROOT / "docs"
 ASSETS_DIR = DOCS_DIR / "manual_assets"
 HTML_OUT = DOCS_DIR / "software-manual.html"
@@ -1897,7 +1903,12 @@ def build_pdf(html_path: Path, pdf_path: Path) -> None:
         raise RuntimeError(f"PDF 生成失败: rc={proc.returncode}, stderr={proc.stderr}")
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="生成《南极考察站高比例新能源预测平台 · 软件说明书》HTML 与 PDF")
+    app_config.add_config_arguments(parser)
+    args = parser.parse_args(argv)
+    app_config.apply_cli_config(args)
+
     DOCS_DIR.mkdir(parents=True, exist_ok=True)
     html_text = build_html()
     HTML_OUT.write_text(html_text, encoding="utf-8")
