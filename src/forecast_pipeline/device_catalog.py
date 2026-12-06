@@ -89,7 +89,7 @@ def load_model_devices(
         return {
             "status": "missing",
             "db_path": str(target_path),
-            "model_name": app_config.get_config().scene,
+            "model_name": app_config.get_scene(),
             "domain": domain or "all",
             "groups": [],
             "devices": [],
@@ -267,7 +267,7 @@ def load_model_devices(
     return {
         "status": "ok",
         "db_path": str(target_path),
-        "model_name": str(model_meta.get("name") or app_config.get_config().scene),
+        "model_name": str(model_meta.get("name") or app_config.get_scene()),
         "domain": domain or "all",
         "groups": groups,
         "devices": devices,
@@ -325,7 +325,7 @@ def load_samp_points(db_path: str | Path | None = None) -> dict[str, object]:
                     })
         finally:
             conn.close()
-    fallback_path = DEFAULT_SAMP_DEFINE_CANDIDATES[0] if DEFAULT_SAMP_DEFINE_CANDIDATES else app_config.get_config().sqldb_dir / "samp" / "samp_define.db"
+    fallback_path = DEFAULT_SAMP_DEFINE_CANDIDATES[0] if DEFAULT_SAMP_DEFINE_CANDIDATES else app_config.get_sqldb_dir() / "samp" / "samp_define.db"
     return {
         "status": status,
         "db_path": str(target) if target else str(fallback_path),

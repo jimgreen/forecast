@@ -2927,7 +2927,11 @@ class Handler(BaseHTTPRequestHandler):
         body = self._read_raw_body() if method in {"POST", "PUT", "PATCH"} else b""
         req_headers = [(k, v) for k, v in self.headers.items()]
         client_addr = (str(self.client_address[0]), int(self.client_address[1])) if self.client_address else ("127.0.0.1", 0)
-        server_addr = (str(self.server.server_address[0]), int(self.server.server_address[1])) if self.server else ("127.0.0.1", 18765)
+        server_addr = (
+            (str(self.server.server_address[0]), int(self.server.server_address[1]))
+            if self.server
+            else (app_config.get_host(), app_config.get_port("web"))
+        )
         try:
             bridge = get_mcp_bridge()
             status, resp_headers, resp_body = bridge.handle_request(
@@ -3917,10 +3921,32 @@ def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="Run the local Forecast HMI")
     app_config.add_config_arguments(parser, service="web")
     args = parser.parse_args(argv)
-    cfg = app_config.apply_cli_config(args, service="web")
+    ephemeral_port = args.port == 0
+    if ephemeral_port:
+        cfg = app_config.configure(
+            workspace=getattr(args, "workspace", None),
+            runtime=getattr(args, "runtime", None),
+            scene=getattr(args, "scene", None),
+            host=getattr(args, "host", None),
+            port=None,
+            service="web",
+        )
+        bind_port = 0
+    else:
+        cfg = app_config.apply_cli_config(args, service="web")
+        bind_port = cfg.get_port("web")
     init_database()
-    web_port = cfg.get_port("web")
-    server = HighConcurrencyHTTPServer((cfg.host, web_port), Handler)
+    server = HighConcurrencyHTTPServer((cfg.host, bind_port), Handler)
+    web_port = int(server.server_address[1])
+    if ephemeral_port and web_port > 0:
+        cfg = app_config.configure(
+            workspace=getattr(args, "workspace", None),
+            runtime=getattr(args, "runtime", None),
+            scene=getattr(args, "scene", None),
+            host=getattr(args, "host", None),
+            port=web_port,
+            service="web",
+        )
     scheduler = SchedulerThread()
     scheduler.start()
     # 启动即预热官方 MCP Streamable HTTP 桥接器，消除首个 MCP 请求冷启动延迟

@@ -33,6 +33,53 @@
     return `${prefix}-${Date.now().toString(36)}-${rnd}`;
   }
 
+  /**
+   * 兼容局域网非 HTTPS 与原生 <dialog open> 顶层焦点隔离的安全剪贴板复制。
+   * 优先尝试 navigator.clipboard.writeText，失败或不可用时回退 textarea + execCommand('copy')。
+   */
+  function safeCopyText(text) {
+    const content = String(text ?? "");
+    const fallbackCopy = () => {
+      try {
+        const ta = document.createElement("textarea");
+        ta.value = content;
+        ta.setAttribute("readonly", "");
+        ta.style.position = "fixed";
+        ta.style.top = "-9999px";
+        ta.style.left = "-9999px";
+        ta.style.opacity = "0";
+        ta.style.pointerEvents = "none";
+        const openDialogs = document.querySelectorAll("dialog[open]");
+        const container = openDialogs.length > 0 ? openDialogs[openDialogs.length - 1] : (document.body || document.documentElement);
+        const prevActive = document.activeElement;
+        container.appendChild(ta);
+        ta.focus({ preventScroll: true });
+        ta.select();
+        ta.setSelectionRange(0, content.length);
+        let ok = false;
+        try {
+          ok = document.execCommand("copy");
+        } finally {
+          ta.remove();
+          if (prevActive && typeof prevActive.focus === "function") {
+            try { prevActive.focus({ preventScroll: true }); } catch (_) {}
+          }
+        }
+        return ok;
+      } catch (_) {
+        return false;
+      }
+    };
+
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === "function" && window.isSecureContext) {
+      return navigator.clipboard.writeText(content).then(
+        () => true,
+        () => fallbackCopy(),
+      );
+    }
+    return Promise.resolve(fallbackCopy());
+  }
+
   function loadClientId() {
     try {
       const saved = (localStorage.getItem(KEY_CLIENT) || "").trim();
@@ -927,11 +974,12 @@
     box.querySelectorAll("[data-copy-msg]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const m = aiState.messages[Number(btn.dataset.copyMsg)];
-        if (m && navigator.clipboard) {
-          navigator.clipboard.writeText(m.content || "").then(() => {
+        if (m) {
+          safeCopyText(m.content || "").then((ok) => {
+            if (!ok) return;
             btn.textContent = `✓ ${t("ai.copied")}`;
             setTimeout(() => { btn.textContent = t("ai.copy"); }, 1200);
-          }).catch(() => {});
+          });
         }
       });
     });
@@ -1436,11 +1484,12 @@
     dlg.querySelector("#aiSidebar")?.addEventListener("contextmenu", (ev) => openCtxMenu(ev, null));
 
     dlg.querySelector("#aiClientChip")?.addEventListener("click", (e) => {
-      navigator.clipboard?.writeText(aiState.clientId).then(() => {
-        const el = e.currentTarget;
+      const el = e.currentTarget;
+      safeCopyText(aiState.clientId).then((ok) => {
+        if (!ok || !el) return;
         el.textContent = `✓ ${aiState.clientId}`;
         setTimeout(() => { el.textContent = aiState.clientId; }, 1200);
-      }).catch(() => {});
+      });
     });
 
     dlg.querySelector("#aiResetBtn")?.addEventListener("click", async () => {

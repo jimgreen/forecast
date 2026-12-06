@@ -342,3 +342,143 @@ def test_serve_web_cli_respects_all_five_common_options(tmp_path: Path) -> None:
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait(timeout=5)
+
+
+def test_dynamic_getters_track_constants_and_env_when_not_overridden(monkeypatch, tmp_path: Path) -> None:
+    """未通过 configure() 锁定覆盖时，各 getter 动态读取最新模块常量与环境变量；锁定后保持覆盖值。"""
+    # 1) 动态修改模块常量（无需重新调用 configure）
+    custom_ws = tmp_path / "dyn_ws"
+    monkeypatch.setattr(config, "WORKSPACE", str(custom_ws))
+    monkeypatch.setattr(config, "RUNTIME", "simulation")
+    monkeypatch.setattr(config, "SCENE", "dyn_scene")
+    monkeypatch.setattr(config, "HOST", "0.0.0.0")
+    monkeypatch.setattr(config, "PORT", 19111)
+    monkeypatch.setattr(config, "PORTS", {"web": 19111, "mcp": 19112})
+
+    assert config.get_workspace() == custom_ws
+    assert config.get_runtime() == "simulation"
+    assert config.get_scene() == "dyn_scene"
+    assert config.get_host() == "0.0.0.0"
+    assert config.get_port() == 19111
+    assert config.get_port("web") == 19111
+    assert config.get_port("mcp") == 19112
+    assert config.get_ports() == {"web": 19111, "mcp": 19112}
+    assert config.get_scene_dir() == custom_ws / "simulation" / "dyn_scene"
+
+    # 2) 动态环境变量覆盖常量
+    env_ws = tmp_path / "env_dyn_ws"
+    monkeypatch.setenv("FORECAST_WORKSPACE", str(env_ws))
+    monkeypatch.setenv("FORECAST_RUNTIME", "realtime")
+    monkeypatch.setenv("FORECAST_SCENE", "env_scene")
+    monkeypatch.setenv("FORECAST_HOST", "127.0.0.2")
+    monkeypatch.setenv("FORECAST_PORT", "19221")
+    monkeypatch.setenv("FORECAST_MCP_PORT", "19222")
+
+    assert config.get_workspace() == env_ws
+    assert config.get_runtime() == "realtime"
+    assert config.get_scene() == "env_scene"
+    assert config.get_host() == "127.0.0.2"
+    assert config.get_port() == 19221
+    assert config.get_port("mcp") == 19222
+    assert config.get_ports()["mcp"] == 19222
+
+    # 3) 通过 configure() 锁定覆盖后，应保持覆盖值而非被环境变量改写
+    locked_ws = tmp_path / "locked_ws"
+    config.configure(workspace=locked_ws, runtime="locked_rt", scene="locked_sc", host="127.0.0.1", port=19333, service="mcp")
+    monkeypatch.setenv("FORECAST_SCENE", "should_not_override")
+    monkeypatch.setenv("FORECAST_HOST", "0.0.0.0")
+    monkeypatch.setenv("FORECAST_MCP_PORT", "19444")
+    assert config.get_workspace() == locked_ws
+    assert config.get_runtime() == "locked_rt"
+    assert config.get_scene() == "locked_sc"
+    assert config.get_host() == "127.0.0.1"
+    assert config.get_port("mcp") == 19333
+
+
+def test_mcp_factory_uses_config_defaults_and_preserves_port_zero(monkeypatch) -> None:
+    """验证 create_mcp_server 默认读取 config.py 且显式传入 port=0 时原样保留 0。"""
+    if importlib.util.find_spec("mcp") is None:
+        pytest.skip("当前 Python 环境未安装 mcp 依赖")
+    from forecast_pipeline.mcp_server import create_mcp_server
+
+    monkeypatch.setenv("FORECAST_HOST", "0.0.0.0")
+    monkeypatch.setenv("FORECAST_MCP_PORT", "19555")
+    srv_default = create_mcp_server(service=object())
+    try:
+        assert srv_default.settings.host == "0.0.0.0"
+        assert srv_default.settings.port == 19555
+    finally:
+        ex = getattr(srv_default, "_forecast_executor", None)
+        if ex is not None:
+            ex.shutdown(wait=False)
+
+    srv_zero = create_mcp_server(service=object(), host="127.0.0.1", port=0)
+    try:
+        assert srv_zero.settings.host == "127.0.0.1"
+        assert srv_zero.settings.port == 0
+    finally:
+        ex = getattr(srv_zero, "_forecast_executor", None)
+        if ex is not None:
+            ex.shutdown(wait=False)
+
+
+def test_serve_web_cli_supports_ephemeral_port_zero(tmp_path: Path) -> None:
+    """验证 serve_web.py 传入 --port 0 可绑定随机空闲端口而不抛 ValueError。"""
+    import re
+
+    ws = tmp_path / "ephemeral_ws"
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            "-u",
+            str(ROOT / "scripts" / "serve_web.py"),
+            "--workspace",
+            str(ws),
+            "--runtime",
+            "simulation",
+            "--scene",
+            "zero_port_scene",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "0",
+        ],
+        cwd=ROOT,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    try:
+        actual_port: int | None = None
+        deadline = time.time() + 25.0
+        assert proc.stdout is not None
+        while time.time() < deadline:
+            if proc.poll() is not None:
+                break
+            line = proc.stdout.readline()
+            if not line:
+                time.sleep(0.1)
+                continue
+            m = re.search(r"Forecast HMI:\s*http://127\.0\.0\.1:(\d+)/", line)
+            if m:
+                actual_port = int(m.group(1))
+                break
+
+        assert actual_port is not None and actual_port > 0, (
+            f"serve_web --port 0 启动失败: rc={proc.poll()}, stderr={proc.stderr.read() if proc.stderr else ''}"
+        )
+        with urllib.request.urlopen(f"http://127.0.0.1:{actual_port}/api/health", timeout=5) as resp:
+            assert resp.status == 200
+            health = json.loads(resp.read().decode("utf-8"))
+        assert health["port"] == actual_port
+        assert health["ports"]["web"] == actual_port
+        assert health["workspace"] == str(ws)
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=8)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5)

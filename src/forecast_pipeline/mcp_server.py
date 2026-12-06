@@ -164,8 +164,8 @@ def _strip_heavy_keys(obj: dict[str, Any], heavy_keys: tuple[str, ...]) -> dict[
 def create_mcp_server(
     service: Any | None = None,
     *,
-    host: str = "127.0.0.1",
-    port: int = 18766,
+    host: str | None = None,
+    port: int | None = None,
     stateless_http: bool = True,
     json_response: bool = True,
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = "WARNING",
@@ -174,12 +174,19 @@ def create_mcp_server(
 
     Args:
         service: 可选后端服务模块（测试或嵌入 serve_web 时可直接注入已有模块，默认懒加载）。
-        host: Streamable HTTP / SSE 监听主机，默认 127.0.0.1。
-        port: Streamable HTTP / SSE 监听端口，默认 18766。
+        host: Streamable HTTP / SSE 监听主机，未指定时从 config.get_host() 动态读取。
+        port: Streamable HTTP / SSE 监听端口，未指定时从 config.get_port("mcp") 动态读取；显式传入 0 原样保留以支持随机空闲端口。
         stateless_http: Streamable HTTP 是否启用无状态模式（默认 True，兼顾官方客户端与网关直连 POST /mcp）。
         json_response: Streamable HTTP 是否优先返回标准 JSON 响应（默认 True，官方 SDK 客户端与 curl 均原生支持）。
         log_level: 日志级别，默认 WARNING。
     """
+    resolved_host = app_config.get_host(host)
+    if port is None:
+        resolved_port = app_config.get_port("mcp")
+    elif isinstance(port, int) and not isinstance(port, bool) and port == 0:
+        resolved_port = 0
+    else:
+        resolved_port = app_config.get_port("mcp", override=port)
 
     def svc() -> Any:
         return service if service is not None else _load_default_service()
@@ -215,8 +222,8 @@ def create_mcp_server(
     mcp = FastMCP(
         name="antarctic-forecast-platform",
         instructions=SERVER_INSTRUCTIONS,
-        host=host,
-        port=port,
+        host=resolved_host,
+        port=resolved_port,
         log_level=log_level,
         streamable_http_path="/mcp",
         stateless_http=stateless_http,
@@ -1178,12 +1185,13 @@ class StreamableHTTPBridge:
         headers: list[tuple[str, str]],
         body: bytes,
         client: tuple[str, int] = ("127.0.0.1", 0),
-        server: tuple[str, int] = ("127.0.0.1", 18765),
+        server: tuple[str, int] | None = None,
         timeout: float = 120.0,
     ) -> tuple[int, list[tuple[str, str]], bytes]:
         """在后台事件循环中以完整 ASGI 规范执行一次 Streamable HTTP 请求。"""
         self.start()
         assert self._loop is not None
+        effective_server = server if server is not None else (app_config.get_host(), app_config.get_port("web"))
 
         scope = {
             "type": "http",
@@ -1196,7 +1204,7 @@ class StreamableHTTPBridge:
             "query_string": query_string.encode("utf-8"),
             "headers": [(k.lower().encode("latin-1"), v.encode("latin-1")) for k, v in headers],
             "client": client,
-            "server": server,
+            "server": effective_server,
         }
 
         async def _invoke() -> tuple[int, list[tuple[str, str]], bytes]:
@@ -1277,9 +1285,20 @@ def main(argv: list[str] | None = None) -> None:
         help="服务端日志级别（默认 WARNING）",
     )
     args = parser.parse_args(argv)
-    cfg = app_config.apply_cli_config(args, service="mcp")
+    if args.port == 0:
+        cfg = app_config.configure(
+            workspace=getattr(args, "workspace", None),
+            runtime=getattr(args, "runtime", None),
+            scene=getattr(args, "scene", None),
+            host=getattr(args, "host", None),
+            port=None,
+            service="mcp",
+        )
+        mcp_port = 0
+    else:
+        cfg = app_config.apply_cli_config(args, service="mcp")
+        mcp_port = cfg.get_port("mcp")
     mcp_host = cfg.host
-    mcp_port = cfg.get_port("mcp")
     _DEFAULT_SERVICE = None
 
     logging.basicConfig(
