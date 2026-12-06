@@ -38,9 +38,9 @@ UTC_FORMAT = "%Y-%m-%dT%H:%M:%S.%fZ"
 def _resolve_default_paths(
     cfg: app_config.RuntimeConfig | None = None,
 ) -> tuple[Path, Path, Path, Path, Path]:
-    """根据当前运行配置（未显式覆盖时兼容环境变量）解析三库默认路径。"""
+    """根据当前运行配置（未显式覆盖路径时兼容环境变量）解析三库默认路径。"""
     active = cfg if cfg is not None else app_config.get_config()
-    if active.overridden:
+    if active.path_overridden:
         db_dir = active.forecast_db_dir
         renewgen = active.renewgen_db_path
         load = active.load_db_path

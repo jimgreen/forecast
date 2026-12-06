@@ -1253,15 +1253,13 @@ def main(argv: list[str] | None = None) -> None:
     """命令行启动官方 MCP Server（默认推荐 Streamable HTTP，同时支持 /mcp 与 /api/mcp）。"""
     global _DEFAULT_SERVICE
     parser = argparse.ArgumentParser(description="南极考察站高比例新能源预测平台 · 官方 MCP Server")
-    app_config.add_config_arguments(parser)
+    app_config.add_config_arguments(parser, service="mcp")
     parser.add_argument(
         "--transport",
         choices=("streamable-http", "stdio", "sse"),
         default="streamable-http",
         help="MCP 传输协议（默认推荐 streamable-http，同时兼容 stdio 与 sse）",
     )
-    parser.add_argument("--host", default="127.0.0.1", help="Streamable HTTP / SSE 监听地址（默认 127.0.0.1）")
-    parser.add_argument("--port", type=int, default=18766, help="Streamable HTTP / SSE 监听端口（默认 18766）")
     parser.add_argument(
         "--stateful",
         action="store_true",
@@ -1279,7 +1277,9 @@ def main(argv: list[str] | None = None) -> None:
         help="服务端日志级别（默认 WARNING）",
     )
     args = parser.parse_args(argv)
-    app_config.apply_cli_config(args)
+    cfg = app_config.apply_cli_config(args, service="mcp")
+    mcp_host = cfg.host
+    mcp_port = cfg.get_port("mcp")
     _DEFAULT_SERVICE = None
 
     logging.basicConfig(
@@ -1289,15 +1289,15 @@ def main(argv: list[str] | None = None) -> None:
     )
 
     server = create_mcp_server(
-        host=args.host,
-        port=args.port,
+        host=mcp_host,
+        port=mcp_port,
         stateless_http=not args.stateful,
         json_response=not args.sse_response,
         log_level=args.log_level,
     )
     if args.transport == "streamable-http":
         app = build_streamable_http_app(server)
-        uvicorn.run(app, host=args.host, port=args.port, log_level=args.log_level.lower())
+        uvicorn.run(app, host=mcp_host, port=mcp_port, log_level=args.log_level.lower())
     else:
         server.run(transport=args.transport)
 

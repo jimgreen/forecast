@@ -2,7 +2,7 @@
 
 Examples:
     python scripts/train_model.py --point P001 --kind combined --horizon day_ahead
-    python scripts/train_model.py --workspace D:\\codex\\workspace\\realtime --scene qinling --point P001
+    python scripts/train_model.py --workspace D:\\codex\\workspace --runtime realtime --scene qinling --point P001
     python scripts/train_model.py --point P001 --kind energy --mode rolling --window-size 672
 """
 

@@ -3011,7 +3011,11 @@ class Handler(BaseHTTPRequestHandler):
                     {
                         **DB.health(),
                         "workspace": str(cfg.workspace),
+                        "runtime": cfg.runtime,
                         "scene": cfg.scene,
+                        "host": cfg.host,
+                        "port": cfg.get_port("web"),
+                        "ports": cfg.ports_dict,
                         "time": now_iso(),
                         "scheduler": "enabled",
                         "mcp": {
@@ -3911,20 +3915,19 @@ class HighConcurrencyHTTPServer(ThreadingHTTPServer):
 
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="Run the local Forecast HMI")
-    app_config.add_config_arguments(parser)
-    parser.add_argument("--host", default="127.0.0.1")
-    parser.add_argument("--port", type=int, default=18765)
+    app_config.add_config_arguments(parser, service="web")
     args = parser.parse_args(argv)
-    cfg = app_config.apply_cli_config(args)
+    cfg = app_config.apply_cli_config(args, service="web")
     init_database()
-    server = HighConcurrencyHTTPServer((args.host, args.port), Handler)
+    web_port = cfg.get_port("web")
+    server = HighConcurrencyHTTPServer((cfg.host, web_port), Handler)
     scheduler = SchedulerThread()
     scheduler.start()
     # 启动即预热官方 MCP Streamable HTTP 桥接器，消除首个 MCP 请求冷启动延迟
     threading.Thread(target=get_mcp_bridge, name="forecast-mcp-warmup", daemon=True).start()
-    print(f"Forecast Workspace: {cfg.workspace} | Scene: {cfg.scene}")
-    print(f"Forecast HMI: http://{args.host}:{args.port}/")
-    print(f"Forecast MCP (Streamable HTTP): http://{args.host}:{args.port}/mcp (alias: /api/mcp)")
+    print(f"Forecast Workspace: {cfg.workspace} | Runtime: {cfg.runtime} | Scene: {cfg.scene}")
+    print(f"Forecast HMI: http://{cfg.host}:{web_port}/")
+    print(f"Forecast MCP (Streamable HTTP): http://{cfg.host}:{web_port}/mcp (alias: /api/mcp)")
     try:
         server.serve_forever()
     except KeyboardInterrupt:

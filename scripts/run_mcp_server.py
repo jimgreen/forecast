@@ -2,7 +2,7 @@
 
 默认推荐 Streamable HTTP（同时开放 POST/GET/DELETE /mcp 与 /api/mcp）：
     python scripts/run_mcp_server.py --host 127.0.0.1 --port 18766
-    python scripts/run_mcp_server.py --workspace D:\\codex\\workspace\\realtime --scene qinling
+    python scripts/run_mcp_server.py --workspace D:\\codex\\workspace --runtime realtime --scene qinling
 
 也兼容本地 stdio 客户端：
     python scripts/run_mcp_server.py --transport stdio

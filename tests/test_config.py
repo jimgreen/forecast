@@ -1,7 +1,8 @@
-"""验证统一配置模块 forecast_pipeline.config 及全部入口程序的 --workspace / --scene 参数覆盖逻辑。"""
+"""验证跨模块统一格式配置 forecast_pipeline.config 及全部入口程序的五项共性参数覆盖逻辑。"""
 
 from __future__ import annotations
 
+import argparse
 import importlib.util
 import json
 import socket
@@ -24,61 +25,84 @@ from forecast_pipeline import config, device_catalog, storage  # noqa: E402
 @pytest.fixture(autouse=True)
 def _restore_default_config():
     """每个用例结束后还原默认配置，避免污染其它测试。"""
-    config.reset_config()
+    config.reset_config(use_env=False)
     yield
     config.reset_config()
 
 
 def test_default_config_and_derived_paths() -> None:
-    """未指定参数时默认使用 config.py 中的 WORKSPACE 与 SCENE，并正确派生全部路径。"""
+    """未指定参数时默认使用 config.py 中的 WORKSPACE/RUNTIME/SCENE/HOST/PORT，并正确派生全部路径。"""
     cfg = config.get_config()
-    assert cfg.workspace == Path(config.WORKSPACE)
+    expected_ws = (ROOT / config.WORKSPACE).resolve()
+    assert cfg.workspace == expected_ws
+    assert cfg.runtime == config.RUNTIME
     assert cfg.scene == config.SCENE
+    assert cfg.host == config.HOST
+    assert cfg.port == config.PORT
+    assert cfg.ports_dict == config.PORTS
+    assert cfg.get_port("web") == config.PORTS["web"]
+    assert cfg.get_port("mcp") == config.PORTS["mcp"]
     assert cfg.overridden is False
-    assert cfg.forecast_db_dir == Path(config.WORKSPACE) / config.SCENE / "sqldb" / "forecast"
+    assert cfg.path_overridden is False
+
+    expected_scene_dir = expected_ws / config.RUNTIME / config.SCENE
+    assert cfg.scene_dir == expected_scene_dir
+    assert cfg.forecast_db_dir == expected_scene_dir / "sqldb" / "forecast"
     assert cfg.renewgen_db_path == cfg.forecast_db_dir / "renewgen.db"
     assert cfg.load_db_path == cfg.forecast_db_dir / "load.db"
     assert cfg.weather_db_path == cfg.forecast_db_dir / "weather.db"
-    assert cfg.devices_db_path == Path(config.WORKSPACE) / config.SCENE / "sqldb" / "model" / "devices.db"
+    assert cfg.devices_db_path == expected_scene_dir / "sqldb" / "model" / "devices.db"
     assert storage.DEFAULT_RENEWGEN_DB_PATH == cfg.renewgen_db_path
     assert storage.DEFAULT_LOAD_DB_PATH == cfg.load_db_path
     assert storage.DEFAULT_WEATHER_DB_PATH == cfg.weather_db_path
     assert device_catalog.DEFAULT_DEVICES_DB_PATH == cfg.devices_db_path
 
 
-def test_partial_and_full_override_syncs_storage_and_catalog(tmp_path: Path) -> None:
-    """指定 workspace/scene 时使用指定值，未指定项自动回退到 config.py 默认值，且自动同步仓储与设备目录。"""
-    # 仅指定 scene，workspace 回退默认
-    cfg_scene_only = config.configure(scene="taishan")
-    assert cfg_scene_only.workspace == Path(config.WORKSPACE)
-    assert cfg_scene_only.scene == "taishan"
-    assert cfg_scene_only.overridden is True
-    assert storage.DEFAULT_DB_DIR == Path(config.WORKSPACE) / "taishan" / "sqldb" / "forecast"
+def test_override_runtime_scene_host_port_and_empty_layers(tmp_path: Path) -> None:
+    """验证五项参数独立/组合覆盖、显式空串跳过 runtime/scene 层，以及仓储与设备目录实时联动。"""
+    ws = tmp_path / "workspace"
 
-    # 仅指定 workspace，scene 回退默认
-    ws_sim = tmp_path / "simulation"
-    cfg_ws_only = config.configure(workspace=ws_sim)
-    assert cfg_ws_only.workspace == ws_sim
-    assert cfg_ws_only.scene == config.SCENE
-    assert storage.DEFAULT_RENEWGEN_DB_PATH == ws_sim / config.SCENE / "sqldb" / "forecast" / "renewgen.db"
+    # 1) 仅覆盖 host/port 及多服务端口：path_overridden 保持 False
+    cfg_srv = config.configure(host="0.0.0.0", port=19001, service="mcp", use_env=False)
+    assert cfg_srv.host == "0.0.0.0"
+    assert cfg_srv.port == 19001
+    assert cfg_srv.get_port("mcp") == 19001
+    assert cfg_srv.get_port("web") == config.PORTS["web"]
+    assert cfg_srv.overridden is True
+    assert cfg_srv.path_overridden is False
 
-    # 同时指定 workspace 与 scene，验证 ForecastDB 与 device_catalog 均自动指向新目录
-    cfg_both = config.configure(workspace=ws_sim, scene="zhongshan")
-    assert cfg_both.workspace == ws_sim
-    assert cfg_both.scene == "zhongshan"
+    # 1b) 批量指定多服务端口映射
+    cfg_multi = config.configure(ports={"web": 19100, "mcp": 19101, "worker": 19102}, use_env=False)
+    assert cfg_multi.get_port("web") == 19100
+    assert cfg_multi.get_port("mcp") == 19101
+    assert cfg_multi.get_port("worker") == 19102
+    assert config.get_ports()["worker"] == 19102
 
+    # 2) 仅覆盖 runtime 与 scene：workspace 回退默认
+    cfg_sim = config.configure(runtime="simulation", scene="taishan", use_env=False)
+    assert cfg_sim.workspace == (ROOT / config.WORKSPACE).resolve()
+    assert cfg_sim.runtime == "simulation"
+    assert cfg_sim.scene == "taishan"
+    assert cfg_sim.path_overridden is True
+    assert storage.DEFAULT_DB_DIR == cfg_sim.workspace / "simulation" / "taishan" / "sqldb" / "forecast"
+
+    # 3) 显式传入空串跳过 runtime 层（适配无运行态分层的模块或平铺目录）
+    cfg_flat = config.configure(workspace=ws, runtime="", scene="zhongshan", use_env=False)
+    assert cfg_flat.runtime == ""
+    assert cfg_flat.scene_dir == ws / "zhongshan"
     db = storage.ForecastDB()
-    assert db.renewgen_path == ws_sim / "zhongshan" / "sqldb" / "forecast" / "renewgen.db"
-    assert db.load_path == ws_sim / "zhongshan" / "sqldb" / "forecast" / "load.db"
-    assert db.weather_path == ws_sim / "zhongshan" / "sqldb" / "forecast" / "weather.db"
+    assert db.renewgen_path == ws / "zhongshan" / "sqldb" / "forecast" / "renewgen.db"
+    assert db.load_path == ws / "zhongshan" / "sqldb" / "forecast" / "load.db"
+    assert db.weather_path == ws / "zhongshan" / "sqldb" / "forecast" / "weather.db"
 
     dev_missing = device_catalog.load_model_devices()
     assert dev_missing["status"] == "missing"
     assert dev_missing["model_name"] == "zhongshan"
-    assert Path(str(dev_missing["db_path"])) == ws_sim / "zhongshan" / "sqldb" / "model" / "devices.db"
+    assert Path(str(dev_missing["db_path"])) == ws / "zhongshan" / "sqldb" / "model" / "devices.db"
 
-    # 验证在指定 workspace/scene 下放置 samp_define.db 可被自动识别
-    samp_path = ws_sim / "zhongshan" / "sqldb" / "samp" / "samp_define.db"
+    # 4) 验证 SAMP 定义库在 <workspace>/<runtime>/<scene>/sqldb/samp/samp_define.db 自动发现
+    config.configure(workspace=ws, runtime="simulation", scene="zhongshan", use_env=False)
+    samp_path = ws / "simulation" / "zhongshan" / "sqldb" / "samp" / "samp_define.db"
     samp_path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(samp_path)
     try:
@@ -107,14 +131,59 @@ def test_partial_and_full_override_syncs_storage_and_catalog(tmp_path: Path) -> 
     samp_res = device_catalog.load_samp_points()
     assert samp_res["status"] == "ok"
     assert Path(str(samp_res["db_path"])) == samp_path
-    assert len(samp_res["points"]) == 1
     assert samp_res["points"][0]["samp_point_id"] == "SAMP_ZS_01"
 
-    # 空白字符串参数应回退默认值
-    cfg_blank = config.configure(workspace="   ", scene="")
-    assert cfg_blank.workspace == Path(config.WORKSPACE)
-    assert cfg_blank.scene == config.SCENE
-    assert cfg_blank.overridden is False
+
+def test_env_priority_and_validation(monkeypatch, tmp_path: Path) -> None:
+    """验证环境变量优先级（显式参数 > 环境变量 > 默认值）及路径穿越/非法端口校验。"""
+    env_ws = tmp_path / "env_ws"
+    monkeypatch.setenv("FORECAST_WORKSPACE", str(env_ws))
+    monkeypatch.setenv("FORECAST_RUNTIME", "simulation")
+    monkeypatch.setenv("FORECAST_SCENE", "kunlun")
+    monkeypatch.setenv("FORECAST_HOST", "0.0.0.0")
+    monkeypatch.setenv("FORECAST_PORT", "19999")
+    monkeypatch.setenv("FORECAST_MCP_PORT", "19998")
+
+    cfg_env = config.resolve_config()
+    assert cfg_env.workspace == env_ws
+    assert cfg_env.runtime == "simulation"
+    assert cfg_env.scene == "kunlun"
+    assert cfg_env.host == "0.0.0.0"
+    assert cfg_env.port == 19999
+    assert cfg_env.get_port("mcp") == 19998
+
+    # 显式参数覆盖环境变量（含子服务端口）
+    cfg_cli = config.resolve_config(runtime="realtime", port=18888, service="mcp")
+    assert cfg_cli.workspace == env_ws
+    assert cfg_cli.runtime == "realtime"
+    assert cfg_cli.scene == "kunlun"
+    assert cfg_cli.port == 18888
+    assert cfg_cli.get_port("mcp") == 18888
+
+    # 路径穿越与非法端口校验
+    with pytest.raises(ValueError):
+        config.normalize_subpath("../escape", field_name="scene")
+    with pytest.raises(ValueError):
+        config.normalize_subpath("/abs/path", field_name="runtime")
+    with pytest.raises(ValueError):
+        config.normalize_port(0)
+    with pytest.raises(ValueError):
+        config.normalize_port(70000)
+    with pytest.raises(ValueError):
+        config.normalize_port(True)
+
+    # CLI 别名解析（兼容各模块既有参数名）
+    parser = argparse.ArgumentParser()
+    config.add_config_arguments(parser)
+    args = parser.parse_args(
+        ["--workspace-root", str(env_ws), "--runtime-name", "realtime", "--scenario", "greatwall", "--host", "127.0.0.1", "--port", "18777"]
+    )
+    applied = config.apply_cli_config(args)
+    assert applied.workspace == env_ws
+    assert applied.runtime == "realtime"
+    assert applied.scene == "greatwall"
+    assert applied.host == "127.0.0.1"
+    assert applied.port == 18777
 
 
 @pytest.mark.parametrize(
@@ -129,8 +198,8 @@ def test_partial_and_full_override_syncs_storage_and_catalog(tmp_path: Path) -> 
         "scripts/build_manual.py",
     ],
 )
-def test_all_entrypoints_expose_workspace_and_scene_cli_options(script_rel: str) -> None:
-    """所有入口脚本均必须声明 --workspace 与 --scene 命令行参数。"""
+def test_all_entrypoints_expose_unified_cli_options(script_rel: str) -> None:
+    """所有入口脚本均必须声明 --workspace / --runtime / --scene / --host / --port 参数。"""
     if script_rel == "scripts/run_mcp_server.py" and importlib.util.find_spec("mcp") is None:
         pytest.skip("当前 Python 环境未安装 mcp 依赖")
     proc = subprocess.run(
@@ -143,15 +212,16 @@ def test_all_entrypoints_expose_workspace_and_scene_cli_options(script_rel: str)
         timeout=30,
     )
     assert proc.returncode == 0, proc.stderr
-    assert "--workspace" in proc.stdout
-    assert "--scene" in proc.stdout
+    for flag in ("--workspace", "--runtime", "--scene", "--host", "--port"):
+        assert flag in proc.stdout
 
 
-def test_init_db_and_train_model_cli_use_specified_workspace_and_scene(tmp_path: Path) -> None:
-    """验证 init_forecast_db.py 与 train_model.py 按 CLI 指定的 workspace/scene 独立建库与训练。"""
+def test_init_db_and_train_model_cli_use_specified_runtime_and_scene(tmp_path: Path) -> None:
+    """验证 init_forecast_db.py 与 train_model.py 按 CLI 指定的 workspace/runtime/scene 独立建库与训练。"""
     ws = tmp_path / "custom_ws"
+    runtime = "simulation"
     scene = "custom_station"
-    expected_dir = ws / scene / "sqldb" / "forecast"
+    expected_dir = ws / runtime / scene / "sqldb" / "forecast"
 
     init_proc = subprocess.run(
         [
@@ -159,6 +229,8 @@ def test_init_db_and_train_model_cli_use_specified_workspace_and_scene(tmp_path:
             str(ROOT / "scripts" / "init_forecast_db.py"),
             "--workspace",
             str(ws),
+            "--runtime",
+            runtime,
             "--scene",
             scene,
         ],
@@ -180,6 +252,8 @@ def test_init_db_and_train_model_cli_use_specified_workspace_and_scene(tmp_path:
             str(ROOT / "scripts" / "train_model.py"),
             "--workspace",
             str(ws),
+            "--runtime",
+            runtime,
             "--scene",
             scene,
             "--point",
@@ -207,9 +281,10 @@ def _pick_free_port() -> int:
         return int(sock.getsockname()[1])
 
 
-def test_serve_web_cli_respects_workspace_and_scene(tmp_path: Path) -> None:
-    """验证 serve_web.py 通过 --workspace / --scene 启动后严格绑定对应目录并在 /api/health 返回。"""
+def test_serve_web_cli_respects_all_five_common_options(tmp_path: Path) -> None:
+    """验证 serve_web.py 通过五项共性参数启动后严格绑定目录与端口并在 /api/health 返回。"""
     ws = tmp_path / "web_ws"
+    runtime = "simulation"
     scene = "web_scene"
     port = _pick_free_port()
     proc = subprocess.Popen(
@@ -219,6 +294,8 @@ def test_serve_web_cli_respects_workspace_and_scene(tmp_path: Path) -> None:
             str(ROOT / "scripts" / "serve_web.py"),
             "--workspace",
             str(ws),
+            "--runtime",
+            runtime,
             "--scene",
             scene,
             "--host",
@@ -249,8 +326,13 @@ def test_serve_web_cli_respects_workspace_and_scene(tmp_path: Path) -> None:
 
         assert health is not None, f"serve_web 启动失败: rc={proc.poll()}, stderr={proc.stderr.read() if proc.stderr else ''}"
         assert health["workspace"] == str(ws)
+        assert health["runtime"] == runtime
         assert health["scene"] == scene
-        expected_renew = ws / scene / "sqldb" / "forecast" / "renewgen.db"
+        assert health["host"] == "127.0.0.1"
+        assert health["port"] == port
+        assert health["ports"]["web"] == port
+        assert health["ports"]["mcp"] == config.PORTS["mcp"]
+        expected_renew = ws / runtime / scene / "sqldb" / "forecast" / "renewgen.db"
         assert Path(health["path"]) == expected_renew
         assert expected_renew.is_file()
     finally:

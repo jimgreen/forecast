@@ -53,7 +53,7 @@ def main(argv: list[str] | None = None) -> None:
     result = pipeline.predict("week_ahead", future_weather=future_weather)
     output = Path(args.output)
     result.to_csv(output)
-    print(f"[workspace={cfg.workspace} scene={cfg.scene}] wrote {len(result)} 15-minute rows to {output}")
+    print(f"[workspace={cfg.workspace} runtime={cfg.runtime} scene={cfg.scene}] wrote {len(result)} 15-minute rows to {output}")
 
 
 if __name__ == "__main__":

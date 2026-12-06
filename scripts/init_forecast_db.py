@@ -2,7 +2,7 @@
 
 Usage:
     python scripts/init_forecast_db.py
-    python scripts/init_forecast_db.py --workspace D:\\codex\\workspace\\realtime --scene qinling
+    python scripts/init_forecast_db.py --workspace D:\\codex\\workspace --runtime realtime --scene qinling
     python scripts/init_forecast_db.py --reset
     python scripts/init_forecast_db.py --renewgen-db ... --load-db ... --weather-db ...
 """
@@ -55,7 +55,7 @@ def main(argv: list[str] | None = None) -> None:
     db.initialize()
     db.seed_defaults()
     rows = seed_from_demo_csv(db, ROOT / "demo_week_ahead_forecast.csv")
-    print(f"workspace={cfg.workspace} scene={cfg.scene}")
+    print(f"workspace={cfg.workspace} runtime={cfg.runtime} scene={cfg.scene}")
     print("initialized databases:", {k: str(v) for k, v in db.db_paths.items()})
     print(f"seeded forecast rows: {rows}")
     print(db.health())

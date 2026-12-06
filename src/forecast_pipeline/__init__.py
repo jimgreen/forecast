@@ -5,13 +5,14 @@ from __future__ import annotations
 from typing import Any
 
 from . import config
-from .config import RuntimeConfig, configure, get_config
+from .config import BaseRuntimeConfig, RuntimeConfig, configure, get_config
 from .pipeline import IntegratedForecastPipeline
 from .providers import OpenMeteoProvider
 from .storage import ForecastDB, seed_from_demo_csv
 
 __all__ = [
     "config",
+    "BaseRuntimeConfig",
     "RuntimeConfig",
     "configure",
     "get_config",

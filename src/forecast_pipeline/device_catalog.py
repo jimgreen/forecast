@@ -15,9 +15,9 @@ from . import config as app_config
 def _resolve_default_paths(
     cfg: app_config.RuntimeConfig | None = None,
 ) -> tuple[Path, tuple[Path, ...]]:
-    """根据当前运行配置（未显式覆盖时兼容环境变量）解析设备库与 SAMP 候选路径。"""
+    """根据当前运行配置（未显式覆盖路径时兼容环境变量）解析设备库与 SAMP 候选路径。"""
     active = cfg if cfg is not None else app_config.get_config()
-    if active.overridden:
+    if active.path_overridden:
         devices_db = active.devices_db_path
     else:
         devices_db = Path(os.environ.get("FORECAST_DEVICES_DB_PATH", str(active.devices_db_path)))
@@ -279,7 +279,7 @@ def resolve_samp_define_db_path(db_path: str | Path | None = None) -> Path | Non
     if db_path is not None:
         p = Path(db_path)
         return p if p.is_file() else None
-    if not app_config.get_config().overridden:
+    if not app_config.get_config().path_overridden:
         env_path = os.environ.get("FORECAST_SAMP_DEFINE_DB")
         if env_path:
             p = Path(env_path)
