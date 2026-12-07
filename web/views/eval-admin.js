@@ -975,6 +975,7 @@
                 <option value="success">仅成功</option>
                 <option value="failed">仅失败</option>
               </select>
+              <a class="btn" href="/runtime-logs" target="_blank" rel="noopener" title="按天运行日志文件 (.log)">运行日志 (.log)</a>
               <button type="button" class="btn btn-primary" id="logExportBtn">${esc(t("action.exportCsv"))}</button>
             </div>
           </div>
@@ -1059,7 +1060,7 @@
       const tbody = document.getElementById("logTbody");
       const list = getFilteredList(activeTab);
       if (activeTab === "runs") {
-        thead.innerHTML = `<tr><th>运行编号</th><th>点位</th><th>周期</th><th>域 / 类型</th><th>使用模型</th><th>触发</th><th>开始时间</th><th class="num">写入</th><th>状态</th><th>操作</th></tr>`;
+        thead.innerHTML = `<tr><th>运行编号</th><th>点位</th><th>周期</th><th>域 / 类型</th><th>使用模型</th><th>触发</th><th>开始时间</th><th class="num">写入</th><th>状态</th><th>错误信息</th><th>操作</th></tr>`;
         tbody.innerHTML = list.map((r) => {
           const d = domainOfRecord(r, "forecast_kind");
           const modelCell = r.model_id
@@ -1075,15 +1076,16 @@
             <td class="num">${U().fmtTs(r.started_at)}</td>
             <td class="num">${r.rows_written ?? 0}</td>
             <td>${U().statusPill(r.status)}</td>
+            <td class="mono" style="max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(r.error_message || "")}">${esc(r.error_message || "—")}</td>
             <td>
               <button type="button" class="btn-link" data-log-watch="${esc(r.point_id)}">监视</button>
               ${r.status === "failed" ? `<button type="button" class="btn-link" data-log-retry="${esc(r.run_id)}">重试</button>` : ""}
             </td>
           </tr>`;
-        }).join("") || `<tr><td colspan="10" class="empty-cell">${esc(t("empty.noData"))}</td></tr>`;
+        }).join("") || `<tr><td colspan="11" class="empty-cell">${esc(t("empty.noData"))}</td></tr>`;
       } else if (activeTab === "train") {
-        thead.innerHTML = `<tr><th>训练编号</th><th>点位</th><th>域</th><th>产出模型</th><th>周期</th><th>模式</th><th class="num">样本数</th><th>开始时间</th><th>状态</th></tr>`;
-        tbody.innerHTML = list.map((r) => `<tr>
+        thead.innerHTML = `<tr><th>训练编号</th><th>点位</th><th>域</th><th>产出模型</th><th>周期</th><th>模式</th><th class="num">样本数</th><th>开始时间</th><th>状态</th><th>错误信息</th></tr>`;
+        tbody.innerHTML = list.map((r) => `<tr title="${esc(r.error_message || "")}">
           <td class="num">${esc(r.training_id)}</td>
           <td>${esc(state.pointName(r.point_id))}</td>
           <td>${domainPill(domainOfRecord(r, "target_kind"))}</td>
@@ -1093,7 +1095,8 @@
           <td class="num">${r.sample_count ?? 0}</td>
           <td class="num">${U().fmtTs(r.started_at)}</td>
           <td>${U().statusPill(r.status)}</td>
-        </tr>`).join("") || `<tr><td colspan="9" class="empty-cell">${esc(t("empty.noData"))}</td></tr>`;
+          <td class="mono" style="max-width:240px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(r.error_message || "")}">${esc(r.error_message || "—")}</td>
+        </tr>`).join("") || `<tr><td colspan="10" class="empty-cell">${esc(t("empty.noData"))}</td></tr>`;
       } else if (activeTab === "updates") {
         const stratName = (sid) => STRATEGIES.find((s) => s.id === sid)?.name || sid || "—";
         const seasonLabel = (ph) => (ph === "polar_day" ? "极昼" : ph === "polar_night" ? "极夜" : ph === "transition" ? "过渡季" : "—");

@@ -482,8 +482,13 @@ class _PureNumpyGBDTRegressor:
             self.trees = [self._convert_lgbm_node(t["tree_structure"]) for t in dump.get("tree_info", [])]
             self.engine = "lightgbm"
             return self
-        except Exception:
+        except ImportError:
             pass
+        except Exception as exc:
+            from .runtime_log import get_runtime_logger
+            rlog = get_runtime_logger()
+            if rlog is not None:
+                rlog.log_throttled("model:lightgbm_fallback", "WARNING", "model", "lightgbm_fit_failed", "LightGBM 训练失败，已降级为纯 NumPy GBDT", cooldown_sec=300.0, exc=exc)
 
         # 纯 numpy 零依赖梯度提升回归树
         self.engine = "numpy_gbdt"

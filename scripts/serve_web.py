@@ -80,7 +80,19 @@ def init_database(db: ForecastDB | None = None) -> ForecastDB:
     DB.seed_defaults()
     seed_from_demo_csv(DB, DATA)
     seed_multi_source_nwp_forecasts(DB, DATA)
+    _ensure_runtime_logger()
     return DB
+
+
+def _ensure_runtime_logger():
+    """初始化并返回按天存储、默认 90 天清理的 Forecast 运行日志器。"""
+    from forecast_pipeline.runtime_log import configure_runtime_logger, get_runtime_logger
+    db_path = getattr(DB, "renewgen_path", None) or getattr(DB, "db_path", None)
+    log_dir = (Path(str(db_path)).resolve().parent / "logs") if db_path else (ROOT / "logs")
+    cur = get_runtime_logger()
+    if cur is not None and cur.log_dir == log_dir.resolve():
+        return cur
+    return configure_runtime_logger(log_dir, module="forecast", env_prefix="FORECAST")
 
 TRIGGERS = {"manual", "scheduled", "api", "seed"}
 SPA_PREFIXES = ("/screen", "/dashboard", "/home", "/system", "/data-sources", "/points", "/training", "/launch", "/realtime-monitor", "/stats", "/evaluation", "/settings", "/logs", "/week-ahead", "/day-ahead", "/intraday")
@@ -1271,9 +1283,29 @@ def nwp_weather_frame(point_id: str, horizon: str, future_index: pd.DatetimeInde
             api_keys={str(k): str(v) for k, v in api_keys.items() if v},
             timeout=5,
         )
-        provider_frame, per_source_frames, _ = multi.fetch_multi("forecast", future_index[0], future_index[-1])
+        provider_frame, per_source_frames, nwp_errors = multi.fetch_multi("forecast", future_index[0], future_index[-1])
+        if nwp_errors:
+            rlog = _ensure_runtime_logger()
+            for sid, err_msg in nwp_errors.items():
+                is_missing_key = "api_key" in str(err_msg).lower() or "not configured" in str(err_msg).lower()
+                rlog.log_throttled(
+                    f"nwp:fetch:{sid}:{point_id}" if not is_missing_key else f"nwp:key:{sid}",
+                    "INFO" if is_missing_key else "WARNING",
+                    "nwp",
+                    "source_fetch_failed",
+                    f"NWP 气象源 {sid} 拉取失败（点位 {point_id}）：{err_msg}",
+                    cooldown_sec=21600.0 if is_missing_key else 300.0,
+                )
 
     if provider_frame.empty:
+        _ensure_runtime_logger().log_throttled(
+            f"nwp:fallback:{point_id}:{horizon}",
+            "WARNING",
+            "nwp",
+            "nwp_all_sources_fallback",
+            f"点位 {point_id}（{horizon}）所有在线 NWP 源为空，已降级使用历史周期映射或模板数据",
+            cooldown_sec=300.0,
+        )
         # 优先取库内该点（或 P008）最新具有真实物理波动的 NWP 序列按 15min 槽位相位映射，杜绝退化成平坦死直线
         hist_nwp = _load_point_nwp_frame(point_id, limit=2000)
         if hist_nwp.empty and point_id != "P008":
@@ -1311,6 +1343,15 @@ def nwp_weather_frame(point_id: str, horizon: str, future_index: pd.DatetimeInde
         if rows:
             DB.save_nwp_forecasts(rows)
     except Exception as exc:
+        _ensure_runtime_logger().log_throttled(
+            f"nwp:cache_write:{point_id}",
+            "WARNING",
+            "nwp",
+            "nwp_cache_write_failed",
+            f"NWP 预测缓存回写失败（点位 {point_id}）",
+            cooldown_sec=120.0,
+            exc=exc,
+        )
         print(f"[nwp] cache write failed for {point_id}: {exc}")
     return provider_frame
 
@@ -2337,11 +2378,30 @@ def resolve_model_artifact_for_run(
         return None, None
     apath = Path(str(record.get("artifact_path") or ""))
     if not apath.is_file():
+        _ensure_runtime_logger().log_throttled(
+            f"model:missing:{record.get('model_id')}",
+            "WARNING",
+            "model",
+            "artifact_missing",
+            f"生效模型权重文件不存在，已降级在线兜底：{apath}",
+            cooldown_sec=300.0,
+            details={"point_id": point_id, "horizon": horizon, "model_id": record.get("model_id")},
+        )
         return None, None
     try:
         artifact = json.loads(apath.read_text(encoding="utf-8"))
         return record, artifact
-    except Exception:
+    except Exception as exc:
+        _ensure_runtime_logger().log_throttled(
+            f"model:corrupt:{record.get('model_id')}",
+            "WARNING",
+            "model",
+            "artifact_load_failed",
+            f"生效模型权重反序列化失败，已降级在线兜底：{apath}",
+            cooldown_sec=300.0,
+            details={"point_id": point_id, "horizon": horizon, "model_id": record.get("model_id")},
+            exc=exc,
+        )
         return None, None
 
 
@@ -2524,6 +2584,13 @@ def execute_run(
         }
     except Exception as exc:
         DB.finish_run(run_id, "failed", 0, str(exc))
+        _ensure_runtime_logger().log(
+            "ERROR",
+            "forecast",
+            "execute_run_failed",
+            f"预测任务执行失败 run_id={run_id} point_id={point_id} kind={kind} horizon={horizon}",
+            exc=exc,
+        )
         raise
 
 
@@ -2540,16 +2607,38 @@ def run_schedule(schedule: dict[str, object]) -> list[str]:
             targets.append((str(obj["point_id"]), str(obj["object_id"])))
     if not targets:
         targets = [(str(point_id), str(point_id)) for point_id in schedule.get("point_ids", [])]
+    failed_cnt = 0
     for point_id, object_id in targets:
         # 域隔离守卫：纯气象站（domain='weather'）严禁走 combined/energy 功率分支，始终按 weather 调度
         pt_rec = point_record(point_id)
         eff_kind = "weather" if (pt_rec and pt_rec.get("domain") == "weather") else str(schedule["forecast_kind"])
         run_id = new_id("FC")
         DB.create_run(run_id, point_id, eff_kind, schedule["horizon"], "scheduled", object_id=object_id)
-        execute_run(run_id, point_id, eff_kind, schedule["horizon"])
-        run_ids.append(run_id)
-    if run_ids:
-        DB.mark_schedule_run(schedule["schedule_id"], run_ids[-1], next_schedule_at(schedule))
+        try:
+            execute_run(run_id, point_id, eff_kind, schedule["horizon"])
+            run_ids.append(run_id)
+        except Exception as exc:
+            failed_cnt += 1
+            _ensure_runtime_logger().log_throttled(
+                f"schedule:point:{schedule.get('schedule_id')}:{point_id}",
+                "ERROR",
+                "scheduler",
+                "schedule_point_failed",
+                f"定时计划 {schedule.get('schedule_id')} 点位 {point_id} 预测失败（已隔离继续后续点位）",
+                cooldown_sec=300.0,
+                exc=exc,
+            )
+    # 无论部分或全部点位是否失败，均推进 next_run_at，避免 15s 调度循环死循环重复触发
+    if targets:
+        last_run_id = run_ids[-1] if run_ids else str(schedule.get("last_run_id") or "")
+        DB.mark_schedule_run(schedule["schedule_id"], last_run_id, next_schedule_at(schedule))
+    if failed_cnt > 0:
+        _ensure_runtime_logger().log(
+            "WARNING",
+            "scheduler",
+            "schedule_partial_failed",
+            f"定时计划 {schedule.get('schedule_id')} 完成：成功 {len(run_ids)} / 失败 {failed_cnt}",
+        )
     return run_ids
 
 
@@ -2650,7 +2739,13 @@ def _load_point_quantile_map(point_id: str, horizon: str) -> dict[str, dict[str,
         for m in models:
             if m.get("status") != "active":
                 continue
-            art = load_model_artifact(m)
+            apath_raw = str(m.get("artifact_path") or "").strip()
+            if not apath_raw:
+                continue
+            apath = Path(apath_raw)
+            if not apath.is_file():
+                continue
+            art = json.loads(apath.read_text(encoding="utf-8"))
             if not isinstance(art, dict):
                 continue
             rq = art.get("residual_quantiles")
@@ -2658,8 +2753,16 @@ def _load_point_quantile_map(point_id: str, horizon: str) -> dict[str, dict[str,
                 for k, v in rq.items():
                     if k not in qmap and isinstance(v, dict):
                         qmap[str(k)] = dict(v)
-    except Exception:
-        pass
+    except Exception as exc:
+        _ensure_runtime_logger().log_throttled(
+            f"quantile_map:{point_id}:{horizon}",
+            "WARNING",
+            "model",
+            "quantile_map_load_failed",
+            f"读取点位 {point_id}（{horizon}）模型残差分位表失败，已回退默认区间",
+            cooldown_sec=300.0,
+            exc=exc,
+        )
     return qmap
 
 
@@ -2804,6 +2907,13 @@ def _run_auto_rolling_updates_locked(
             })
         except Exception as exc:
             failed_cnt += 1
+            _ensure_runtime_logger().log(
+                "ERROR",
+                "rolling_update",
+                "auto_rolling_failed",
+                f"自动滚动更新失败 point_id={pid} domain={m_domain} horizon={m_horizon} strategy={strat}",
+                exc=exc,
+            )
             items.append({
                 "point_id": pid,
                 "domain": m_domain,
@@ -2862,6 +2972,15 @@ class SchedulerThread(threading.Thread):
                         if is_due:
                             run_auto_rolling_updates(force=False)
             except Exception as exc:
+                _ensure_runtime_logger().log_throttled(
+                    "scheduler:loop_error",
+                    "ERROR",
+                    "scheduler",
+                    "scheduler_loop_error",
+                    "Forecast 后台定时调度主循环异常",
+                    cooldown_sec=300.0,
+                    exc=exc,
+                )
                 print(f"[scheduler] {exc}")
 
 
@@ -3380,6 +3499,59 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError("start must be before end")
                 rows = DB.list_energy_measurements(query.get("point_id", [None])[0], query.get("limit", [96])[0], start_utc, end_utc)
                 self.json_response({"measurements": rows, "count": len(rows), "start_utc": start_utc, "end_utc": end_utc})
+            elif parsed.path in {"/runtime-logs", "/runtime-logs.html"}:
+                from forecast_pipeline.runtime_log import render_runtime_log_viewer_html
+                body = render_runtime_log_viewer_html(
+                    module_title="Forecast 运行日志文件 (.log)",
+                    api_prefix="/api/runtime-logs",
+                    back_url="/logs",
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            elif parsed.path == "/api/runtime-logs/files":
+                rlog = _ensure_runtime_logger()
+                self.json_response(rlog.list_files(
+                    date_str=query.get("date", [""])[0],
+                    name_filter=query.get("name", [""])[0],
+                ))
+            elif parsed.path == "/api/runtime-logs/read":
+                rlog = _ensure_runtime_logger()
+                try:
+                    lim = int(query.get("limit", ["500"])[0] or 500)
+                except (TypeError, ValueError):
+                    lim = 500
+                try:
+                    self.json_response(rlog.read_logs(
+                        file_name=query.get("file", [""])[0],
+                        date_str=query.get("date", [""])[0],
+                        name_filter=query.get("name", [""])[0],
+                        level=query.get("level", [""])[0],
+                        log_type=query.get("type", [""])[0],
+                        keyword=query.get("keyword", [""])[0],
+                        limit=lim,
+                        order=query.get("order", ["desc"])[0],
+                    ))
+                except FileNotFoundError as exc:
+                    self.json_response({"error": str(exc)}, 404)
+            elif parsed.path == "/api/runtime-logs/download":
+                rlog = _ensure_runtime_logger()
+                try:
+                    fpath = rlog.resolve_file_path(query.get("file", [""])[0])
+                    data = fpath.read_bytes()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/plain; charset=utf-8")
+                    self.send_header("Content-Disposition", f'attachment; filename="{fpath.name}"')
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                except FileNotFoundError as exc:
+                    self.json_response({"error": str(exc)}, 404)
+            elif parsed.path == "/api/runtime-logs/config":
+                self.json_response(_ensure_runtime_logger().get_config())
             elif parsed.path == "/api/curtailment-events":
                 self.json_response({"events": DB.list_curtailment_events(query.get("point_id", [None])[0], query.get("limit", [100])[0])})
             else:
@@ -3387,6 +3559,25 @@ class Handler(BaseHTTPRequestHandler):
         except (ValueError, KeyError) as exc:
             self.json_response({"error": str(exc)}, 400)
         except Exception as exc:
+            _ensure_runtime_logger().log_throttled(f"http:get:{parsed.path}", "ERROR", "http", "get_500", f"GET {parsed.path} 内部异常", cooldown_sec=15.0, exc=exc)
+            self.json_response({"error": str(exc)}, 500)
+
+    def do_PUT(self) -> None:  # noqa: N802
+        parsed = urllib.parse.urlparse(self.path)
+        payload = self.read_json()
+        if payload is None:
+            return
+        try:
+            if parsed.path == "/api/runtime-logs/config":
+                if "retention_days" not in payload:
+                    raise ValueError("缺少 retention_days 参数")
+                self.json_response(_ensure_runtime_logger().set_retention_days(payload["retention_days"]))
+                return
+            self.json_response({"error": "not found"}, 404)
+        except (ValueError, KeyError) as exc:
+            self.json_response({"error": str(exc)}, 400)
+        except Exception as exc:
+            _ensure_runtime_logger().log_throttled(f"http:put:{parsed.path}", "ERROR", "http", "put_500", f"PUT {parsed.path} 内部异常", cooldown_sec=15.0, exc=exc)
             self.json_response({"error": str(exc)}, 500)
 
     def do_POST(self) -> None:  # noqa: N802
@@ -3770,11 +3961,14 @@ class Handler(BaseHTTPRequestHandler):
                     self.json_response({"status": "saved", "db": db_key, "table": table_name, "rows_written": written})
                 else:
                     raise ValueError(f"unsupported rtdb action: {action}")
+            elif parsed.path == "/api/runtime-logs/cleanup":
+                self.json_response(_ensure_runtime_logger().cleanup_expired(force=True))
             else:
                 self.json_response({"error": "not found"}, 404)
         except (ValueError, KeyError) as exc:
             self.json_response({"error": str(exc)}, 400)
         except Exception as exc:
+            _ensure_runtime_logger().log_throttled(f"http:post:{parsed.path}", "ERROR", "http", "post_500", f"POST {parsed.path} 内部异常", cooldown_sec=15.0, exc=exc)
             self.json_response({"error": str(exc)}, 500)
 
     def do_DELETE(self) -> None:  # noqa: N802
@@ -3825,6 +4019,7 @@ class Handler(BaseHTTPRequestHandler):
         except (ValueError, KeyError) as exc:
             self.json_response({"error": str(exc)}, 400)
         except Exception as exc:
+            _ensure_runtime_logger().log_throttled(f"http:delete:{parsed.path}", "ERROR", "http", "delete_500", f"DELETE {parsed.path} 内部异常", cooldown_sec=15.0, exc=exc)
             self.json_response({"error": str(exc)}, 500)
 
     def serve_manual_file(self, fmt: str, *, download: bool = False) -> None:
