@@ -16,6 +16,7 @@ import json
 import os
 import sqlite3
 import threading
+import time
 import weakref
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -97,6 +98,33 @@ def _float_or_none(value: object) -> float | None:
         return float(value)
     except (TypeError, ValueError):
         return None
+
+
+def _is_sqlite_busy_error(exc: BaseException) -> bool:
+    """判断异常是否为 SQLite 并发锁冲突（SQLITE_BUSY / database is locked）。"""
+    if not isinstance(exc, sqlite3.OperationalError):
+        return False
+    msg = str(exc).lower()
+    return ("locked" in msg) or ("busy" in msg)
+
+
+def _run_sqlite_write_with_retry(
+    fn,
+    *,
+    max_attempts: int = 6,
+    base_delay: float = 0.05,
+    max_delay: float = 0.5,
+):
+    """对 SQLite 写事务执行轻量指数退避重试，缓解跨进程瞬时 SQLITE_BUSY / locked。"""
+    delay = base_delay
+    for attempt in range(max(1, int(max_attempts))):
+        try:
+            return fn()
+        except sqlite3.OperationalError as exc:
+            if not _is_sqlite_busy_error(exc) or attempt + 1 >= max_attempts:
+                raise
+            time.sleep(min(delay, max_delay))
+            delay = min(delay * 2.0, max_delay)
 
 
 # ==================== 1. 新能源预测数据库（renewgen.db） ====================
@@ -559,18 +587,23 @@ class ForecastDB:
         rtdb_chn_name: str,
     ) -> None:
         db_path.parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(db_path, timeout=30)
-        conn.row_factory = sqlite3.Row
-        try:
-            conn.execute("PRAGMA foreign_keys = ON")
-            conn.execute("PRAGMA busy_timeout = 30000")
-            conn.executescript(schema_sql)
-            conn.execute("PRAGMA journal_mode = WAL")
-            conn.execute("PRAGMA synchronous = NORMAL")
-            with conn:
-                ensure_rtdb_catalog(conn, rtdb_eng_name, rtdb_chn_name)
-        finally:
-            conn.close()
+
+        def _do_init() -> None:
+            conn = sqlite3.connect(db_path, timeout=30)
+            conn.row_factory = sqlite3.Row
+            try:
+                conn.execute("PRAGMA foreign_keys = ON")
+                conn.execute("PRAGMA busy_timeout = 30000")
+                conn.executescript(schema_sql)
+                conn.execute("PRAGMA journal_mode = WAL")
+                conn.execute("PRAGMA synchronous = NORMAL")
+                with conn:
+                    conn.execute("BEGIN IMMEDIATE")
+                    ensure_rtdb_catalog(conn, rtdb_eng_name, rtdb_chn_name)
+            finally:
+                conn.close()
+
+        _run_sqlite_write_with_retry(_do_init)
 
     def _ensure_attached(self, conn: sqlite3.Connection) -> None:
         self.load_path.parent.mkdir(parents=True, exist_ok=True)
@@ -601,7 +634,7 @@ class ForecastDB:
             self._local.depth = 0
 
     @contextmanager
-    def connection(self) -> Iterator[sqlite3.Connection]:
+    def connection(self, *, write: bool = False) -> Iterator[sqlite3.Connection]:
         conn: sqlite3.Connection | None = getattr(self._local, "conn", None)
         depth: int = getattr(self._local, "depth", 0)
         if conn is not None:
@@ -620,6 +653,9 @@ class ForecastDB:
             conn = self._open_attached_connection()
             self._local.conn = conn
             depth = 0
+        if write and depth == 0 and not conn.in_transaction:
+            # 写事务显式使用 BEGIN IMMEDIATE，避免 DEFERRED 读升写绕过 busy_timeout 瞬间撞锁
+            _run_sqlite_write_with_retry(lambda: conn.execute("BEGIN IMMEDIATE"))
         self._local.depth = depth + 1
         try:
             yield conn
@@ -635,44 +671,70 @@ class ForecastDB:
         finally:
             self._local.depth = max(0, getattr(self._local, "depth", 1) - 1)
 
+    def _run_write(self, fn):
+        """在 BEGIN IMMEDIATE 写事务内执行操作，遇到跨库/跨进程 SQLITE_BUSY 自动回滚并退避重试。"""
+        def _attempt():
+            with self.connection(write=True) as conn:
+                return fn(conn)
+
+        return _run_sqlite_write_with_retry(_attempt)
+
     def initialize(self) -> None:
         """初始化三大专业 SQLite3 数据库，执行兼容列迁移，并同步各自 RTDB Native 目录。"""
         self._init_single_db(self.renewgen_path, RENEWGEN_SCHEMA_SQL, "renewgen", "新能源预测数据库")
         self._init_single_db(self.load_path, LOAD_SCHEMA_SQL, "load", "负荷预测数据库")
         self._init_single_db(self.weather_path, WEATHER_SCHEMA_SQL, "weather", "气象预测数据库")
         # 兼容升级既有 renewgen.db：补齐预测点关联设备/SAMP 列及预测运行使用模型追溯列，并同步刷新 RTDB 目录
-        migrated = False
-        conn_rg = sqlite3.connect(self.renewgen_path, timeout=30)
-        try:
-            pt_cols = {row[1] for row in conn_rg.execute("PRAGMA table_info(forecast_points)").fetchall()}
-            if "device_ids_json" not in pt_cols:
-                conn_rg.execute("ALTER TABLE forecast_points ADD COLUMN device_ids_json TEXT NOT NULL DEFAULT '[]'")
-                migrated = True
-            if "samp_point_id" not in pt_cols:
-                conn_rg.execute("ALTER TABLE forecast_points ADD COLUMN samp_point_id TEXT NOT NULL DEFAULT ''")
-                migrated = True
-            run_cols = {row[1] for row in conn_rg.execute("PRAGMA table_info(forecast_runs)").fetchall()}
-            if "model_id" not in run_cols:
-                conn_rg.execute("ALTER TABLE forecast_runs ADD COLUMN model_id TEXT")
-                migrated = True
-            if "model_name" not in run_cols:
-                conn_rg.execute("ALTER TABLE forecast_runs ADD COLUMN model_name TEXT")
-                migrated = True
-            mdl_cols = {row[1] for row in conn_rg.execute("PRAGMA table_info(model_registry)").fetchall()}
-            if "domain" not in mdl_cols:
-                conn_rg.execute("ALTER TABLE model_registry ADD COLUMN domain TEXT NOT NULL DEFAULT ''")
-                migrated = True
-            tr_cols = {row[1] for row in conn_rg.execute("PRAGMA table_info(training_runs)").fetchall()}
-            if "domain" not in tr_cols:
-                conn_rg.execute("ALTER TABLE training_runs ADD COLUMN domain TEXT NOT NULL DEFAULT ''")
-                migrated = True
-            if migrated:
-                conn_rg.commit()
-                ensure_rtdb_catalog(conn_rg, "renewgen", "新能源预测数据库")
-                conn_rg.commit()
-        finally:
-            conn_rg.close()
-        with self.connection() as conn:
+        def _migrate_renewgen() -> None:
+            migrated = False
+            conn_rg = sqlite3.connect(self.renewgen_path, timeout=30)
+            try:
+                conn_rg.execute("PRAGMA busy_timeout = 30000")
+                pt_cols = {row[1] for row in conn_rg.execute("PRAGMA table_info(forecast_points)").fetchall()}
+                run_cols = {row[1] for row in conn_rg.execute("PRAGMA table_info(forecast_runs)").fetchall()}
+                mdl_cols = {row[1] for row in conn_rg.execute("PRAGMA table_info(model_registry)").fetchall()}
+                tr_cols = {row[1] for row in conn_rg.execute("PRAGMA table_info(training_runs)").fetchall()}
+                need_alter = (
+                    "device_ids_json" not in pt_cols
+                    or "samp_point_id" not in pt_cols
+                    or "model_id" not in run_cols
+                    or "model_name" not in run_cols
+                    or "domain" not in mdl_cols
+                    or "domain" not in tr_cols
+                )
+                if need_alter:
+                    with conn_rg:
+                        conn_rg.execute("BEGIN IMMEDIATE")
+                        pt_cols = {row[1] for row in conn_rg.execute("PRAGMA table_info(forecast_points)").fetchall()}
+                        if "device_ids_json" not in pt_cols:
+                            conn_rg.execute("ALTER TABLE forecast_points ADD COLUMN device_ids_json TEXT NOT NULL DEFAULT '[]'")
+                            migrated = True
+                        if "samp_point_id" not in pt_cols:
+                            conn_rg.execute("ALTER TABLE forecast_points ADD COLUMN samp_point_id TEXT NOT NULL DEFAULT ''")
+                            migrated = True
+                        run_cols = {row[1] for row in conn_rg.execute("PRAGMA table_info(forecast_runs)").fetchall()}
+                        if "model_id" not in run_cols:
+                            conn_rg.execute("ALTER TABLE forecast_runs ADD COLUMN model_id TEXT")
+                            migrated = True
+                        if "model_name" not in run_cols:
+                            conn_rg.execute("ALTER TABLE forecast_runs ADD COLUMN model_name TEXT")
+                            migrated = True
+                        mdl_cols = {row[1] for row in conn_rg.execute("PRAGMA table_info(model_registry)").fetchall()}
+                        if "domain" not in mdl_cols:
+                            conn_rg.execute("ALTER TABLE model_registry ADD COLUMN domain TEXT NOT NULL DEFAULT ''")
+                            migrated = True
+                        tr_cols = {row[1] for row in conn_rg.execute("PRAGMA table_info(training_runs)").fetchall()}
+                        if "domain" not in tr_cols:
+                            conn_rg.execute("ALTER TABLE training_runs ADD COLUMN domain TEXT NOT NULL DEFAULT ''")
+                            migrated = True
+                        if migrated:
+                            ensure_rtdb_catalog(conn_rg, "renewgen", "新能源预测数据库")
+            finally:
+                conn_rg.close()
+
+        _run_sqlite_write_with_retry(_migrate_renewgen)
+
+        def _write_meta(conn: sqlite3.Connection) -> None:
             conn.execute(
                 "INSERT INTO schema_meta(key, value) VALUES('schema_version', ?) "
                 "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
@@ -693,6 +755,8 @@ class ForecastDB:
                     ),
                 ),
             )
+
+        self._run_write(_write_meta)
 
     # ==================== RTDB 标准化读写接口 ====================
     def rtdb_catalog(self, db_key: str | None = None) -> dict[str, Any]:
@@ -760,7 +824,7 @@ class ForecastDB:
             "P008": ([], "samp_weather_p008"),
             "P009": ([], "samp_weather_p009"),
         }
-        with self.connection() as conn:
+        def _do_seed(conn: sqlite3.Connection) -> None:
             for row in points:
                 pid, name, ptype, scope_level, domain, parent_pid, weather_pid, lat, lon, pv, wind, load_cap, enabled, model_name, weather_src = row
                 objs = self._objects_for_point(ptype, pv, wind, domain)
@@ -858,6 +922,8 @@ class ForecastDB:
                         (f"TASK-{point_id}-{horizon}", point_id, "weather" if point_id in ("P008", "P009") else "combined", horizon, schedule_time, "Antarctica/McMurdo", now),
                     )
 
+        self._run_write(_do_seed)
+
     def upsert_point(self, point: Mapping[str, object]) -> None:
         now = utc_now()
         pid = str(point["id"])
@@ -879,25 +945,24 @@ class ForecastDB:
         if not objects:
             objects = self._objects_for_point(ptype, pv_val, wind_val, domain)
         raw_devices = point.get("device_ids")
-        if raw_devices is None:
-            # 未显式传入 device_ids 时保留库中已有绑定
-            with self.connection() as conn:
-                old_row = conn.execute("SELECT device_ids_json, samp_point_id FROM forecast_points WHERE point_id=?", (pid,)).fetchone()
-            device_ids = json.loads(old_row["device_ids_json"] or "[]") if old_row and old_row["device_ids_json"] else []
-            existing_samp = str(old_row["samp_point_id"] or "") if old_row else ""
-        else:
-            device_ids = [str(d).strip() for d in (raw_devices if isinstance(raw_devices, list) else []) if str(d).strip()]
-            existing_samp = ""
-        if "samp_point_id" in point:
-            samp_point_id = str(point.get("samp_point_id") or "").strip()
-        else:
-            if raw_devices is not None:
-                with self.connection() as conn:
-                    old_row = conn.execute("SELECT samp_point_id FROM forecast_points WHERE point_id=?", (pid,)).fetchone()
-                existing_samp = str(old_row["samp_point_id"] or "") if old_row else ""
-            samp_point_id = existing_samp
         enabled_int = int(bool(point.get("enabled", True)))
-        with self.connection() as conn:
+
+        def _do_upsert(conn: sqlite3.Connection) -> None:
+            if raw_devices is None:
+                # 未显式传入 device_ids 时保留库中已有绑定
+                old_row = conn.execute("SELECT device_ids_json, samp_point_id FROM forecast_points WHERE point_id=?", (pid,)).fetchone()
+                device_ids_eff = json.loads(old_row["device_ids_json"] or "[]") if old_row and old_row["device_ids_json"] else []
+                existing_samp_eff = str(old_row["samp_point_id"] or "") if old_row else ""
+            else:
+                device_ids_eff = [str(d).strip() for d in (raw_devices if isinstance(raw_devices, list) else []) if str(d).strip()]
+                existing_samp_eff = ""
+            if "samp_point_id" in point:
+                samp_point_id_eff = str(point.get("samp_point_id") or "").strip()
+            else:
+                if raw_devices is not None:
+                    old_row = conn.execute("SELECT samp_point_id FROM forecast_points WHERE point_id=?", (pid,)).fetchone()
+                    existing_samp_eff = str(old_row["samp_point_id"] or "") if old_row else ""
+                samp_point_id_eff = existing_samp_eff
             conn.execute(
                 """INSERT INTO forecast_points
                 (point_id,name,point_type,scope_level,domain,parent_point_id,weather_point_id,latitude,longitude,pv_capacity_kw,wind_capacity_kw,load_capacity_kw,objects_json,device_ids_json,samp_point_id,enabled,model_name,weather_source,created_at,updated_at)
@@ -913,7 +978,7 @@ class ForecastDB:
                 (
                     pid, point["name"], ptype, scope_level, domain, parent_pid, weather_pid,
                     point.get("lat"), point.get("lon"), pv_val, wind_val, load_val,
-                    json.dumps(objects, ensure_ascii=False), json.dumps(device_ids, ensure_ascii=False), samp_point_id,
+                    json.dumps(objects, ensure_ascii=False), json.dumps(device_ids_eff, ensure_ascii=False), samp_point_id_eff,
                     enabled_int,
                     point.get("model", "Ridge 15分钟基线"), point.get("source", "本地采集 + Open-Meteo"), now, now,
                 ),
@@ -930,6 +995,8 @@ class ForecastDB:
                 technology=excluded.technology, capacity_kw=excluded.capacity_kw, enabled=excluded.enabled, updated_at=excluded.updated_at""",
                 (obj_id, pid, point["name"], scope_level, tech, cap, enabled_int, now, now),
             )
+
+        self._run_write(_do_upsert)
 
     def list_points(self, domain: str | None = None, scope_level: str | None = None) -> list[dict[str, object]]:
         clauses: list[str] = []
@@ -1056,7 +1123,8 @@ class ForecastDB:
 
     def upsert_object(self, obj: Mapping[str, object]) -> None:
         now = utc_now()
-        with self.connection() as conn:
+
+        def _do(conn: sqlite3.Connection) -> None:
             conn.execute(
                 """INSERT INTO forecast_objects
                 (object_id,point_id,object_name,object_type,technology,parent_object_id,capacity_kw,enabled,metadata_json,created_at,updated_at)
@@ -1071,6 +1139,8 @@ class ForecastDB:
                     json.dumps(obj.get("metadata", {}), ensure_ascii=False), obj.get("created_at", now), now,
                 ),
             )
+
+        self._run_write(_do)
 
     def resolve_object(self, object_id: str | None) -> dict[str, object] | None:
         if not object_id:
@@ -1090,27 +1160,35 @@ class ForecastDB:
         model_id: str | None = None,
         model_name: str | None = None,
     ) -> None:
-        with self.connection() as conn:
-            conn.execute(
+        started_at = utc_now()
+        self._run_write(
+            lambda conn: conn.execute(
                 "INSERT INTO forecast_runs(run_id,point_id,object_id,forecast_kind,horizon,trigger_type,model_id,model_name,scheduled_at,started_at,status) VALUES(?,?,?,?,?,?,?,?,?,?,'accepted')",
-                (run_id, point_id, object_id or point_id, kind, horizon, trigger, model_id, model_name, scheduled_at, utc_now()),
+                (run_id, point_id, object_id or point_id, kind, horizon, trigger, model_id, model_name, scheduled_at, started_at),
             )
+        )
 
     def update_run_model(self, run_id: str, model_id: str | None, model_name: str | None) -> None:
         """记录本次预测运行实际加载的模型编号与名称。"""
-        with self.connection() as conn:
-            conn.execute(
+        self._run_write(
+            lambda conn: conn.execute(
                 "UPDATE forecast_runs SET model_id=?, model_name=? WHERE run_id=?",
                 (model_id, model_name, run_id),
             )
+        )
 
     def finish_run(self, run_id: str, status: str, rows_written: int = 0, error_message: str | None = None) -> None:
-        with self.connection() as conn:
-            conn.execute("UPDATE forecast_runs SET status=?, finished_at=?, rows_written=?, error_message=? WHERE run_id=?", (status, utc_now(), rows_written, error_message, run_id))
+        finished_at = utc_now()
+        self._run_write(
+            lambda conn: conn.execute(
+                "UPDATE forecast_runs SET status=?, finished_at=?, rows_written=?, error_message=? WHERE run_id=?",
+                (status, finished_at, rows_written, error_message, run_id),
+            )
+        )
 
     def delete_point(self, point_id: str) -> bool:
         """同步删除三大分库中指定预测点及其全部关联子表记录。"""
-        with self.connection() as conn:
+        def _do(conn: sqlite3.Connection) -> bool:
             exists = conn.execute("SELECT 1 FROM forecast_points WHERE point_id=?", (point_id,)).fetchone()
             if not exists:
                 return False
@@ -1134,11 +1212,13 @@ class ForecastDB:
             ):
                 conn.execute(f"DELETE FROM {table} WHERE point_id=?", (point_id,))
             conn.execute("DELETE FROM forecast_points WHERE point_id=?", (point_id,))
-        return True
+            return True
+
+        return bool(self._run_write(_do))
 
     def delete_object(self, object_id: str) -> bool:
         """删除指定预测对象，并解除父子引用关系。"""
-        with self.connection() as conn:
+        def _do(conn: sqlite3.Connection) -> bool:
             exists = conn.execute("SELECT 1 FROM forecast_objects WHERE object_id=?", (object_id,)).fetchone()
             if not exists:
                 return False
@@ -1146,13 +1226,17 @@ class ForecastDB:
             for table in ("model_updates", "training_runs", "model_registry"):
                 conn.execute(f"UPDATE {table} SET object_id=NULL WHERE object_id=?", (object_id,))
             conn.execute("DELETE FROM forecast_objects WHERE object_id=?", (object_id,))
-        return True
+            return True
+
+        return bool(self._run_write(_do))
 
     def delete_schedule(self, schedule_id: str) -> bool:
         """删除指定自动定时调度任务。"""
-        with self.connection() as conn:
-            cursor = conn.execute("DELETE FROM forecast_schedules WHERE schedule_id=?", (schedule_id,))
-            return cursor.rowcount > 0
+        return bool(
+            self._run_write(
+                lambda conn: conn.execute("DELETE FROM forecast_schedules WHERE schedule_id=?", (schedule_id,)).rowcount > 0
+            )
+        )
 
     def list_runs(
         self,
@@ -1204,7 +1288,7 @@ class ForecastDB:
         domain = str(model.get("domain") or "").strip()
         horizon = str(model.get("horizon", "day_ahead"))
         model_id = str(model["model_id"])
-        with self.connection() as conn:
+        def _do_reg(conn: sqlite3.Connection) -> None:
             # 同一点位/业务域/周期下仅保留一个唯一 active 生效模型，旧版本自动归档为 retired
             if status == "active":
                 if domain:
@@ -1239,6 +1323,8 @@ class ForecastDB:
                  json.dumps(model.get("hyperparams", {}), ensure_ascii=False), json.dumps(model.get("metrics", {}), ensure_ascii=False),
                  model.get("trained_at", now), now),
             )
+
+        self._run_write(_do_reg)
 
     def get_model(self, model_id: str) -> dict[str, object] | None:
         """按 model_id 精确查询单条模型注册记录。"""
@@ -1296,7 +1382,8 @@ class ForecastDB:
     def activate_model(self, model_id: str) -> dict[str, object]:
         """将指定模型设为当前同组（point_id/target_kind/domain/horizon）的唯一生效模型。"""
         now = utc_now()
-        with self.connection() as conn:
+
+        def _do(conn: sqlite3.Connection) -> dict[str, object]:
             row = conn.execute("SELECT * FROM model_registry WHERE model_id=?", (model_id,)).fetchone()
             if row is None:
                 raise ValueError(f"unknown model_id: {model_id}")
@@ -1314,11 +1401,13 @@ class ForecastDB:
                 (now, model_id),
             )
             updated = conn.execute("SELECT * FROM model_registry WHERE model_id=?", (model_id,)).fetchone()
-        return self._decode_model_row(updated)
+            return self._decode_model_row(updated)
+
+        return self._run_write(_do)
 
     def delete_model(self, model_id: str) -> dict[str, object] | None:
         """删除指定模型台账并解除历史关联引用（返回被删记录以便清理权重文件）。"""
-        with self.connection() as conn:
+        def _do(conn: sqlite3.Connection) -> dict[str, object] | None:
             row = conn.execute("SELECT * FROM model_registry WHERE model_id=?", (model_id,)).fetchone()
             if row is None:
                 return None
@@ -1326,7 +1415,9 @@ class ForecastDB:
             conn.execute("UPDATE training_runs SET model_id=NULL WHERE model_id=?", (model_id,))
             conn.execute("DELETE FROM model_updates WHERE model_id=?", (model_id,))
             conn.execute("DELETE FROM model_registry WHERE model_id=?", (model_id,))
-        return decoded
+            return decoded
+
+        return self._run_write(_do)
 
     def list_models(
         self,
@@ -1363,18 +1454,23 @@ class ForecastDB:
         return [self._decode_model_row(row) for row in rows]
 
     def create_training_run(self, training_id: str, point_id: str | None, target_kind: str, horizon: str, mode: str, window_size: int | None = None, model_id: str | None = None, object_id: str | None = None, domain: str | None = None) -> None:
-        with self.connection() as conn:
-            conn.execute(
+        started_at = utc_now()
+        self._run_write(
+            lambda conn: conn.execute(
                 "INSERT INTO training_runs(training_id,model_id,point_id,object_id,target_kind,domain,horizon,training_mode,window_size,started_at,status) VALUES(?,?,?,?,?,?,?,?,?,?, 'running')",
-                (training_id, model_id, point_id, object_id, target_kind, str(domain or "").strip(), horizon, mode, window_size, utc_now()),
+                (training_id, model_id, point_id, object_id, target_kind, str(domain or "").strip(), horizon, mode, window_size, started_at),
             )
+        )
 
     def finish_training_run(self, training_id: str, status: str, model_id: str | None = None, sample_count: int = 0, metrics: Mapping[str, object] | None = None, error_message: str | None = None) -> None:
-        with self.connection() as conn:
-            conn.execute(
+        finished_at = utc_now()
+        metrics_str = json.dumps(metrics or {}, ensure_ascii=False)
+        self._run_write(
+            lambda conn: conn.execute(
                 "UPDATE training_runs SET status=?,model_id=COALESCE(?,model_id),finished_at=?,sample_count=?,metrics_json=?,error_message=? WHERE training_id=?",
-                (status, model_id, utc_now(), sample_count, json.dumps(metrics or {}, ensure_ascii=False), error_message, training_id),
+                (status, model_id, finished_at, sample_count, metrics_str, error_message, training_id),
             )
+        )
 
     def list_training_runs(self, limit: int = 50) -> list[dict[str, object]]:
         with self.connection() as conn:
@@ -1385,12 +1481,15 @@ class ForecastDB:
         return result
 
     def save_model_update(self, update: Mapping[str, object]) -> None:
-        with self.connection() as conn:
-            conn.execute(
+        created_at = update.get("created_at", utc_now())
+        details_str = json.dumps(update.get("details", {}), ensure_ascii=False)
+        self._run_write(
+            lambda conn: conn.execute(
                 """INSERT INTO model_updates(update_id,model_id,point_id,object_id,horizon,update_strategy,window_size,sample_count,status,created_at,details_json)
                 VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
-                (update["update_id"], update["model_id"], update.get("point_id"), update.get("object_id"), update["horizon"], update.get("update_strategy", "rolling_window"), update.get("window_size"), update.get("sample_count", 0), update.get("status", "success"), update.get("created_at", utc_now()), json.dumps(update.get("details", {}), ensure_ascii=False)),
+                (update["update_id"], update["model_id"], update.get("point_id"), update.get("object_id"), update["horizon"], update.get("update_strategy", "rolling_window"), update.get("window_size"), update.get("sample_count", 0), update.get("status", "success"), created_at, details_str),
             )
+        )
 
     def list_model_updates(self, limit: int = 50) -> list[dict[str, object]]:
         with self.connection() as conn:
@@ -1403,8 +1502,8 @@ class ForecastDB:
     def upsert_schedule(self, schedule: Mapping[str, object]) -> None:
         now = utc_now()
         point_ids = schedule.get("point_ids", [])
-        with self.connection() as conn:
-            conn.execute(
+        self._run_write(
+            lambda conn: conn.execute(
                 """INSERT INTO forecast_schedules(schedule_id,name,point_ids_json,object_ids_json,forecast_kind,horizon,enabled,cadence_minutes,next_run_at,last_run_at,last_run_id,updated_at)
                 VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
                 ON CONFLICT(schedule_id) DO UPDATE SET name=excluded.name,point_ids_json=excluded.point_ids_json,
@@ -1413,6 +1512,7 @@ class ForecastDB:
                 next_run_at=excluded.next_run_at,updated_at=excluded.updated_at""",
                 (schedule["schedule_id"], schedule.get("name", "预测定时任务"), json.dumps(point_ids, ensure_ascii=False), json.dumps(schedule.get("object_ids", []), ensure_ascii=False), schedule.get("forecast_kind", "combined"), schedule.get("horizon", "day_ahead"), int(bool(schedule.get("enabled", True))), int(schedule.get("cadence_minutes", 1440)), schedule.get("next_run_at"), schedule.get("last_run_at"), schedule.get("last_run_id"), now),
             )
+        )
 
     def list_schedules(self) -> list[dict[str, object]]:
         with self.connection() as conn:
@@ -1435,8 +1535,8 @@ class ForecastDB:
 
     def upsert_nwp_source(self, source: Mapping[str, object]) -> None:
         now = utc_now()
-        with self.connection() as conn:
-            conn.execute(
+        self._run_write(
+            lambda conn: conn.execute(
                 """INSERT INTO weather_db.nwp_sources(source_id,name,provider,model_name,endpoint,refresh_minutes,variables_json,enabled,status,last_sync_at,updated_at)
                 VALUES(?,?,?,?,?,?,?,?,?,?,?)
                 ON CONFLICT(source_id) DO UPDATE SET name=excluded.name,provider=excluded.provider,model_name=excluded.model_name,
@@ -1444,11 +1544,17 @@ class ForecastDB:
                 enabled=excluded.enabled,status=excluded.status,last_sync_at=excluded.last_sync_at,updated_at=excluded.updated_at""",
                 (source["source_id"], source.get("name", source["source_id"]), source.get("provider", "custom"), source.get("model_name", "custom"), source.get("endpoint"), int(source.get("refresh_minutes", 60)), json.dumps(source.get("variables", []), ensure_ascii=False), int(bool(source.get("enabled", True))), source.get("status", "configured"), source.get("last_sync_at"), now),
             )
+        )
 
     def save_nwp_forecasts(self, rows: Iterable[Mapping[str, object]]) -> int:
-        count = 0
-        with self.connection() as conn:
-            for row in rows:
+        row_list = list(rows)
+        if not row_list:
+            return 0
+        now = utc_now()
+
+        def _do(conn: sqlite3.Connection) -> int:
+            count = 0
+            for row in row_list:
                 conn.execute(
                     """INSERT OR REPLACE INTO weather_db.nwp_forecasts
                     (source_id,point_id,issued_at_utc,target_time_utc,horizon,wind_speed_mps,temperature_c,solar_radiation_wm2,quality_score,received_at)
@@ -1456,11 +1562,13 @@ class ForecastDB:
                     (
                         row["source_id"], row["point_id"], row["issued_at_utc"], row["target_time_utc"],
                         row.get("horizon", "day_ahead"), row.get("wind_speed_mps"), row.get("temperature_c"),
-                        row.get("solar_radiation_wm2"), row.get("quality_score", 0.9), row.get("received_at", utc_now()),
+                        row.get("solar_radiation_wm2"), row.get("quality_score", 0.9), row.get("received_at", now),
                     ),
                 )
                 count += 1
-        return count
+            return count
+
+        return int(self._run_write(_do))
 
     def list_nwp_forecasts(self, point_id: str | None = None, horizon: str | None = None, limit: int | str = 672) -> list[dict[str, object]]:
         limit = min(max(int(limit), 1), 5000)
@@ -1495,32 +1603,48 @@ class ForecastDB:
         return result
 
     def save_settings(self, settings: Mapping[str, object]) -> None:
-        with self.connection() as conn:
-            for key, value in settings.items():
-                conn.execute("INSERT INTO schema_meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (f"setting.{key}", json.dumps(value, ensure_ascii=False)))
+        items = [(f"setting.{key}", json.dumps(value, ensure_ascii=False)) for key, value in settings.items()]
+        if not items:
+            return
+        self._run_write(
+            lambda conn: conn.executemany(
+                "INSERT INTO schema_meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                items,
+            )
+        )
 
     def upsert_task(self, task: Mapping[str, object]) -> None:
-        with self.connection() as conn:
-            conn.execute(
+        now = utc_now()
+        self._run_write(
+            lambda conn: conn.execute(
                 """INSERT INTO forecast_tasks(task_id,point_id,forecast_kind,horizon,enabled,schedule_time,timezone,updated_at)
                 VALUES(?,?,?,?,?,?,?,?)
                 ON CONFLICT(task_id) DO UPDATE SET point_id=excluded.point_id,forecast_kind=excluded.forecast_kind,
                 horizon=excluded.horizon,enabled=excluded.enabled,schedule_time=excluded.schedule_time,
                 timezone=excluded.timezone,updated_at=excluded.updated_at""",
-                (task["task_id"], task["point_id"], task.get("forecast_kind", "combined"), task.get("horizon", "day_ahead"), int(bool(task.get("enabled", True))), task.get("schedule_time"), task.get("timezone", "Pacific/Auckland"), utc_now()),
+                (task["task_id"], task["point_id"], task.get("forecast_kind", "combined"), task.get("horizon", "day_ahead"), int(bool(task.get("enabled", True))), task.get("schedule_time"), task.get("timezone", "Pacific/Auckland"), now),
             )
+        )
 
     def mark_schedule_run(self, schedule_id: str, run_id: str, next_run_at: str) -> None:
-        with self.connection() as conn:
-            conn.execute("UPDATE forecast_schedules SET last_run_at=?,last_run_id=?,next_run_at=?,updated_at=? WHERE schedule_id=?", (utc_now(), run_id, next_run_at, utc_now(), schedule_id))
+        now = utc_now()
+        self._run_write(
+            lambda conn: conn.execute(
+                "UPDATE forecast_schedules SET last_run_at=?,last_run_id=?,next_run_at=?,updated_at=? WHERE schedule_id=?",
+                (now, run_id, next_run_at, now, schedule_id),
+            )
+        )
 
     def save_evaluation(self, evaluation: Mapping[str, object]) -> None:
-        with self.connection() as conn:
-            conn.execute(
+        eval_at = evaluation.get("evaluated_at", utc_now())
+        metrics_str = json.dumps(evaluation.get("metrics", {}), ensure_ascii=False)
+        self._run_write(
+            lambda conn: conn.execute(
                 """INSERT OR REPLACE INTO forecast_evaluations(evaluation_id,run_id,point_id,object_id,forecast_kind,horizon,window_start,window_end,sample_count,status,mae,rmse,bias,nmae,coverage,metrics_json,evaluated_at)
                 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                (evaluation["evaluation_id"], evaluation["run_id"], evaluation.get("point_id"), evaluation.get("object_id"), evaluation["forecast_kind"], evaluation["horizon"], evaluation.get("window_start"), evaluation.get("window_end"), evaluation.get("sample_count", 0), evaluation.get("status", "pending"), evaluation.get("mae"), evaluation.get("rmse"), evaluation.get("bias"), evaluation.get("nmae"), evaluation.get("coverage"), json.dumps(evaluation.get("metrics", {}), ensure_ascii=False), evaluation.get("evaluated_at", utc_now())),
+                (evaluation["evaluation_id"], evaluation["run_id"], evaluation.get("point_id"), evaluation.get("object_id"), evaluation["forecast_kind"], evaluation["horizon"], evaluation.get("window_start"), evaluation.get("window_end"), evaluation.get("sample_count", 0), evaluation.get("status", "pending"), evaluation.get("mae"), evaluation.get("rmse"), evaluation.get("bias"), evaluation.get("nmae"), evaluation.get("coverage"), metrics_str, eval_at),
             )
+        )
 
     def list_evaluations(
         self,
@@ -1567,22 +1691,34 @@ class ForecastDB:
         return result
 
     def save_weather_observations(self, rows: Iterable[Mapping[str, object]]) -> int:
-        count = 0
-        with self.connection() as conn:
-            for row in rows:
+        row_list = list(rows)
+        if not row_list:
+            return 0
+        now = utc_now()
+
+        def _do(conn: sqlite3.Connection) -> int:
+            count = 0
+            for row in row_list:
                 conn.execute(
                     """INSERT INTO weather_db.weather_observations(point_id,timestamp_utc,wind_speed_mps,temperature_c,solar_radiation_wm2,source,quality_code,is_realtime,received_at)
                     VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(point_id,timestamp_utc,source) DO UPDATE SET wind_speed_mps=excluded.wind_speed_mps,temperature_c=excluded.temperature_c,solar_radiation_wm2=excluded.solar_radiation_wm2,quality_code=excluded.quality_code,is_realtime=excluded.is_realtime,received_at=excluded.received_at""",
-                    (row["point_id"], row["timestamp_utc"], row.get("wind_speed_mps"), row.get("temperature_c"), row.get("solar_radiation_wm2"), row.get("source", "local"), row.get("quality_code", "valid"), int(bool(row.get("is_realtime", False))), row.get("received_at", utc_now())),
+                    (row["point_id"], row["timestamp_utc"], row.get("wind_speed_mps"), row.get("temperature_c"), row.get("solar_radiation_wm2"), row.get("source", "local"), row.get("quality_code", "valid"), int(bool(row.get("is_realtime", False))), row.get("received_at", now)),
                 )
                 count += 1
-        return count
+            return count
+
+        return int(self._run_write(_do))
 
     def save_energy_measurements(self, rows: Iterable[Mapping[str, object]]) -> int:
         """按专业域分库持久化实测数据：光伏/风电/限电写入 renewgen.db，负荷写入 load.db。"""
-        count = 0
-        with self.connection() as conn:
-            for row in rows:
+        row_list = list(rows)
+        if not row_list:
+            return 0
+        now = utc_now()
+
+        def _do(conn: sqlite3.Connection) -> int:
+            count = 0
+            for row in row_list:
                 pv_actual = _float_or_none(row.get("pv_power_kw"))
                 wind_actual = _float_or_none(row.get("wind_power_kw"))
                 ren_explicit = _float_or_none(row.get("renewable_power_kw"))
@@ -1601,7 +1737,7 @@ class ForecastDB:
                 source = str(row.get("source", "local"))
                 quality_code = str(row.get("quality_code", "valid"))
                 is_realtime = int(bool(row.get("is_realtime", False)))
-                received_at = str(row.get("received_at", utc_now()))
+                received_at = str(row.get("received_at", now))
 
                 has_renewgen = any(
                     v is not None
@@ -1647,22 +1783,31 @@ class ForecastDB:
                         (row["point_id"], row["timestamp_utc"], load_actual, source, quality_code, is_realtime, received_at),
                     )
                 count += 1
-        return count
+            return count
+
+        return int(self._run_write(_do))
 
     def save_curtailment_events(self, rows: Iterable[Mapping[str, object]]) -> int:
-        count = 0
-        with self.connection() as conn:
-            for row in rows:
+        row_list = list(rows)
+        if not row_list:
+            return 0
+        now = utc_now()
+
+        def _do(conn: sqlite3.Connection) -> int:
+            count = 0
+            for row in row_list:
                 conn.execute(
                     """INSERT OR REPLACE INTO curtailment_events
                     (event_id,point_id,object_id,start_time_utc,end_time_utc,technology,available_power_kw,measured_power_kw,curtailed_power_kw,reason,source,created_at)
                     VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
                     (row["event_id"], row["point_id"], row.get("object_id"), row["start_time_utc"], row["end_time_utc"],
                      row.get("technology", "unknown"), row.get("available_power_kw"), row.get("measured_power_kw"),
-                     row.get("curtailed_power_kw"), row.get("reason"), row.get("source", "local"), row.get("created_at", utc_now())),
+                     row.get("curtailed_power_kw"), row.get("reason"), row.get("source", "local"), row.get("created_at", now)),
                 )
                 count += 1
-        return count
+            return count
+
+        return int(self._run_write(_do))
 
     def list_curtailment_events(self, point_id: str | None = None, limit: int | str = 100) -> list[dict[str, object]]:
         limit = min(max(int(limit), 1), 2000)
@@ -1717,10 +1862,11 @@ class ForecastDB:
 
     def save_forecast_rows(self, run_id: str, point_id: str, horizon: str, rows: Iterable[Mapping[str, object]], kind: str = "combined", model_name: str = "Ridge 15分钟基线", source: str = "local") -> int:
         """按专业域分库落盘预测结果：气象入 weather.db、新能源入 renewgen.db、负荷入 load.db。"""
-        rows = list(rows)
+        row_list = list(rows)
         issued = utc_now()
-        with self.connection() as conn:
-            for row in rows:
+
+        def _do(conn: sqlite3.Connection) -> None:
+            for row in row_list:
                 q_score = row.get("quality_score", 0.986)
                 if kind in {"weather", "combined"} and any(key in row for key in ("wind_speed_mps", "temperature_c", "solar_radiation_wm2")):
                     conn.execute(
@@ -1751,8 +1897,10 @@ class ForecastDB:
                             VALUES(?,?,?,?,?,?,?,?)""",
                             (run_id, point_id, issued, row["timestamp"], horizon, load_val, model_name, q_score),
                         )
-        self.finish_run(run_id, "success", len(rows))
-        return len(rows)
+
+        self._run_write(_do)
+        self.finish_run(run_id, "success", len(row_list))
+        return len(row_list)
 
     def get_forecast_rows(self, point_id: str, horizon: str, limit: int, run_id: str | None = None, object_id: str | None = None, kind: str | None = None) -> list[dict[str, object]]:
         """按运行批次主键 (run_id, target_time_utc) 精准点查并合并三库预测行，避免物化大视图。"""
@@ -2220,18 +2368,22 @@ class ForecastDB:
     def save_ensemble_weights(self, point_id: str, horizon: str, domain: str, weights: Mapping[str, float]) -> int:
         """持久化多模型集成权重至 ensemble_weights 物理表。"""
         now = utc_now()
-        with self.connection() as conn:
+        items = [(point_id, horizon, domain, str(strat), float(w), now) for strat, w in weights.items()]
+
+        def _do(conn: sqlite3.Connection) -> None:
             conn.execute(
                 "DELETE FROM main.ensemble_weights WHERE point_id=? AND horizon=? AND domain=?",
                 (point_id, horizon, domain),
             )
-            for strat, w in weights.items():
-                conn.execute(
+            if items:
+                conn.executemany(
                     """INSERT INTO main.ensemble_weights (point_id, horizon, domain, strategy, weight, updated_at)
                        VALUES (?, ?, ?, ?, ?, ?)""",
-                    (point_id, horizon, domain, str(strat), float(w), now),
+                    items,
                 )
-        return len(weights)
+
+        self._run_write(_do)
+        return len(items)
 
     def save_ensemble_comparisons(
         self,
@@ -2242,9 +2394,13 @@ class ForecastDB:
         rows: Sequence[Mapping[str, object]],
     ) -> int:
         """持久化多模型精度评价对比结果至 ensemble_comparisons 物理表。"""
+        row_list = list(rows)
+        if not row_list:
+            return 0
         now = utc_now()
-        with self.connection() as conn:
-            for r in rows:
+
+        def _do(conn: sqlite3.Connection) -> None:
+            for r in row_list:
                 met = r.get("metrics") if isinstance(r.get("metrics"), Mapping) else r
                 conn.execute(
                     """INSERT INTO main.ensemble_comparisons
@@ -2262,7 +2418,9 @@ class ForecastDB:
                         _float_or_none(r.get("weight")), int(r.get("sample_count") or 0), now,
                     ),
                 )
-        return len(rows)
+
+        self._run_write(_do)
+        return len(row_list)
 
 
 def seed_from_demo_csv(db: ForecastDB, csv_path: str | Path, point_id: str = "P001") -> int:

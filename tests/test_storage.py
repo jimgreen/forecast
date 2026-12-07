@@ -184,3 +184,91 @@ def test_exact_run_and_weather_kind_do_not_use_another_object(tmp_path):
     assert db.get_forecast_rows('P001', 'week_ahead', 672, kind='weather')[0]['wind_speed_mps'] == 1
     assert db.get_forecast_rows('P001', 'week_ahead', 672, run_id='OLD')[0]['wind_speed_mps'] == 1
     assert db.get_forecast_rows('P001', 'week_ahead', 672, run_id='OLD', object_id='OBJ-PV-P001-U01') == []
+
+
+def test_write_transactions_use_begin_immediate_and_retry_on_sqlite_busy(tmp_path):
+    """验证写事务显式使用 BEGIN IMMEDIATE，并在瞬时 SQLITE_BUSY / 跨进程写锁竞争下自动退避重试不丢行。"""
+    import sqlite3
+    import threading
+    import time
+    from forecast_pipeline import storage as storage_mod
+
+    # 1. 验证重试辅助函数：瞬时 locked 自动重试成功，非锁错误立即透传
+    attempts = [0]
+
+    def _flaky():
+        attempts[0] += 1
+        if attempts[0] < 3:
+            raise sqlite3.OperationalError("database is locked")
+        return "ok"
+
+    assert storage_mod._run_sqlite_write_with_retry(_flaky, max_attempts=5, base_delay=0.005) == "ok"
+    assert attempts[0] == 3
+
+    non_busy = [0]
+
+    def _non_busy_err():
+        non_busy[0] += 1
+        raise sqlite3.OperationalError("no such table: missing_table")
+
+    try:
+        storage_mod._run_sqlite_write_with_retry(_non_busy_err, max_attempts=5, base_delay=0.005)
+        assert False, "非锁错误不应被吞掉"
+    except sqlite3.OperationalError:
+        pass
+    assert non_busy[0] == 1
+
+    # 2. 验证 connection(write=True) 立即持有 RESERVED 写锁（BEGIN IMMEDIATE），阻断同库并发写直到提交
+    db = ForecastDB(tmp_path / "forecast.db")
+    db.initialize()
+    db.seed_defaults()
+    try:
+        with db.connection(write=True) as conn:
+            assert conn.in_transaction is True
+            probe = sqlite3.connect(db.renewgen_path, timeout=0.01)
+            try:
+                probe.execute("PRAGMA busy_timeout = 10")
+                locked_seen = False
+                try:
+                    probe.execute("BEGIN IMMEDIATE")
+                except sqlite3.OperationalError as exc:
+                    locked_seen = "locked" in str(exc).lower() or "busy" in str(exc).lower()
+                assert locked_seen, "connection(write=True) 应立即持有 BEGIN IMMEDIATE 写锁"
+            finally:
+                probe.close()
+
+        # 3. 验证另一连接短时持有写锁时，传入单次消耗生成器的写入方法通过重试完整落库且不丢行
+        lock_ready = threading.Event()
+
+        def _hold_brief_lock():
+            con = sqlite3.connect(db.load_path, timeout=5)
+            try:
+                con.execute("BEGIN IMMEDIATE")
+                lock_ready.set()
+                time.sleep(0.12)
+                con.rollback()
+            finally:
+                con.close()
+
+        t = threading.Thread(target=_hold_brief_lock, daemon=True)
+        t.start()
+        assert lock_ready.wait(timeout=2.0)
+
+        gen_rows = (
+            {
+                "point_id": "P001",
+                "timestamp_utc": f"2026-01-02T00:{15 * i:02d}:00Z",
+                "pv_power_kw": 10.0 + i,
+                "wind_power_kw": 20.0 + i,
+                "load_kw": 30.0 + i,
+                "source": "local",
+            }
+            for i in range(3)
+        )
+        written = db.save_energy_measurements(gen_rows)
+        t.join(timeout=2.0)
+        assert written == 3
+        fetched = db.list_energy_measurements("P001", limit=10)
+        assert len(fetched) == 3
+    finally:
+        db.close()
