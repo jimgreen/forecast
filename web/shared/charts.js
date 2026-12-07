@@ -144,12 +144,86 @@
     sharedResizeObserver.observe(svg);
   }
 
-  function approxTextWidth(str, fontSize = 11.5) {
+  function approxTextWidth(str, fontSize = 11.5, bold = false) {
     let units = 0;
     for (const ch of String(str || "")) {
-      units += ch.charCodeAt(0) > 127 ? 1.05 : 0.62;
+      const code = ch.charCodeAt(0);
+      if (code > 127) {
+        units += 1.06;
+      } else if (/[A-ZWM@%]/.test(ch)) {
+        units += 0.68;
+      } else if (/[il1.,:;!| ]/.test(ch)) {
+        units += 0.44;
+      } else {
+        units += 0.62;
+      }
     }
-    return units * fontSize;
+    return units * fontSize * (bold ? 1.06 : 1);
+  }
+
+  /**
+   * 实测 SVG 文本节点宽度：优先采用浏览器渲染后的 getComputedTextLength()，
+   * 当节点未挂载或离屏返回 0 时回退至改进的中英文/粗体宽度估算。
+   */
+  function measureSvgText(node, text, fontSize = 11, bold = false) {
+    if (node && typeof node.getComputedTextLength === "function") {
+      try {
+        const len = node.getComputedTextLength();
+        if (Number.isFinite(len) && len > 0) return len;
+      } catch (_e) {
+        // 忽略离屏或未渲染环境下的异常，回退估算
+      }
+    }
+    return approxTextWidth(text, fontSize, bold);
+  }
+
+  /**
+   * 按最大可用宽度裁剪 SVG 文本节点内容，仅超宽时于末尾附加省略号。
+   */
+  function truncateSvgText(node, text, maxW, fontSize = 11, bold = false) {
+    const str = String(text ?? "");
+    if (!str || maxW <= 0) {
+      if (node) node.textContent = "";
+      return "";
+    }
+    if (node) node.textContent = str;
+    if (measureSvgText(node, str, fontSize, bold) <= maxW) return str;
+    const ellipsis = "…";
+    if (node) node.textContent = ellipsis;
+    if (measureSvgText(node, ellipsis, fontSize, bold) > maxW) {
+      if (node) node.textContent = "";
+      return "";
+    }
+    let lo = 0;
+    let hi = str.length;
+    while (lo < hi) {
+      const mid = Math.ceil((lo + hi) / 2);
+      const cand = `${str.slice(0, mid)}${ellipsis}`;
+      if (node) node.textContent = cand;
+      if (measureSvgText(node, cand, fontSize, bold) <= maxW) {
+        lo = mid;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    const finalStr = lo > 0 ? `${str.slice(0, lo)}${ellipsis}` : ellipsis;
+    if (node) node.textContent = finalStr;
+    return finalStr;
+  }
+
+  /**
+   * 计算 SVG 悬浮提示框坐标：自动左右翻转并严格钳位在绘图区安全边界内（含纵向防越界）。
+   */
+  function clampSvgTipPos(cx, boxW, boxH, pad, plotW, plotH, preferY, gap = 10) {
+    const rawX = cx + gap + boxW > pad.l + plotW - 4 ? cx - boxW - gap : cx + gap;
+    const minX = pad.l + 4;
+    const maxX = Math.max(minX, pad.l + plotW - boxW - 4);
+    const tx = Math.max(minX, Math.min(maxX, rawX));
+
+    const minY = pad.t + 2;
+    const maxY = Math.max(minY, pad.t + plotH - boxH - 2);
+    const ty = Math.max(minY, Math.min(maxY, preferY));
+    return { tx, ty };
   }
 
   /**
@@ -276,6 +350,7 @@
       }
 
       // 水平网格与左右 Y 轴刻度
+      const plotW = Math.max(20, width - pad.l - pad.r);
       const plotH = Math.max(24, height - pad.t - pad.b);
       const yTickSteps = plotH < 110 ? 3 : 4;
       const leftDigits = normalized ? 0 : (maxY - minY < 5 ? 2 : 1);
@@ -303,7 +378,6 @@
               { frac: 0.75, lbl: "18:00" },
               { frac: 1, lbl: "24:00" },
             ];
-        const plotW = Math.max(20, width - pad.l - pad.r);
         dayTicks.forEach(({ frac, lbl }) => {
           const anchor = frac === 0 ? "start" : frac === 1 ? "end" : "middle";
           el(svg, "text", { x: (pad.l + plotW * frac).toFixed(1), y: height - 7, fill: p.axis, "font-size": 11, "text-anchor": anchor, "font-family": "var(--font-mono)" }, lbl);
@@ -470,15 +544,17 @@
       const tipRows = seriesY.map((s, idx) => {
         const y = 30 + idx * 15;
         const dot = el(tipGroup, "circle", { cx: 11, cy: y - 3.5, r: 3, fill: s.color });
-        const txt = el(tipGroup, "text", { x: 19, y, fill: p.text, "font-size": 11, "font-family": "var(--font-mono)" }, "");
-        return { dot, txt };
+        const labelTxt = el(tipGroup, "text", { x: 19, y, fill: p.text, "font-size": 11, "font-family": "var(--font-mono)", "text-anchor": "start" }, "");
+        const valTxt = el(tipGroup, "text", { x: 161, y, fill: p.text, "font-size": 11, "font-weight": 600, "font-family": "var(--font-mono)", "text-anchor": "end" }, "");
+        return { dot, labelTxt, valTxt };
       });
       const tipBandRow = bandOpt
         ? (() => {
             const y = 30 + seriesY.length * 15;
             const sw = el(tipGroup, "rect", { x: 8, y: y - 7.5, width: 6.5, height: 6.5, rx: 1.5, fill: bandOpt.color || p.ok, "fill-opacity": 0.45 });
-            const txt = el(tipGroup, "text", { x: 19, y, fill: p.axis, "font-size": 10.5, "font-family": "var(--font-mono)" }, "");
-            return { sw, txt };
+            const labelTxt = el(tipGroup, "text", { x: 19, y, fill: p.axis, "font-size": 10.5, "font-family": "var(--font-mono)", "text-anchor": "start" }, "");
+            const valTxt = el(tipGroup, "text", { x: 161, y, fill: p.axis, "font-size": 10.5, "font-weight": 600, "font-family": "var(--font-mono)", "text-anchor": "end" }, "");
+            return { sw, labelTxt, valTxt };
           })()
         : null;
       svg.dataset.chartDrawn = "1";
@@ -491,6 +567,7 @@
         marker.setAttribute("x2", cx);
         let firstVisibleY = pad.t + 12;
         let hasY = false;
+        const rowData = [];
         seriesY.forEach((s, idx) => {
           const v = s.vals[active];
           if (v !== null && Number.isFinite(v)) {
@@ -503,39 +580,75 @@
             dots[idx].setAttribute("opacity", "0");
           }
           const raw = rows[active][s.spec.key];
-          tipRows[idx].txt.textContent = `${s.spec.label}: ${fmtNum(raw, s.spec.digits ?? 2)}${s.spec.unit ? " " + s.spec.unit : ""}`;
+          const labelStr = String(s.spec.label ?? "");
+          const valStr = `${fmtNum(raw, s.spec.digits ?? 2)}${s.spec.unit ? " " + s.spec.unit : ""}`;
+          tipRows[idx].labelTxt.textContent = labelStr;
+          tipRows[idx].valTxt.textContent = valStr;
+          rowData.push({ row: tipRows[idx], labelStr, valStr });
         });
         let hasTipBand = false;
+        let bandLabelStr = "";
+        let bandValStr = "";
         if (tipBandRow && bandOpt) {
           const lo = rows[active][bandOpt.lowerKey];
           const hi = rows[active][bandOpt.upperKey];
           if (lo != null && hi != null && Number.isFinite(Number(lo)) && Number.isFinite(Number(hi))) {
             const u = bandOpt.unit ? ` ${bandOpt.unit}` : "";
-            tipBandRow.txt.textContent = `${bandOpt.label || "P10–P90"}: ${fmtNum(lo, 2)} ~ ${fmtNum(hi, 2)}${u}`;
+            bandLabelStr = String(bandOpt.label || "P10–P90");
+            bandValStr = `${fmtNum(lo, 2)} ~ ${fmtNum(hi, 2)}${u}`;
+            tipBandRow.labelTxt.textContent = bandLabelStr;
+            tipBandRow.valTxt.textContent = bandValStr;
             tipBandRow.sw.setAttribute("opacity", "1");
-            tipBandRow.txt.setAttribute("opacity", "1");
+            tipBandRow.labelTxt.setAttribute("opacity", "1");
+            tipBandRow.valTxt.setAttribute("opacity", "1");
             hasTipBand = true;
           } else {
-            tipBandRow.txt.textContent = "";
+            tipBandRow.labelTxt.textContent = "";
+            tipBandRow.valTxt.textContent = "";
             tipBandRow.sw.setAttribute("opacity", "0");
-            tipBandRow.txt.setAttribute("opacity", "0");
+            tipBandRow.labelTxt.setAttribute("opacity", "0");
+            tipBandRow.valTxt.setAttribute("opacity", "0");
           }
         }
         const tsStr = formatReadoutTime(rows[active], xAxisMode);
         if (showTip && seriesY.length) {
           tipTitle.textContent = tsStr;
-          const allWidths = [
-            approxTextWidth(tsStr, 10.5),
-            ...tipRows.map((r) => approxTextWidth(r.txt.textContent, 11)),
-          ];
-          if (hasTipBand && tipBandRow) allWidths.push(approxTextWidth(tipBandRow.txt.textContent, 10.5));
-          const maxW = Math.max(...allWidths);
-          const boxW = Math.min(320, Math.max(152, maxW + 30));
+          const titleW = measureSvgText(tipTitle, tsStr, 10.5, false) + 18;
+          const measuredRows = rowData.map((item) => {
+            const labelW = measureSvgText(item.row.labelTxt, item.labelStr, 11, false);
+            const valW = measureSvgText(item.row.valTxt, item.valStr, 11, true);
+            // 色点及左距 19px，名称与数值安全间距 14px，右距 9px
+            return { ...item, labelW, valW, naturalW: 19 + labelW + 14 + valW + 9 };
+          });
+          let bandValW = 0;
+          let bandNaturalW = 0;
+          if (hasTipBand && tipBandRow) {
+            const bLabelW = measureSvgText(tipBandRow.labelTxt, bandLabelStr, 10.5, false);
+            bandValW = measureSvgText(tipBandRow.valTxt, bandValStr, 10.5, true);
+            bandNaturalW = 19 + bLabelW + 14 + bandValW + 9;
+          }
+          const naturalW = Math.ceil(Math.max(titleW, bandNaturalW, ...measuredRows.map((r) => r.naturalW)));
+          const maxBoxW = Math.max(180, Math.floor(plotW - 12));
+          const boxW = Math.min(maxBoxW, Math.max(152, naturalW));
           const boxH = 22 + (seriesY.length + (hasTipBand ? 1 : 0)) * 15;
+
+          // 超宽时仅省略标题与左侧名称，保证右侧数值 100% 完整右对齐可见
+          truncateSvgText(tipTitle, tsStr, boxW - 16, 10.5, false);
+          const valX = (boxW - 9).toFixed(1);
+          measuredRows.forEach((item) => {
+            item.row.valTxt.setAttribute("x", valX);
+            const availLabelW = boxW - 19 - 9 - item.valW - 12;
+            truncateSvgText(item.row.labelTxt, item.labelStr, availLabelW, 11, false);
+          });
+          if (hasTipBand && tipBandRow) {
+            tipBandRow.valTxt.setAttribute("x", valX);
+            const availBandW = boxW - 19 - 9 - bandValW - 12;
+            truncateSvgText(tipBandRow.labelTxt, bandLabelStr, availBandW, 10.5, false);
+          }
+
           tipRect.setAttribute("width", boxW.toFixed(0));
           tipRect.setAttribute("height", boxH.toFixed(0));
-          const tx = cx + boxW + 14 > width - pad.r ? Math.max(pad.l + 4, cx - boxW - 10) : cx + 10;
-          const ty = Math.max(pad.t + 2, Math.min(height - pad.b - boxH - 2, firstVisibleY - boxH / 2));
+          const { tx, ty } = clampSvgTipPos(cx, boxW, boxH, pad, plotW, plotH, firstVisibleY - boxH / 2, 10);
           tipGroup.setAttribute("transform", `translate(${tx.toFixed(1)}, ${ty.toFixed(1)})`);
           tipGroup.setAttribute("opacity", "1");
         } else {
@@ -1186,12 +1299,25 @@
       if (readoutEl) readoutEl.textContent = summary;
 
       if (showTip) {
-        tipLine1.textContent = `${tsStr}  [T${clampedIdx + 1}/${n}]`;
-        tipLine2.textContent = `${fmtNum(v, digits)} ${unit}${deltaStr}`;
-        const boxW = Math.min(248, Math.max(150, Math.max(tipLine1.textContent.length, tipLine2.textContent.length) * 6.8 + 18));
+        const l1 = `${tsStr}  [T${clampedIdx + 1}/${n}]`;
+        const l2 = `${fmtNum(v, digits)} ${unit}${deltaStr}`;
+        tipLine1.textContent = l1;
+        tipLine2.textContent = l2;
+        const w1 = measureSvgText(tipLine1, l1, 10, false);
+        const w2 = measureSvgText(tipLine2, l2, 11, true);
+        const naturalW = Math.ceil(Math.max(w1, w2) + 18);
+        const maxBoxW = Math.max(150, Math.floor(plotW - 12));
+        // 优先保证第 2 行（数值与偏差）完整不被截断且不撑破 tipRect
+        const valNeededW = Math.ceil(w2 + 18);
+        const effMaxW = Math.max(maxBoxW, Math.min(Math.max(150, Math.floor(plotW - 8)), valNeededW));
+        const boxW = Math.min(effMaxW, Math.max(150, naturalW));
+        const boxH = 40;
+        if (w1 > boxW - 16) {
+          truncateSvgText(tipLine1, l1, boxW - 16, 10, false);
+        }
         tipRect.setAttribute("width", boxW.toFixed(0));
-        const tx = cx + boxW + 14 > width - pad.r ? Math.max(pad.l + 4, cx - boxW - 12) : cx + 12;
-        const ty = Math.max(pad.t + 2, Math.min(height - pad.b - 44, cy - 20));
+        tipRect.setAttribute("height", boxH.toFixed(0));
+        const { tx, ty } = clampSvgTipPos(cx, boxW, boxH, pad, plotW, plotH, cy - 20, 12);
         tipGroup.setAttribute("transform", `translate(${tx.toFixed(1)}, ${ty.toFixed(1)})`);
         tipGroup.setAttribute("opacity", "1");
       } else {
