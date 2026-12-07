@@ -45,8 +45,15 @@ def test_default_config_and_derived_paths() -> None:
     assert cfg.overridden is False
     assert cfg.path_overridden is False
 
-    expected_scene_dir = expected_ws / config.RUNTIME / config.SCENE
+    expected_scene_dir = expected_ws / config.SCENE / config.RUNTIME
     assert cfg.scene_dir == expected_scene_dir
+    assert cfg.runtime_dir == expected_scene_dir
+    assert cfg.scene_root_dir == expected_ws / config.SCENE
+    assert cfg.samp_define_candidates == (
+        expected_scene_dir / "sqldb" / "samp" / "samp_define.db",
+        expected_ws / config.SCENE / "samp" / "samp_define.db",
+        expected_ws / "samp" / "samp_define.db",
+    )
     assert cfg.forecast_db_dir == expected_scene_dir / "sqldb" / "forecast"
     assert cfg.renewgen_db_path == cfg.forecast_db_dir / "renewgen.db"
     assert cfg.load_db_path == cfg.forecast_db_dir / "load.db"
@@ -84,7 +91,7 @@ def test_override_runtime_scene_host_port_and_empty_layers(tmp_path: Path) -> No
     assert cfg_sim.runtime == "simulation"
     assert cfg_sim.scene == "taishan"
     assert cfg_sim.path_overridden is True
-    assert storage.DEFAULT_DB_DIR == cfg_sim.workspace / "simulation" / "taishan" / "sqldb" / "forecast"
+    assert storage.DEFAULT_DB_DIR == cfg_sim.workspace / "taishan" / "simulation" / "sqldb" / "forecast"
 
     # 3) 显式传入空串跳过 runtime 层（适配无运行态分层的模块或平铺目录）
     cfg_flat = config.configure(workspace=ws, runtime="", scene="zhongshan", use_env=False)
@@ -100,9 +107,9 @@ def test_override_runtime_scene_host_port_and_empty_layers(tmp_path: Path) -> No
     assert dev_missing["model_name"] == "zhongshan"
     assert Path(str(dev_missing["db_path"])) == ws / "zhongshan" / "sqldb" / "model" / "devices.db"
 
-    # 4) 验证 SAMP 定义库在 <workspace>/<runtime>/<scene>/sqldb/samp/samp_define.db 自动发现
+    # 4) 验证 SAMP 定义库在 <workspace>/<scene>/<runtime>/sqldb/samp/samp_define.db 自动发现
     config.configure(workspace=ws, runtime="simulation", scene="zhongshan", use_env=False)
-    samp_path = ws / "simulation" / "zhongshan" / "sqldb" / "samp" / "samp_define.db"
+    samp_path = ws / "zhongshan" / "simulation" / "sqldb" / "samp" / "samp_define.db"
     samp_path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(samp_path)
     try:
@@ -217,11 +224,11 @@ def test_all_entrypoints_expose_unified_cli_options(script_rel: str) -> None:
 
 
 def test_init_db_and_train_model_cli_use_specified_runtime_and_scene(tmp_path: Path) -> None:
-    """验证 init_forecast_db.py 与 train_model.py 按 CLI 指定的 workspace/runtime/scene 独立建库与训练。"""
+    """验证 init_forecast_db.py 与 train_model.py 按 CLI 指定的 workspace/scene/runtime 独立建库与训练。"""
     ws = tmp_path / "custom_ws"
     runtime = "simulation"
     scene = "custom_station"
-    expected_dir = ws / runtime / scene / "sqldb" / "forecast"
+    expected_dir = ws / scene / runtime / "sqldb" / "forecast"
 
     init_proc = subprocess.run(
         [
@@ -332,7 +339,7 @@ def test_serve_web_cli_respects_all_five_common_options(tmp_path: Path) -> None:
         assert health["port"] == port
         assert health["ports"]["web"] == port
         assert health["ports"]["mcp"] == config.PORTS["mcp"]
-        expected_renew = ws / runtime / scene / "sqldb" / "forecast" / "renewgen.db"
+        expected_renew = ws / scene / runtime / "sqldb" / "forecast" / "renewgen.db"
         assert Path(health["path"]) == expected_renew
         assert expected_renew.is_file()
     finally:
@@ -363,7 +370,7 @@ def test_dynamic_getters_track_constants_and_env_when_not_overridden(monkeypatch
     assert config.get_port("web") == 19111
     assert config.get_port("mcp") == 19112
     assert config.get_ports() == {"web": 19111, "mcp": 19112}
-    assert config.get_scene_dir() == custom_ws / "simulation" / "dyn_scene"
+    assert config.get_scene_dir() == custom_ws / "dyn_scene" / "simulation"
 
     # 2) 动态环境变量覆盖常量
     env_ws = tmp_path / "env_dyn_ws"

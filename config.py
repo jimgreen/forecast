@@ -13,8 +13,8 @@
 3. 本文件顶部 ``WORKSPACE`` / ``RUNTIME`` / ``SCENE`` / ``HOST`` / ``PORT`` / ``PORTS`` 默认配置值。
 
 统一目录拼接规则：
-    <WORKSPACE>[/<RUNTIME>][/<SCENE>]
-    （``RUNTIME`` 或 ``SCENE`` 为空字符串 ``""`` 时自动跳过对应目录层级）
+    <WORKSPACE>[/<SCENE>][/<RUNTIME>]
+    （``SCENE`` 或 ``RUNTIME`` 为空字符串 ``""`` 时自动跳过对应目录层级）
 """
 
 from __future__ import annotations
@@ -186,20 +186,30 @@ class BaseRuntimeConfig:
         return self.ports_dict.get(key, self.port)
 
     @property
-    def runtime_dir(self) -> Path:
-        """当前运行态目录（``<workspace>/<runtime>``；``runtime`` 为空时等于 ``workspace``）。"""
-        return self.workspace / self.runtime if self.runtime else self.workspace
-
-    @property
-    def scene_dir(self) -> Path:
-        """当前场景根目录（``<workspace>[/<runtime>][/<scene>]``）。"""
-        base = self.runtime_dir
-        target = Path(os.path.abspath(base / self.scene)) if self.scene else base
+    def scene_root_dir(self) -> Path:
+        """当前场景共享根目录（``<workspace>/<scene>``；``scene`` 为空时等于 ``workspace``）。"""
+        target = Path(os.path.abspath(self.workspace / self.scene)) if self.scene else self.workspace
         try:
             target.relative_to(self.workspace)
         except ValueError as exc:
             raise ValueError(f"scene 路径不能超出 workspace 根目录：{self.scene!r}") from exc
         return target
+
+    @property
+    def runtime_dir(self) -> Path:
+        """当前场景运行态目录（``<workspace>[/<scene>][/<runtime>]``）。"""
+        base = self.scene_root_dir
+        target = Path(os.path.abspath(base / self.runtime)) if self.runtime else base
+        try:
+            target.relative_to(self.workspace)
+        except ValueError as exc:
+            raise ValueError(f"runtime 路径不能超出 workspace 根目录：{self.runtime!r}") from exc
+        return target
+
+    @property
+    def scene_dir(self) -> Path:
+        """当前场景生效根目录（``<workspace>[/<scene>][/<runtime>]``，等同于 ``runtime_dir``）。"""
+        return self.runtime_dir
 
     @property
     def sqldb_dir(self) -> Path:
@@ -253,10 +263,10 @@ class RuntimeConfig(BaseRuntimeConfig):
 
     @property
     def samp_define_candidates(self) -> tuple[Path, ...]:
-        """SAMP 采样定义库候选路径（按场景专用 -> 运行态共享 -> 工作区共享顺序去重）。"""
+        """SAMP 采样定义库候选路径（按场景运行态专用 -> 场景共享 -> 工作区共享顺序去重）。"""
         raw = (
             self.sqldb_dir / "samp" / "samp_define.db",
-            self.runtime_dir / "samp" / "samp_define.db",
+            self.scene_root_dir / "samp" / "samp_define.db",
             self.workspace / "samp" / "samp_define.db",
         )
         seen: set[Path] = set()
@@ -467,7 +477,7 @@ def get_scene_dir(
     runtime: str | os.PathLike[str] | None = None,
     scene: str | os.PathLike[str] | None = None,
 ) -> Path:
-    """获取当前或指定参数对应的场景根目录（``<workspace>[/<runtime>][/<scene>]``）。"""
+    """获取当前或指定参数对应的场景生效根目录（``<workspace>[/<scene>][/<runtime>]``）。"""
     current = get_config() if get_config().path_overridden else resolve_config()
     if workspace is None and runtime is None and scene is None:
         return current.scene_dir

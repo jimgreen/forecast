@@ -60,9 +60,9 @@ def _request_json(url: str, method: str = "GET", payload: dict | None = None) ->
 
 def test_default_three_database_paths() -> None:
     """验证默认三库物理落库路径严格符合生产部署约定。"""
-    assert DEFAULT_RENEWGEN_DB_PATH == Path(r"D:\codex\workspace\realtime\qinling\sqldb\forecast\renewgen.db")
-    assert DEFAULT_LOAD_DB_PATH == Path(r"D:\codex\workspace\realtime\qinling\sqldb\forecast\load.db")
-    assert DEFAULT_WEATHER_DB_PATH == Path(r"D:\codex\workspace\realtime\qinling\sqldb\forecast\weather.db")
+    assert DEFAULT_RENEWGEN_DB_PATH == Path(r"D:\codex\workspace\qinling\realtime\sqldb\forecast\renewgen.db")
+    assert DEFAULT_LOAD_DB_PATH == Path(r"D:\codex\workspace\qinling\realtime\sqldb\forecast\load.db")
+    assert DEFAULT_WEATHER_DB_PATH == Path(r"D:\codex\workspace\qinling\realtime\sqldb\forecast\weather.db")
 
 
 def test_split_databases_physical_isolation_and_rtdb_schema(tmp_path: Path) -> None:

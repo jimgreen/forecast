@@ -11,7 +11,7 @@
    - 各模块特有的数据库文件名、算法参数、内置场景清单、业务阈值等统一放在第 3 节专有扩展段，各自处理。
 2. **统一三段式目录拼接**：
    ```text
-   <WORKSPACE>[/<RUNTIME>][/<SCENE>]
+   <WORKSPACE>[/<SCENE>][/<RUNTIME>]
    ```
    - `WORKSPACE` 支持绝对路径或相对 `PROJECT_ROOT` 的相对路径（默认 `"../workspace"`，跨盘符/跨主机零改动）；
    - `RUNTIME` 与 `SCENE` 均允许为空字符串 `""`，为空时自动跳过对应目录层级；
