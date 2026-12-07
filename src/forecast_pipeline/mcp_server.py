@@ -39,11 +39,63 @@ from starlette.applications import Starlette
 from starlette.routing import Route
 
 from . import config as app_config
+from .runtime_log import (
+    DailyRuntimeLogger,
+    _parse_retention_days,
+    configure_runtime_logger,
+    get_runtime_logger,
+)
 
 ROOT = Path(__file__).resolve().parents[2]
 SERVE_WEB_PATH = ROOT / "scripts" / "serve_web.py"
 
 TOOL_MODULE_PREFIX = "forecast_"
+_ALLOWED_LOG_LEVELS = {"DEBUG", "INFO", "WARNING", "ERROR"}
+
+
+def _normalize_query_level(level: str | None) -> str:
+    """校验并规整运行日志级别过滤参数（支持 INFO / WARNING / ERROR 或留空）。"""
+    raw = str(level or "").strip().upper()
+    if raw in {"", "ALL"}:
+        return ""
+    if raw == "WARN":
+        return "WARNING"
+    if raw in {"CRITICAL", "FATAL"}:
+        return "ERROR"
+    if raw in _ALLOWED_LOG_LEVELS:
+        return raw
+    raise ValueError("level 仅支持 INFO / WARNING / ERROR（或留空表示全部）")
+
+
+def _split_filename_filter(filename: str | None) -> tuple[str, str]:
+    """区分精确 .log 文件名与模糊名称子串，并拦截路径穿越字符。"""
+    clean = str(filename or "").strip()
+    if not clean:
+        return "", ""
+    if "/" in clean or "\\" in clean or ".." in clean:
+        raise ValueError("无效的日志文件名")
+    if clean.lower().endswith(".log"):
+        return clean, ""
+    return "", clean
+
+
+def _resolve_runtime_logger(service_obj: Any | None = None) -> DailyRuntimeLogger:
+    """获取当前 Forecast 按天运行日志器；未初始化时优先复用业务引擎或按默认目录懒初始化。"""
+    cur = get_runtime_logger()
+    if cur is not None:
+        return cur
+    if service_obj is not None:
+        ensure_fn = getattr(service_obj, "_ensure_runtime_logger", None)
+        if callable(ensure_fn):
+            return ensure_fn()
+    try:
+        from . import storage as _storage
+
+        db_path = getattr(_storage, "DEFAULT_RENEWGEN_DB_PATH", None) or getattr(_storage, "DEFAULT_DB_PATH", None)
+        log_dir = (Path(str(db_path)).resolve().parent / "logs") if db_path else (ROOT / "logs")
+    except Exception:
+        log_dir = ROOT / "logs"
+    return configure_runtime_logger(log_dir, module="forecast", env_prefix="FORECAST")
 
 DomainLiteral = Literal["weather", "renewable", "load", "all"]
 RunDomainLiteral = Literal["weather", "renewable", "load"]
@@ -713,6 +765,94 @@ def create_mcp_server(
             _load,
         )
 
+    @mcp.tool(
+        name=f"{TOOL_MODULE_PREFIX}list_runtime_logs",
+        title="[只读] 列出按天运行日志文件",
+        annotations=ToolAnnotations(
+            title="[只读] 列出按天运行日志文件",
+            readOnlyHint=True,
+            destructiveHint=False,
+            idempotentHint=True,
+            openWorldHint=False,
+        ),
+        meta=_tool_meta("read", "runtime_log"),
+    )
+    @_offload
+    def forecast_list_runtime_logs(
+        date: str = "",
+        filename: str = "",
+    ) -> dict[str, Any]:
+        """[只读] 列出 Forecast 预测平台按天滚动存储的运行日志文件清单，支持按日期（YYYY-MM-DD）和文件名子串过滤。
+
+        Args:
+            date: 可选日期过滤（如 2026-04-01），留空返回全部日期。
+            filename: 可选文件名过滤关键字（不区分大小写），留空返回全部文件。
+        """
+        rlog = _resolve_runtime_logger(service)
+        return _to_json_safe(rlog.list_files(date_str=str(date or "").strip(), name_filter=str(filename or "").strip()))
+
+    @mcp.tool(
+        name=f"{TOOL_MODULE_PREFIX}query_runtime_logs",
+        title="[只读] 查询按天运行日志内容",
+        annotations=ToolAnnotations(
+            title="[只读] 查询按天运行日志内容",
+            readOnlyHint=True,
+            destructiveHint=False,
+            idempotentHint=True,
+            openWorldHint=False,
+        ),
+        meta=_tool_meta("read", "runtime_log"),
+    )
+    @_offload
+    def forecast_query_runtime_logs(
+        date: str = "",
+        filename: str = "",
+        keyword: str = "",
+        level: str = "",
+        limit: int = 200,
+    ) -> dict[str, Any]:
+        """[只读] 查询指定日期或日志文件中的按天运行日志内容，支持关键字、日志级别（INFO/WARNING/ERROR）与返回条数上限过滤。
+
+        Args:
+            date: 可选日期过滤（YYYY-MM-DD），未指定 filename 时自动定位该日最新文件。
+            filename: 可选精确 .log 文件名或文件名子串过滤。
+            keyword: 可选正文关键字过滤（不区分大小写）。
+            level: 可选级别过滤（INFO / WARNING / ERROR），留空返回全部级别。
+            limit: 返回日志条数上限（1~5000，默认 200）。
+        """
+        file_name_arg, name_filter_arg = _split_filename_filter(filename)
+        norm_level = _normalize_query_level(level)
+        max_n = max(1, min(5000, int(limit)))
+        rlog = _resolve_runtime_logger(service)
+        return _to_json_safe(
+            rlog.read_logs(
+                file_name=file_name_arg,
+                date_str=str(date or "").strip(),
+                name_filter=name_filter_arg,
+                level=norm_level,
+                keyword=str(keyword or "").strip(),
+                limit=max_n,
+            )
+        )
+
+    @mcp.tool(
+        name=f"{TOOL_MODULE_PREFIX}get_runtime_log_retention",
+        title="[只读] 获取运行日志保留策略",
+        annotations=ToolAnnotations(
+            title="[只读] 获取运行日志保留策略",
+            readOnlyHint=True,
+            destructiveHint=False,
+            idempotentHint=True,
+            openWorldHint=False,
+        ),
+        meta=_tool_meta("read", "runtime_log"),
+    )
+    @_offload
+    def forecast_get_runtime_log_retention() -> dict[str, Any]:
+        """[只读] 获取 Forecast 按天运行日志的当前保留天数策略、日志目录与默认保留天数。"""
+        rlog = _resolve_runtime_logger(service)
+        return _to_json_safe(rlog.get_config())
+
     # =========================================================================
     # 二、普通写库类 MCP Tool（1 个，显式标注 [写库]）
     # =========================================================================
@@ -975,6 +1115,38 @@ def create_mcp_server(
             guard_mode_override=guard_mode,
         )
         return _to_json_safe(res)
+
+    @mcp.tool(
+        name=f"{TOOL_MODULE_PREFIX}set_runtime_log_retention",
+        title="[高危写库] 设置运行日志保留天数并清理过期日志",
+        annotations=ToolAnnotations(
+            title="[高危写库] 设置运行日志保留天数并清理过期日志",
+            readOnlyHint=False,
+            destructiveHint=True,
+            idempotentHint=False,
+            openWorldHint=False,
+        ),
+        meta=_tool_meta("high_risk_write", "runtime_log"),
+    )
+    @_offload
+    def forecast_set_runtime_log_retention(retention_days: int) -> dict[str, Any]:
+        """[高危写库 · 日志清理] 设置 Forecast 按天运行日志保留天数（1..3650）并立即扫描删除已过期的 .log 文件。
+
+        Args:
+            retention_days: 日志保留天数，必须为 1 到 3650 之间的整数。
+        """
+        days = _parse_retention_days(retention_days)
+        rlog = _resolve_runtime_logger(service)
+        cfg = rlog.set_retention_days(days)
+        cleanup = rlog.cleanup_expired(force=True)
+        return _to_json_safe(
+            {
+                **cfg,
+                "cleanup": cleanup,
+                "removed_files": cleanup.get("removed_files", 0),
+                "freed_bytes": cleanup.get("freed_bytes", 0),
+            }
+        )
 
     # =========================================================================
     # 四、MCP Resources（只读结构化资源）

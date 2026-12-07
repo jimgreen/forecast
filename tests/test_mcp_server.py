@@ -40,6 +40,9 @@ READ_TOOLS = {
     "forecast_list_models_and_runs",
     "forecast_compare_nwp_sources",
     "forecast_compare_models",
+    "forecast_list_runtime_logs",
+    "forecast_query_runtime_logs",
+    "forecast_get_runtime_log_retention",
 }
 WRITE_TOOLS = {
     "forecast_run_prediction",
@@ -49,6 +52,7 @@ HIGH_RISK_WRITE_TOOLS = {
     "forecast_publish_ensemble",
     "forecast_train_model",
     "forecast_run_rolling_update",
+    "forecast_set_runtime_log_retention",
 }
 ALL_TOOLS = READ_TOOLS | WRITE_TOOLS | HIGH_RISK_WRITE_TOOLS
 
@@ -318,6 +322,79 @@ def test_mcp_streamable_http_via_serve_web_both_endpoints(tmp_path: Path, monkey
         svc.DB.close()
 
 
+def test_mcp_runtime_log_tools_end_to_end(tmp_path: Path, monkeypatch) -> None:
+    """回归验证 Forecast 按天运行日志 4 个 MCP 工具的完整读写与过期清理闭环。"""
+    from datetime import date, timedelta
+    from forecast_pipeline import runtime_log as rlog_mod
+
+    orig_logger = rlog_mod._GLOBAL_LOGGER
+    svc = _load_isolated_serve_web(tmp_path, monkeypatch, "serve_web_mcp_rlog")
+    server = create_mcp_server(service=svc)
+    try:
+        log_dir = tmp_path / "forecast_logs"
+        logger = rlog_mod.configure_runtime_logger(log_dir, module="forecast", env_prefix="FORECAST")
+        today_str = date.today().isoformat()
+        old_day = (date.today() - timedelta(days=30)).strftime("%Y%m%d")
+        old_file = log_dir / f"forecast-runtime-{old_day}.log"
+        old_file.write_text("2025-01-01 00:00:00.000 [INFO] [sys] [old] expired forecast log\n", encoding="utf-8")
+
+        logger.log("INFO", "forecast", "run_ok", "day_ahead prediction finished")
+        logger.log("WARNING", "nwp", "fallback", "nwp fallback warning")
+        logger.log("ERROR", "scheduler", "job_fail", "scheduler failed keyword_fc")
+
+        async def _run() -> None:
+            listed = _parse_tool_result(
+                await server.call_tool("forecast_list_runtime_logs", {"date": today_str, "filename": "forecast"})
+            )
+            assert len(listed["files"]) == 1
+            today_fname = listed["files"][0]["name"]
+
+            queried = _parse_tool_result(
+                await server.call_tool(
+                    "forecast_query_runtime_logs",
+                    {"date": today_str, "filename": today_fname, "keyword": "keyword_fc", "level": "ERROR", "limit": 20},
+                )
+            )
+            assert queried["matched_lines"] == 1
+            assert queried["items"][0]["level"] == "ERROR"
+
+            warn_res = _parse_tool_result(
+                await server.call_tool("forecast_query_runtime_logs", {"level": "WARNING", "limit": 10})
+            )
+            assert warn_res["matched_lines"] == 1
+            assert warn_res["items"][0]["level"] == "WARNING"
+
+            # 非法保留天数与路径穿越必须抛出异常
+            try:
+                await server.call_tool("forecast_set_runtime_log_retention", {"retention_days": 0})
+                raise AssertionError("retention_days=0 应当被拒绝")
+            except Exception:
+                pass
+            try:
+                await server.call_tool("forecast_query_runtime_logs", {"filename": "../bad.log"})
+                raise AssertionError("路径穿越文件名应当被拒绝")
+            except Exception:
+                pass
+
+            cfg = _parse_tool_result(await server.call_tool("forecast_get_runtime_log_retention", {}))
+            assert cfg["retention_days"] == 90
+
+            updated = _parse_tool_result(
+                await server.call_tool("forecast_set_runtime_log_retention", {"retention_days": 7})
+            )
+            assert updated["retention_days"] == 7
+            assert updated["removed_files"] == 1
+            assert not old_file.exists()
+
+            cfg2 = _parse_tool_result(await server.call_tool("forecast_get_runtime_log_retention", {}))
+            assert cfg2["retention_days"] == 7
+
+        anyio.run(_run)
+    finally:
+        rlog_mod._GLOBAL_LOGGER = orig_logger
+        svc.DB.close()
+
+
 def test_mcp_real_stdio_client_session_e2e(tmp_path: Path) -> None:
     """兼容验证：使用官方 stdio_client 拉起独立子进程完成标准 JSON-RPC 协议握手。"""
     db_root = tmp_path / "stdio_rtdb"
@@ -326,9 +403,11 @@ def test_mcp_real_stdio_client_session_e2e(tmp_path: Path) -> None:
     model_dir.mkdir(parents=True, exist_ok=True)
 
     env = dict(os.environ)
+    parent_py_path = env.get("PYTHONPATH", "").strip()
+    merged_py_path = f"{SRC}{os.pathsep}{parent_py_path}" if parent_py_path else str(SRC)
     env.update(
         {
-            "PYTHONPATH": str(SRC),
+            "PYTHONPATH": merged_py_path,
             "FORECAST_DB_DIR": str(db_root),
             "FORECAST_RENEWGEN_DB_PATH": str(db_root / "renewgen.db"),
             "FORECAST_LOAD_DB_PATH": str(db_root / "load.db"),
@@ -396,10 +475,11 @@ def test_mcp_streamable_http_nonblocking_and_compact_cache(tmp_path: Path, monke
         def _post(method: str, params: dict, delay: float = 0.0) -> tuple[int, float, int]:
             if delay:
                 time.sleep(delay)
-            t0 = time.perf_counter()
-            with httpx.Client(timeout=30.0) as c:
+            with httpx.Client(timeout=30.0, trust_env=False) as c:
+                t0 = time.perf_counter()
                 r = c.post(base, headers=hdr, json={"jsonrpc": "2.0", "id": 2, "method": method, "params": params})
-            return r.status_code, (time.perf_counter() - t0), len(r.content)
+                elapsed = time.perf_counter() - t0
+            return r.status_code, elapsed, len(r.content)
 
         with ThreadPoolExecutor(max_workers=3) as pool:
             f_slow = pool.submit(_post, "tools/call", {"name": "forecast_compare_models", "arguments": {"point_id": "P001", "horizon": "day_ahead", "domain": "renewable"}}, 0.0)
@@ -431,4 +511,77 @@ def test_mcp_streamable_http_nonblocking_and_compact_cache(tmp_path: Path, monke
         httpd.shutdown()
         httpd.server_close()
         svc.close_mcp_bridge()
+        svc.DB.close()
+
+
+def test_mcp_runtime_log_tools_end_to_end(tmp_path: Path, monkeypatch) -> None:
+    """回归验证 Forecast 按天运行日志 4 个 MCP 工具的完整读写与过期清理闭环。"""
+    from datetime import date, timedelta
+    from forecast_pipeline import runtime_log as rlog_mod
+
+    orig_logger = rlog_mod._GLOBAL_LOGGER
+    svc = _load_isolated_serve_web(tmp_path, monkeypatch, "serve_web_mcp_rlog")
+    server = create_mcp_server(service=svc)
+    try:
+        log_dir = tmp_path / "forecast_logs"
+        logger = rlog_mod.configure_runtime_logger(log_dir, module="forecast", env_prefix="FORECAST")
+        today_str = date.today().isoformat()
+        old_day = (date.today() - timedelta(days=30)).strftime("%Y%m%d")
+        old_file = log_dir / f"forecast-runtime-{old_day}.log"
+        old_file.write_text("2025-01-01 00:00:00.000 [INFO] [sys] [old] expired forecast log\n", encoding="utf-8")
+
+        logger.log("INFO", "forecast", "run_ok", "day_ahead prediction finished")
+        logger.log("WARNING", "nwp", "fallback", "nwp fallback warning")
+        logger.log("ERROR", "scheduler", "job_fail", "scheduler failed keyword_fc")
+
+        async def _run() -> None:
+            listed = _parse_tool_result(
+                await server.call_tool("forecast_list_runtime_logs", {"date": today_str, "filename": "forecast"})
+            )
+            assert len(listed["files"]) == 1
+            today_fname = listed["files"][0]["name"]
+
+            queried = _parse_tool_result(
+                await server.call_tool(
+                    "forecast_query_runtime_logs",
+                    {"date": today_str, "filename": today_fname, "keyword": "keyword_fc", "level": "ERROR", "limit": 20},
+                )
+            )
+            assert queried["matched_lines"] == 1
+            assert queried["items"][0]["level"] == "ERROR"
+
+            warn_res = _parse_tool_result(
+                await server.call_tool("forecast_query_runtime_logs", {"level": "WARNING", "limit": 10})
+            )
+            assert warn_res["matched_lines"] == 1
+            assert warn_res["items"][0]["level"] == "WARNING"
+
+            # 非法保留天数与路径穿越必须抛出异常
+            try:
+                await server.call_tool("forecast_set_runtime_log_retention", {"retention_days": 0})
+                raise AssertionError("retention_days=0 应当被拒绝")
+            except Exception:
+                pass
+            try:
+                await server.call_tool("forecast_query_runtime_logs", {"filename": "../bad.log"})
+                raise AssertionError("路径穿越文件名应当被拒绝")
+            except Exception:
+                pass
+
+            cfg = _parse_tool_result(await server.call_tool("forecast_get_runtime_log_retention", {}))
+            assert cfg["retention_days"] == 90
+
+            updated = _parse_tool_result(
+                await server.call_tool("forecast_set_runtime_log_retention", {"retention_days": 7})
+            )
+            assert updated["retention_days"] == 7
+            assert updated["removed_files"] == 1
+            assert not old_file.exists()
+
+            cfg2 = _parse_tool_result(await server.call_tool("forecast_get_runtime_log_retention", {}))
+            assert cfg2["retention_days"] == 7
+
+        anyio.run(_run)
+    finally:
+        rlog_mod._GLOBAL_LOGGER = orig_logger
         svc.DB.close()
