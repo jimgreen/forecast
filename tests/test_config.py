@@ -482,3 +482,39 @@ def test_serve_web_cli_supports_ephemeral_port_zero(tmp_path: Path) -> None:
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait(timeout=5)
+
+
+def test_web_daemon_integration_and_stdio_mcp_never_daemonize(monkeypatch) -> None:
+    """验证 serve_web.py 与 mcp_server 后台脱离接入，且 stdio MCP 绝不转后台。"""
+    from unittest.mock import MagicMock
+
+    spec = importlib.util.spec_from_file_location("_test_serve_web_daemon", ROOT / "scripts" / "serve_web.py")
+    assert spec is not None and spec.loader is not None
+    serve_web_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(serve_web_mod)
+
+    # 1. serve_web.py --daemon 正常触发 _maybe_daemonize 并提前返回
+    mock_web_daemon = MagicMock(return_value=(True, []))
+    mock_init_db = MagicMock()
+    monkeypatch.setattr(serve_web_mod, "_maybe_daemonize", mock_web_daemon)
+    monkeypatch.setattr(serve_web_mod, "init_database", mock_init_db)
+    serve_web_mod.main(["--daemon"])
+    mock_web_daemon.assert_called_once()
+    mock_init_db.assert_not_called()
+
+    # 2. mcp_server --transport stdio 严禁调用 _maybe_daemonize；streamable-http 允许转后台
+    if importlib.util.find_spec("mcp") is not None:
+        from forecast_pipeline import mcp_server as mcp_mod
+
+        fake_srv = MagicMock()
+        mock_mcp_daemon = MagicMock(return_value=(True, []))
+        monkeypatch.setattr(mcp_mod, "_maybe_daemonize", mock_mcp_daemon)
+        monkeypatch.setattr(mcp_mod, "create_mcp_server", lambda **kw: fake_srv)
+
+        mcp_mod.main(["--transport", "stdio", "--daemon"])
+        mock_mcp_daemon.assert_not_called()
+        fake_srv.run.assert_called_once_with(transport="stdio")
+
+        mcp_mod.main(["--transport", "streamable-http", "--daemon"], daemon_script=ROOT / "scripts" / "run_mcp_server.py")
+        mock_mcp_daemon.assert_called_once()
+        assert mock_mcp_daemon.call_args.kwargs["script"] == ROOT / "scripts" / "run_mcp_server.py"

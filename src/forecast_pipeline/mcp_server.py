@@ -1257,9 +1257,51 @@ class StreamableHTTPBridge:
                 pass
 
 
-def main(argv: list[str] | None = None) -> None:
+def _maybe_daemonize(
+    service_name: str,
+    *,
+    script: Path | None = None,
+    module: str | None = None,
+    argv: list[str],
+    cwd: Path,
+    log_dir: Path,
+    url_hint: str = "",
+) -> tuple[bool, list[str]]:
+    """优先调用上级公共 web_daemon.py，缺失时平滑回退到前台运行。"""
+    import importlib.util
+
+    project_root = Path(__file__).resolve().parents[2]
+    for candidate in (project_root.parent / "web_daemon.py", project_root / "web_daemon.py"):
+        if candidate.is_file():
+            mod_key = "_codex_web_daemon"
+            mod = sys.modules.get(mod_key)
+            cached = getattr(mod, "__file__", None) if mod is not None else None
+            if mod is None or not cached or Path(cached).resolve() != candidate.resolve():
+                spec = importlib.util.spec_from_file_location(mod_key, candidate)
+                if spec is not None and spec.loader is not None:
+                    loaded = importlib.util.module_from_spec(spec)
+                    sys.modules[mod_key] = loaded
+                    spec.loader.exec_module(loaded)
+                    mod = loaded
+            fn = getattr(mod, "maybe_daemonize", None)
+            if callable(fn):
+                return fn(
+                    service_name,
+                    script=script,
+                    module=module,
+                    argv=argv,
+                    cwd=cwd,
+                    log_dir=log_dir,
+                    url_hint=url_hint,
+                )
+    cleaned = [tok for tok in argv if tok not in {"--daemon", "--background", "--foreground"}]
+    return False, cleaned
+
+
+def main(argv: list[str] | None = None, *, daemon_script: Path | None = None) -> None:
     """命令行启动官方 MCP Server（默认推荐 Streamable HTTP，同时支持 /mcp 与 /api/mcp）。"""
     global _DEFAULT_SERVICE
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
     parser = argparse.ArgumentParser(description="南极考察站高比例新能源预测平台 · 官方 MCP Server")
     app_config.add_config_arguments(parser, service="mcp")
     parser.add_argument(
@@ -1284,7 +1326,20 @@ def main(argv: list[str] | None = None) -> None:
         default="WARNING",
         help="服务端日志级别（默认 WARNING）",
     )
-    args = parser.parse_args(argv)
+    parser.add_argument(
+        "--daemon",
+        "--background",
+        dest="daemon",
+        action="store_true",
+        help="仅 HTTP/SSE 网络传输模式有效：强制转入后台脱离终端运行",
+    )
+    parser.add_argument(
+        "--foreground",
+        dest="foreground",
+        action="store_true",
+        help="强制留在前台运行（便于控制台调试）",
+    )
+    args = parser.parse_args(raw_argv)
     if args.port == 0:
         cfg = app_config.configure(
             workspace=getattr(args, "workspace", None),
@@ -1299,6 +1354,22 @@ def main(argv: list[str] | None = None) -> None:
         cfg = app_config.apply_cli_config(args, service="mcp")
         mcp_port = cfg.get_port("mcp")
     mcp_host = cfg.host
+
+    # 仅 HTTP/SSE 网络传输模式允许转后台，stdio 模式严禁脱离控制台
+    if args.transport != "stdio":
+        project_root = Path(__file__).resolve().parents[2]
+        url_hint = f"http://{mcp_host}:{mcp_port}/mcp" if mcp_port else f"http://{mcp_host}/mcp"
+        daemonized, _ = _maybe_daemonize(
+            "forecast_mcp",
+            script=daemon_script,
+            module=None if daemon_script is not None else "forecast_pipeline.mcp_server",
+            argv=raw_argv,
+            cwd=project_root,
+            log_dir=project_root / "logs",
+            url_hint=url_hint,
+        )
+        if daemonized:
+            return
     _DEFAULT_SERVICE = None
 
     logging.basicConfig(

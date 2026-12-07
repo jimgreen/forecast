@@ -4112,10 +4112,51 @@ class HighConcurrencyHTTPServer(ThreadingHTTPServer):
     block_on_close = False
 
 
+def _maybe_daemonize(
+    service_name: str,
+    *,
+    script: Path,
+    argv: list[str],
+    cwd: Path,
+    log_dir: Path,
+    url_hint: str = "",
+) -> tuple[bool, list[str]]:
+    """优先调用上级公共 web_daemon.py，缺失时平滑回退到前台运行。"""
+    import importlib.util
+
+    for candidate in (ROOT.parent / "web_daemon.py", ROOT / "web_daemon.py"):
+        if candidate.is_file():
+            mod_key = "_codex_web_daemon"
+            mod = sys.modules.get(mod_key)
+            cached = getattr(mod, "__file__", None) if mod is not None else None
+            if mod is None or not cached or Path(cached).resolve() != candidate.resolve():
+                spec = importlib.util.spec_from_file_location(mod_key, candidate)
+                if spec is not None and spec.loader is not None:
+                    loaded = importlib.util.module_from_spec(spec)
+                    sys.modules[mod_key] = loaded
+                    spec.loader.exec_module(loaded)
+                    mod = loaded
+            fn = getattr(mod, "maybe_daemonize", None)
+            if callable(fn):
+                return fn(
+                    service_name,
+                    script=script,
+                    argv=argv,
+                    cwd=cwd,
+                    log_dir=log_dir,
+                    url_hint=url_hint,
+                )
+    cleaned = [tok for tok in argv if tok not in {"--daemon", "--background", "--foreground"}]
+    return False, cleaned
+
+
 def main(argv: list[str] | None = None) -> None:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
     parser = argparse.ArgumentParser(description="Run the local Forecast HMI")
     app_config.add_config_arguments(parser, service="web")
-    args = parser.parse_args(argv)
+    parser.add_argument("--daemon", "--background", dest="daemon", action="store_true", help="强制转入后台脱离终端运行（关闭窗口不退出）")
+    parser.add_argument("--foreground", dest="foreground", action="store_true", help="强制留在前台运行（便于控制台调试）")
+    args = parser.parse_args(raw_argv)
     ephemeral_port = args.port == 0
     if ephemeral_port:
         cfg = app_config.configure(
@@ -4130,6 +4171,17 @@ def main(argv: list[str] | None = None) -> None:
     else:
         cfg = app_config.apply_cli_config(args, service="web")
         bind_port = cfg.get_port("web")
+    url_hint = f"http://{cfg.host}:{bind_port}/" if bind_port else f"http://{cfg.host}/"
+    daemonized, _ = _maybe_daemonize(
+        "forecast_web",
+        script=Path(__file__).resolve(),
+        argv=raw_argv,
+        cwd=ROOT,
+        log_dir=ROOT / "logs",
+        url_hint=url_hint,
+    )
+    if daemonized:
+        return
     init_database()
     server = HighConcurrencyHTTPServer((cfg.host, bind_port), Handler)
     web_port = int(server.server_address[1])

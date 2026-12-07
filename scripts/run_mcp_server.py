@@ -22,4 +22,4 @@ from forecast_pipeline.mcp_server import main  # noqa: E402
 
 
 if __name__ == "__main__":
-    main()
+    main(daemon_script=Path(__file__).resolve())
